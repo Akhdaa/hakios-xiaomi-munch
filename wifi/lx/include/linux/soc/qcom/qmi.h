@@ -17,8 +17,11 @@
  */
 int lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_txn *txn, int msg_id, size_t largest,
     const struct qmi_elem_info *ei, const void *structure);
+int lx_qmi_txn_wait(struct qmi_txn *txn, unsigned long timeout);
 #ifndef LX_QMI_AS_IT_IS
 #define qmi_send_request	lx_qmi_send_request
+#undef qmi_txn_wait
+#define qmi_txn_wait	lx_qmi_txn_wait
 #endif
 #else
 #include <linux/socket.h>

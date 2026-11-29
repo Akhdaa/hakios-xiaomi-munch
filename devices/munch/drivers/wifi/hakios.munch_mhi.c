@@ -1,4 +1,6 @@
 /*
+ * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/umi_wifi.c), APSL 2.0.
+ *
  * The POCO F4's (munch) QCA6390 started as a host of the MHI protocol starts it: steps 6 and 7 of
  * the Wi-Fi, after hakios_munch_pcie.c has the link up and the card's registers at BAR0 (step 5).
  * Linux's MHI host (drivers/bus/mhi) is GPL-2.0 and is not used: this is written from what the
@@ -19,15 +21,18 @@
  *                  table of 512 KB pieces); then what the chip says on its event rings, until it is in
  *                  "mission mode" (AMSS) or pcie_mhi_wait=S seconds (default 20) are over
  *   pcie_probe=8   ... and QRTR on channels 20 and 21 (below, before hakios_munch_mhi_run())
- * No interrupt is taken: the chip's MSI is on (msi_on(): it is so for ath11k), but its registers and
- * rings are looked at. Nothing here is left behind: hakios_munch_mhi_stop() switches the MSI off and
- * puts the chip in MHI reset, and bus mastering is taken away; the card is then held in reset and unpowered by hakios_munch_pcie.c, and the SMMU stream
- * put back.
+ * MHI's rings are polled by default. With munch_wifi_irq=2, vectors 0-2 wake the QRTR poller.
+ * Ported from xiongnemo/hakios-alioth d256181 (devices/redmi-k40/overlays/xnu/files/bsd/dev/umi_wifi.c), APSL 2.0.
+ * hakios_munch_mhi_stop() switches MSI off and resets MHI. The PCIe driver then
+ * takes away bus mastering, holds the card in reset and cuts power.
  */
+#include <sys/hakios.idle.h>
+#include <sys/hakios.lx.h>
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -39,6 +44,10 @@
 #include <sys/systm.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_detach(uint32_t intid);
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -329,7 +338,7 @@ contexts_make(void)
 }
 
 /* What the chip has put on event ring n since it was last looked at; each element given back. */
-static void
+static bool
 events_look(unsigned n)
 {
 	struct context *c = context(AT_EVENT_CONTEXTS, n);
@@ -344,7 +353,7 @@ events_look(unsigned n)
 
 		if (device_read < base || device_read >= base + 16ull * elements) {
 			say("mhi: event ring %u: the chip's read pointer %#llx is outside the ring\n", n, device_read);
-			return;
+			break;
 		}
 		if ((device_read - base) / 16 == event_read[n] || seen == elements) {
 			break;
@@ -380,6 +389,7 @@ events_look(unsigned n)
 		__asm__ volatile ("dsb sy" ::: "memory");
 		doorbell(erdb + 8 * n, c->write);
 	}
+	return seen != 0;
 }
 
 /* ---- the reset, as ath11k_pci_sw_reset(ab, true) -------------------------------------------------------- */
@@ -704,11 +714,11 @@ amss_load(void)
  * The chip's MSI: on before MHI starts, as ath11k_pci_power_up() has it (ath11k_pci_msi_enable() before
  * ath11k_mhi_start()), 32 vectors -- ath11k's for the QCA6390: MHI's 0 to 2, then the copy engines',
  * the wake's and the data path's -- written to the GIC's register that raises SPI 800 + v, which the
- * SMMU context shows the chip as a device's page (hakios_wifi_radio_msi()). Nobody takes those SPIs
- * yet: the GIC holds them, and the rings are looked at instead.
+ * SMMU context shows the chip as a device's page (hakios_wifi_radio_msi()).
+ * The poller can attach the first three after the QRTR channels are up.
  */
 static vm_offset_t config;
-static uint32_t msi_at;
+static uint32_t msi_at, msi_first;
 
 static bool
 msi_on(void)
@@ -727,6 +737,7 @@ msi_on(void)
 		msi_at = 0;
 		return false;
 	}
+	msi_first = first;
 	*(volatile uint32_t *)(config + msi_at + 4) = (uint32_t)address;
 	*(volatile uint32_t *)(config + msi_at + 8) = data;
 	word = *(volatile uint32_t *)(config + msi_at);
@@ -883,6 +894,62 @@ transfer_done(unsigned channel, uint64_t element, uint32_t length, uint32_t code
 	channel_queue(1, channels[1].slot_buffer[slot], BUFFER_SIZE);
 }
 
+#define MHI_IRQ_WAIT_MS  1000
+#define MHI_IRQ_VECTORS  3
+
+static uint32_t poll_wait_ms, poll_kick, mhi_irqs;
+static unsigned mhi_irq_attached;
+static bool qrtr_on, polling_wanted, polling;
+
+void hakios_munch_qrtr_kick(void);
+
+void
+hakios_munch_qrtr_kick(void)
+{
+	if (__atomic_load_n(&poll_wait_ms, __ATOMIC_RELAXED) != 0) {
+		__atomic_add_fetch(&poll_kick, 1, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&poll_kick);
+	}
+}
+
+static void
+mhi_irq_arrived(__unused void *context, __unused uint32_t intid)
+{
+	__atomic_add_fetch(&mhi_irqs, 1, __ATOMIC_RELAXED);
+	hakios_munch_qrtr_kick();
+}
+
+static void
+mhi_irq_detach(void)
+{
+	while (mhi_irq_attached != 0) {
+		gic_v3_spi_detach(msi_first + --mhi_irq_attached);
+	}
+}
+
+static bool
+mhi_irq_attach(void)
+{
+	uint32_t mode = 0;
+
+	PE_parse_boot_argn("munch_wifi_irq", &mode, sizeof(mode));
+	if (mode < 2 || msi_first == 0) {
+		return false;
+	}
+	for (; mhi_irq_attached < MHI_IRQ_VECTORS; mhi_irq_attached++) {
+		uint32_t spi = msi_first + mhi_irq_attached;
+
+		if (gic_v3_spi_attach(spi, true, mhi_irq_arrived, NULL) != KERN_SUCCESS) {
+			say("mhi: cannot attach SPI %u, keeping QRTR polling\n", spi);
+			mhi_irq_detach();
+			return false;
+		}
+	}
+	say("mhi: SPIs %u-%u wake the QRTR poller, with a %u ms idle timeout\n",
+	    msi_first, msi_first + MHI_IRQ_VECTORS - 1, MHI_IRQ_WAIT_MS);
+	return true;
+}
+
 /* QRTR's sender (hakios_wifi_qrtr_over()): a datagram to the chip on channel 20; 0, or an errno. */
 int
 hakios_munch_qrtr_send(const void *data, uint32_t length)
@@ -894,29 +961,44 @@ hakios_munch_qrtr_send(const void *data, uint32_t length)
 	}
 	lck_mtx_lock(&transmit_lock);
 	if (!channels[0].started || channels[0].pending >= BUFFERS - 1) {
+		int error = channels[0].started ? ENOBUFS : ENXIO;
+
 		lck_mtx_unlock(&transmit_lock);
-		return channels[0].started ? ENOBUFS : ENXIO;
+		return error;
 	}
 	b = channels[0].write % BUFFERS;
 	memcpy(channels[0].buffers + (uint64_t)b * BUFFER_SIZE, data, length);
 	channel_queue(0, b, length);
 	sent++;
 	lck_mtx_unlock(&transmit_lock);
+	hakios_munch_qrtr_kick();
 	return 0;
 }
 
-static bool qrtr_on;
-static volatile bool polling_wanted, polling;
-
-/* wifi=1: nothing else looks at the rings; QRTR's callbacks run here, and may sleep. A millisecond, as redwood's link. */
+/* QRTR callbacks run here. After ten quiet polls, wait for a send or the next MHI check. */
+#define WIFI_QUIET 10
 static void
 polling_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	polling = true;
-	while (polling_wanted) {
-		events_look(0);
-		events_look(1);
+	uint32_t quiet = 0, last_kicks = 0, last_irqs = 0, wait_ms = __atomic_load_n(&poll_wait_ms, __ATOMIC_RELAXED);
+
+	thread_set_thread_name(current_thread(), "wifi-mhi-qrtr");
+	if (wait_ms != 0 && mhi_irq_attached == 0) {
+		say("mhi: QRTR checks every %u ms after %u quiet polls (wifi_idle)\n", wait_ms, WIFI_QUIET);
+	}
+	while (__atomic_load_n(&polling_wanted, __ATOMIC_ACQUIRE)) {
+		uint32_t kicks = __atomic_load_n(&poll_kick, __ATOMIC_ACQUIRE);
+		bool busy = events_look(0);
+
+		busy |= events_look(1);
 		hakios_wifi_qrtr_input(NULL, 0);
+		uint32_t irqs = __atomic_load_n(&mhi_irqs, __ATOMIC_RELAXED);
+
+		/* The GIC handler wakes this poller; only thread context takes the LX lock. */
+		if (wait_ms != 0 && irqs != last_irqs) {
+			last_irqs = irqs;
+			lx_bus_kick();
+		}
 		if (rd(MHISTATUS) & 4) {
 			say("mhi: THE CHIP SAYS SYSTEM ERROR (status %#x, environment %s): the rings are no longer looked at\n", rd(MHISTATUS),
 			    ee_name(rd(bhi + BHI_EXECENV)));
@@ -926,9 +1008,24 @@ polling_thread(__unused void *parameter, __unused wait_result_t result)
 			rddm_fetch();
 			break;
 		}
-		sleep_ms(1);
+		uint32_t seen = __atomic_load_n(&poll_kick, __ATOMIC_ACQUIRE);
+
+		quiet = busy || kicks != seen || last_kicks != seen ? 0 : MIN(quiet + 1, WIFI_QUIET);
+		last_kicks = seen;
+		if (wait_ms != 0 && quiet >= WIFI_QUIET) {
+			/* Arm first so a kick between the ring check and sleep can't be lost. */
+			assert_wait_timeout((event_t)&poll_kick, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+			if (!__atomic_load_n(&polling_wanted, __ATOMIC_ACQUIRE) ||
+			    __atomic_load_n(&poll_kick, __ATOMIC_ACQUIRE) != seen) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		} else {
+			sleep_ms(1);
+		}
 	}
-	polling = false;
+	__atomic_store_n(&polling, false, __ATOMIC_RELEASE);
 	thread_terminate(current_thread());
 }
 
@@ -1007,10 +1104,18 @@ hakios_munch_mhi_run(vm_offset_t registers, vm_offset_t configuration, unsigned 
 	}
 	if (level >= 9) {
 		thread_t thread;
+		uint32_t idle_ms = 0;
 
-		polling_wanted = true;
+		hakios_idle_arg("wifi_idle", &idle_ms, HAKIOS_IDLE_WIFI);
+		__atomic_store_n(&mhi_irqs, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&poll_wait_ms, mhi_irq_attach() ? MHI_IRQ_WAIT_MS : MIN(idle_ms, 500u), __ATOMIC_RELAXED);
+		__atomic_store_n(&polling, true, __ATOMIC_RELAXED);
+		__atomic_store_n(&polling_wanted, true, __ATOMIC_RELEASE);
 		if (kernel_thread_start(polling_thread, NULL, &thread) != KERN_SUCCESS) {
-			polling_wanted = false;
+			__atomic_store_n(&polling_wanted, false, __ATOMIC_RELEASE);
+			__atomic_store_n(&polling, false, __ATOMIC_RELEASE);
+			__atomic_store_n(&poll_wait_ms, 0, __ATOMIC_RELAXED);
+			mhi_irq_detach();
 			return false;
 		}
 		thread_deallocate(thread);
@@ -1026,19 +1131,27 @@ hakios_munch_mhi_stop(void)
 	if (!chip_mastering) {
 		return;
 	}
-	polling_wanted = false;
-	while (polling) {
+	__atomic_store_n(&polling_wanted, false, __ATOMIC_RELEASE);
+	hakios_munch_qrtr_kick();
+	while (__atomic_load_n(&polling, __ATOMIC_ACQUIRE)) {
 		sleep_ms(1);
 	}
 	if (qrtr_on) {
 		hakios_wifi_qrtr_over(NULL);
 		qrtr_on = false;
 	}
+	lck_mtx_lock(&transmit_lock);
 	channels[0].started = channels[1].started = false;
+	lck_mtx_unlock(&transmit_lock);
 	if (msi_at != 0) {
 		*(volatile uint32_t *)(config + msi_at) &= ~(1u << 16);
 		msi_at = 0;
 	}
+	if (mhi_irq_attached != 0) {
+		mhi_irq_detach();
+		say("mhi: %u QRTR wake interrupts before stop\n", __atomic_load_n(&mhi_irqs, __ATOMIC_RELAXED));
+	}
+	__atomic_store_n(&poll_wait_ms, 0, __ATOMIC_RELAXED);
 	if (chdb != 0) {
 		doorbell(chdb + 8 * DEV_WAKE_DOORBELL, 0);
 	}
@@ -1052,9 +1165,13 @@ hakios_munch_mhi_stop(void)
 void
 hakios_munch_mhi_quiesce(void)
 {
-	polling_wanted = false;
+	__atomic_store_n(&polling_wanted, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&poll_wait_ms, 0, __ATOMIC_RELAXED);
 	if (chip_mastering && msi_at != 0) {
 		*(volatile uint32_t *)(config + msi_at) &= ~(1u << 16);
+	}
+	for (unsigned v = 0; v < mhi_irq_attached; v++) {
+		gic_v3_spi_mask(msi_first + v);
 	}
 	chip_mastering = false;
 }

@@ -163,6 +163,7 @@
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.idle.h>
 #include <sys/errno.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.qrtr.h>
@@ -196,6 +197,7 @@ static char last_write[96] = "nothing written";
 
 /* As in hakios.adreno.c: every line goes to the log the loader reads from another core as well. */
 extern void loader_log_putc(char c);
+extern void thread_set_thread_name(thread_t thread, const char *name);
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -212,8 +214,25 @@ static char kept[64 * 1024];
 static uint32_t kept_at;
 static bool kept_wrapped;
 
+/* Keep recent Wi-Fi outcomes for the loader's bounded log. */
+static char told[64 * 1024];
+static uint32_t told_at;
+static bool told_wrapped;
+
 static void
-say_line(const char *line, bool aloud)
+told_put(const char *s)
+{
+	for (const char *c = s; *c != 0; c++) {
+		told[told_at] = *c;
+		if (++told_at == sizeof(told)) {
+			told_at = 0;
+			told_wrapped = true;
+		}
+	}
+}
+
+static void
+say_line(const char *line, bool aloud, bool remember)
 {
 	if (leaving) {
 		for (const char *c = line; *c != 0; c++) {
@@ -222,6 +241,15 @@ say_line(const char *line, bool aloud)
 		return;
 	}
 	lck_mtx_lock(&say_lock);
+	if (remember && strncmp(line, "lx: heard:", 10) != 0) {
+		char when[24];
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		snprintf(when, sizeof(when), "[%5llu.%01llu] ", ns / NSEC_PER_SEC, ns % NSEC_PER_SEC / (NSEC_PER_SEC / 10));
+		told_put(when);
+		told_put(line);
+	}
 	if (quiet && !aloud) {
 		for (const char *c = line; *c != 0; c++) {
 			kept[kept_at] = *c;
@@ -249,7 +277,7 @@ say(const char *format, ...)
 	va_start(list, format);
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	say_line(line, false);
+	say_line(line, false, false);
 	return length;
 }
 
@@ -263,7 +291,7 @@ hakios_wifi_say(const char *format, ...)
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	say_line(line, false);
+	say_line(line, false, false);
 	return 0;
 }
 
@@ -277,7 +305,7 @@ hakios_wifi_tell(const char *format, ...)
 	va_start(list, format);
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	say_line(line, true);
+	say_line(line, true, true);
 	return 0;
 }
 #define tell hakios_wifi_tell
@@ -297,7 +325,7 @@ say_kept(void)
 			piece[k] = kept[(kept_wrapped ? kept_at + i + k : i + k) % sizeof(kept)];
 		}
 		piece[n] = 0;
-		say_line(piece, true);
+		say_line(piece, true, false);
 	}
 }
 #define printf say
@@ -351,6 +379,14 @@ hakios_wifi_option(const char *name)
 
 	if (strcmp(name, "wifi_quiet") == 0) {
 		return quiet;
+	}
+	if (strcmp(name, "wifi_idle") == 0) {
+		hakios_idle_arg("wifi_idle", &value, HAKIOS_IDLE_WIFI);
+		return value;
+	}
+	if (strcmp(name, "wifi_wq_idle") == 0) {
+		hakios_idle_arg("wifi_wq_idle", &value, HAKIOS_IDLE_WIFI_WQ);
+		return value;
 	}
 	if (PE_parse_boot_argn(name, &value, sizeof(value))) {
 		return value;
@@ -3049,10 +3085,14 @@ qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to, const void 
 	return qrtr_out_packet(QRTR_DATA, port->number, node, to, data, (uint32_t)length);
 }
 
+/* Local service lookups need the same wake as outgoing QRTR traffic. */
+extern void hakios_munch_qrtr_kick(void) __attribute__((weak));
+
 static int
 qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance)
 {
 	int error = ENOSPC;
+	bool wake = false;
 
 	lck_mtx_lock(&qrtr_lock);
 	for (unsigned l = 0; l < 4 && error != 0 && port != NULL && port->number != 0; l++) {
@@ -3062,9 +3102,13 @@ qrtr_lookup(struct hakios_qrtr_port *port, uint32_t service, uint32_t version, u
 			port->lookups[l].asked = true;
 			port->lookups[l].fresh = true;
 			error = 0;
+			wake = qrtr_link == hakios_munch_qrtr_send;
 		}
 	}
 	lck_mtx_unlock(&qrtr_lock);
+	if (wake && hakios_munch_qrtr_kick != NULL) {
+		hakios_munch_qrtr_kick();
+	}
 	return error;
 }
 
@@ -3287,6 +3331,7 @@ step_link(void)
 		printf("wifi: %u: no thread\n", step);
 		return false;
 	}
+	thread_set_thread_name(thread, "wifi:link_thread");
 	link_thread_is = thread;
 	thread_deallocate(thread);
 	for (unsigned ms = 0; ms < 5000 && !glink.open && !glink.broken; ms++) {
@@ -3736,7 +3781,7 @@ smmu_look(void)
 static struct {
 	uint32_t wanted;                /* wifi_smmu */
 	uint32_t stream, stream_mask;   /* what the match register is to match: RADIO_STREAM, RADIO_STREAM_MASK but on munch */
-	bool found, on;
+	bool on;
 	uint32_t page, pages;           /* of the SMMU's registers: a page's size, and how many before the contexts' */
 	uint32_t match, context;        /* the stream match register and the context taken for the radio */
 	uint32_t old_smr, old_s2cr, old_sctlr;
@@ -3809,6 +3854,8 @@ static bool
 radio_space_find(void)
 {
 	bool used[256] = { false };
+	uint32_t stream = radio_space.stream != 0 ? radio_space.stream : RADIO_STREAM;
+	uint32_t mask = radio_space.stream != 0 ? radio_space.stream_mask : RADIO_STREAM_MASK;
 	uint32_t scr0 = get(&apps_smmu, "scr0", SMMU_SCR0), idr0 = get(&apps_smmu, "idr0", SMMU_IDR0);
 	uint32_t idr1 = get(&apps_smmu, "idr1", SMMU_IDR1), matches = idr0 & 0xff, contexts = idr1 & 0xff;
 
@@ -3831,6 +3878,10 @@ radio_space_find(void)
 			printf("wifi: %u: match register %u is in use: stream %#x mask %#x, s2cr %#x\n", step, n, smr & 0x7fff,
 			    smr >> 16 & 0x7fff, s2cr);
 			used[s2cr & 0xff] = true;
+			if (smr == (1u << 31 | 0x1d01u) && ((stream ^ 0x1d01u) & ~mask) == 0) {
+				printf("wifi: %u: the requested stream overlaps the X55's match %u\n", step, n);
+				return false;
+			}
 		} else if (radio_space.match == ~0u) {
 			radio_space.match = n;
 			radio_space.old_smr = smr;
@@ -3844,7 +3895,13 @@ radio_space_find(void)
 		return false;
 	}
 	apps_smmu_second.phys = apps_smmu.phys + radio_space.page;
-	apps_smmu_context.phys = apps_smmu.phys + (radio_space.pages + radio_space.context) * radio_space.page;
+	uint32_t context_phys = apps_smmu.phys + (radio_space.pages + radio_space.context) * radio_space.page;
+
+	if (apps_smmu_context.base != 0 && apps_smmu_context.phys != context_phys) {
+		ml_io_unmap(apps_smmu_context.base, apps_smmu_context.size);
+		apps_smmu_context.base = 0;
+	}
+	apps_smmu_context.phys = context_phys;
 	printf("wifi: %u: free: match register %u (smr %#x, s2cr %#x) and context %u, whose registers are at %#x; the SMMU's "
 	    "pages are of %#x bytes, %u before the contexts'\n", step, radio_space.match, radio_space.old_smr,
 	    radio_space.old_s2cr, radio_space.context, apps_smmu_context.phys, radio_space.page, radio_space.pages);
@@ -3858,7 +3915,6 @@ radio_space_find(void)
 		    "alone\n", step, radio_space.context);
 		return false;
 	}
-	radio_space.found = true;
 	return true;
 }
 
@@ -3984,7 +4040,7 @@ radio_map(uint64_t physical, uint64_t size, uint64_t attributes, unsigned long l
 		return true;
 	}
 	lck_mtx_lock(&hakios_smmu_lock);       /* (the sound may be looking for a free context at the same time) */
-	if ((!radio_space.found && !radio_space_find()) || !radio_enter(*address, physical, size, attributes)) {
+	if ((!radio_space.on && !radio_space_find()) || !radio_enter(*address, physical, size, attributes)) {
 		lck_mtx_unlock(&hakios_smmu_lock);
 		return false;
 	}
@@ -3995,9 +4051,9 @@ radio_map(uint64_t physical, uint64_t size, uint64_t attributes, unsigned long l
 		lck_mtx_unlock(&hakios_smmu_lock);
 		return on;
 	}
-	lck_mtx_unlock(&hakios_smmu_lock);
 	put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, radio_space.context);
 	put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
+	lck_mtx_unlock(&hakios_smmu_lock);
 	return true;
 }
 
@@ -4056,11 +4112,19 @@ hakios_wifi_radio_space_want(uint32_t stream, uint32_t mask)
 	radio_space.stream_mask = mask;
 }
 
-/*
- * Where the device's addresses begin, before the first is handed out: the device tree's pool for it, as Android has
- * it. The QCA6390's is RADIO_ADDRESSES (cnss_pci_iommu_group); the POCO F4's X55 has 0x20000000 (qcom,mhi@0's
- * mhi_0_iommu_group, qcom,iommu-dma-addr-pool), and at 0xa0000000 its boot ROM failed to read its boot loader.
- */
+/* The next address handed out starts on `align` (a power of two): a ring the device wants aligned to its size. */
+void hakios_wifi_radio_space_align(uint64_t align);
+void
+hakios_wifi_radio_space_align(uint64_t align)
+{
+	if (align > 4096 && (align & (align - 1)) == 0) {
+		uint64_t base = radio_space.base != 0 ? radio_space.base : RADIO_ADDRESSES;
+
+		radio_space.next = ((base + radio_space.next + align - 1) & ~(align - 1)) - base;
+	}
+}
+
+/* Set the start of the DMA window before the first mapping. */
 void
 hakios_wifi_radio_space_base(uint64_t base)
 {
@@ -4112,12 +4176,15 @@ radio_space_try(void)
 {
 	bool as_found;
 
+	lck_mtx_lock(&hakios_smmu_lock);
 	if (!radio_space_find() || !radio_enter(RADIO_ADDRESSES, 0, 0, RADIO_PTE)) {
+		lck_mtx_unlock(&hakios_smmu_lock);
 		return;
 	}
 	as_found = radio_space_on();
+	lck_mtx_unlock(&hakios_smmu_lock);
 	sleep_ms(pause_ms);
-	radio_space_off();
+	hakios_wifi_radio_space_off();
 	printf("wifi: %u: %s\n", step, as_found ? "THE SMMU TOOK A CONTEXT FOR THE RADIO'S STREAM, and it has been taken back" :
 	    "THE SMMU DID NOT TAKE A CONTEXT FOR THE RADIO'S STREAM");
 }
@@ -4216,42 +4283,68 @@ hakios_wifi_radio_address(uint8_t *address)
  * the name on its first line, the passphrase on its second (userland/build.sh takes it from
  * fw-wifi/network, which is in no repository). Not a boot argument: those are echoed by the
  * loader and printed with a panic. The log says how long the two are, and nothing else of them.
+ * Ordered credentials from xiongnemo/hakios-alioth. Separate network pairs with optional blank lines.
  */
-bool
-hakios_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length)
+static bool
+wifi_network_at(unsigned index, uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length,
+    bool speak)
 {
 	uint64_t size = 0;
-	const uint8_t *file = image_file("network", &size), *end = file + size, *line = file;
-	unsigned lengths[2] = { 0, 0 }, sizes[2] = { *name_length, *passphrase_length };
+	const uint8_t *file = image_file("network", &size), *end, *line;
+	size_t lengths[2] = { 0, 0 };
+	unsigned sizes[2] = { *name_length, *passphrase_length };
 	uint8_t *where[2] = { name, passphrase };
 
 	if (file == NULL) {
-		printf("wifi: %u: which network to join: none was given (fw/network of the small image)\n", step);
+		if (speak) {
+			printf("wifi: %u: which network to join: none was given (fw/network of the small image)\n", step);
+		}
 		return false;
 	}
-	for (unsigned n = 0; n < 2 && line < end; n++) {
-		const uint8_t *stop = line;
-
-		while (stop < end && *stop != '\n') {
-			stop++;
+	line = file;
+	end = file + size;
+	for (unsigned pair = 0; pair <= index; pair++) {
+		while (line < end && (*line == '\n' || (*line == '\r' && line + 1 < end && line[1] == '\n'))) {
+			line++;
 		}
-		lengths[n] = (unsigned)(stop - line) - (stop > line && stop[-1] == '\r' ? 1 : 0);
-		if (lengths[n] > sizes[n]) {
-			lengths[n] = 0;
-		} else {
-			memcpy(where[n], line, lengths[n]);
+		for (unsigned n = 0; n < 2; n++) {
+			const uint8_t *stop;
+			if (line >= end) {
+				return false;           /* (fewer networks than that) */
+			}
+			stop = line;
+			while (stop < end && *stop != '\n') {
+				stop++;
+			}
+			lengths[n] = (size_t)(stop - line) - (stop > line && stop[-1] == '\r' ? 1 : 0);
+			if (pair == index) {
+				if (lengths[n] > sizes[n]) {
+					lengths[n] = 0;
+				} else {
+					memcpy(where[n], line, lengths[n]);
+				}
+			}
+			line = stop == end ? end : stop + 1;
 		}
-		line = stop + 1;
 	}
-	printf("wifi: %u: which network to join: a name of %u bytes and a passphrase of %u bytes were given%s\n", step,
-	    lengths[0], lengths[1], lengths[0] == 0 || lengths[1] < 8 || lengths[1] > 63 ? ": NOT A NAME OF 1 TO 32 BYTES AND A "
-	    "PASSPHRASE OF 8 TO 63" : "");
+	if (speak) {
+		printf("wifi: %u: which network to join (number %u of the file): a name of %zu bytes and a passphrase of %zu bytes "
+		    "were given%s\n", step, index + 1, lengths[0], lengths[1], lengths[0] == 0 || lengths[1] < 8 || lengths[1] > 63 ?
+		    ": NOT A NAME OF 1 TO 32 BYTES AND A PASSPHRASE OF 8 TO 63" : "");
+	}
 	if (lengths[0] == 0 || lengths[1] < 8 || lengths[1] > 63) {
 		return false;
 	}
-	*name_length = lengths[0];
-	*passphrase_length = lengths[1];
+	*name_length = (unsigned)lengths[0];
+	*passphrase_length = (unsigned)lengths[1];
 	return true;
+}
+
+/* (the file's first network: what the lx side asks for) */
+bool
+hakios_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, unsigned *passphrase_length)
+{
+	return wifi_network_at(0, name, name_length, passphrase, passphrase_length, true);
 }
 
 /* ---- all of it together ---------------------------------------------------------------------------- */
@@ -4344,9 +4437,23 @@ hakios_wifi_stop(void)
 void
 hakios_wifi_quiesce(void)
 {
+	if (told_at != 0 || told_wrapped) {
+		/* (no lock: one processor is left, its interrupts off) */
+		static const char banner[] = "\n--- wifi: what was said aloud during the run, again ---\n";
+		uint32_t length = told_wrapped ? sizeof(told) : told_at;
+
+		for (const char *c = banner; *c != 0; c++) {
+			loader_log_putc(*c);
+		}
+		for (uint32_t i = 0; i < length; i++) {
+			loader_log_putc(told[(told_wrapped ? told_at + i : i) % sizeof(told)]);
+		}
+		told_at = 0;
+		told_wrapped = false;
+	}
 	hakios_apple80211_summary();           /* (also when the run is ended from the phone: five fingers) */
 	if (hakios_soc_is("sm8250")) {
-		hakios_munch_wifi_quiesce();   /* (the card, if it is still up, can reach no memory after this) */
+		hakios_munch_wifi_quiesce();
 		radio_space_off();
 		return;
 	}
@@ -4375,7 +4482,7 @@ steps_over(uint32_t done)
 		dsp_shutdown("the steps are over");
 	}
 	if (!dsp_started) {
-		radio_space_off();              /* (if the DSP could not be shut down in order: all the same) */
+		hakios_wifi_radio_space_off();   /* (if the DSP could not be shut down in order: all the same) */
 	}
 	lck_mtx_unlock(&dsp_lock);
 }
@@ -4387,11 +4494,11 @@ steps_over(uint32_t done)
 static void
 join_given(uint64_t began)
 {
-	static struct hakios_sta_join what;
+	struct hakios_sta_join list[HAKIOS_STA_STANDING_MOST] = { 0 };
 	struct hakios_sta_state *state;
-	unsigned name_length = sizeof(what.ssid), passphrase_length = sizeof(what.passphrase);
 	uint64_t size = 0;
 	uint32_t given = 1;
+	unsigned count = 0;
 	int error;
 
 	if (image_file("network", &size) == NULL) {
@@ -4402,16 +4509,28 @@ join_given(uint64_t began)
 		tell("wifi: the network of the file is not joined at the start (wifi_file=0): the radio waits to be asked\n");
 		return;
 	}
-	bzero(&what, sizeof(what));
-	if (!hakios_wifi_network(what.ssid, &name_length, what.passphrase, &passphrase_length)) {
+	/* The station tries the file's networks in order. */
+	for (unsigned i = 0; i < HAKIOS_STA_STANDING_MOST; i++) {
+		unsigned name_length = sizeof(list[0].ssid), passphrase_length = sizeof(list[0].passphrase);
+
+		if (!wifi_network_at(i, list[count].ssid, &name_length, list[count].passphrase, &passphrase_length, true)) {
+			memset_s(&list[count], sizeof(list[count]), 0, sizeof(list[count]));      /* (not there, or not a network: the log said which) */
+			continue;
+		}
+		list[count].ssid_length = (uint8_t)name_length;
+		list[count].passphrase_length = (uint8_t)passphrase_length;
+		list[count].security = HAKIOS_STA_WPA2_PSK;
+		count++;
+	}
+	if (count == 0) {
 		tell("wifi: the network given in fw/network is not a name and a passphrase: nothing is joined\n");
 		return;
 	}
-	what.ssid_length = (uint8_t)name_length;
-	what.passphrase_length = (uint8_t)passphrase_length;
-	what.security = HAKIOS_STA_WPA2_PSK;
-	error = hakios_sta_ask_join_standing(&what);
-	bzero(&what, sizeof(what));
+	if (count > 1) {
+		tell("wifi: fw/network names %u networks: the first that joins is the one\n", count);
+	}
+	error = hakios_sta_ask_join_standing_list(list, count);
+	memset_s(list, sizeof(list), 0, sizeof(list));
 	for (unsigned waited = 0; error == 0 && hakios_sta_busy() && waited < 300; waited++) {
 		sleep_ms(100);
 	}
@@ -4422,6 +4541,10 @@ join_given(uint64_t began)
 	if (state->phase == HAKIOS_STA_JOINED) {
 		tell("wifi: THE NETWORK OF THE FILE IS JOINED, %llu.%llu s after the kernel began on the radio\n", (now_us() - began) /
 		    1000000, (now_us() - began) / 100000 % 10);
+	} else if (hakios_sta_retrying()) {
+		tell("wifi: the network of the file is not joined yet (%d, %d): it is tried again by itself (hakios.sta.c). The last "
+		    "of what was said:\n", error, state->last_error);
+		say_kept();
 	} else {
 		tell("wifi: THE NETWORK OF THE FILE IS NOT JOINED (%d, %d): the radio waits to be asked. The last of what was said:\n",
 		    error, state->last_error);
@@ -4537,6 +4660,7 @@ munch_wifi_init(void)
 		tell("wifi: no thread: the radio is not brought up\n");
 		return;
 	}
+	thread_set_thread_name(thread, "wifi:munch_whole_thread");
 	thread_deallocate(thread);
 	tell("wifi: the radio is being brought up beside the system's start (wifi=1)\n");
 }
@@ -4594,6 +4718,7 @@ hakios_wifi_init(void)
 			tell("wifi: no thread: the radio is not brought up\n");
 			return;
 		}
+		thread_set_thread_name(thread, "wifi:whole_thread");
 		thread_deallocate(thread);
 		tell("wifi: the radio is being brought up beside the system's start (wifi=1)\n");
 		return;

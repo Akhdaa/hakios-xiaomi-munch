@@ -1,4 +1,6 @@
 /*
+ * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/wifi/lx/src/lx_bus.c), APSL 2.0.
+ *
  * The radio's bus, for as long as ath11k's own (ahb.c, pcic.c) is not built: what stands between
  * the driver's core and this phone's WCN6750. It does what ahb.c's probe does for this chip, in
  * its order, with what the files built so far need of it -- the chip's registers through the
@@ -61,9 +63,9 @@ static struct {
 	unsigned reads, writes, said, refused;
 	u32 last, last_value;			/* the register written last, and with what ... */
 	unsigned again;				/* ... and how many writes to it in a row have not been said */
-	volatile bool looking;			/* the thread that looks at the copy engines is wanted ... */
-	volatile bool looks;			/* ... and runs */
-	volatile bool data;			/* ... and looks at the data path's rings as well */
+	bool looking;			/* the thread that looks at the copy engines is wanted ... */
+	bool looks;			/* ... and runs */
+	bool data;			/* ... and looks at the data path's rings as well */
 	unsigned same;				/* it has written a ring's pointer what it held so many times */
 
 	/* the radio's interrupts (wifi_irq=1): what the copy engines and the data path's groups are taken care of on */
@@ -72,7 +74,20 @@ static struct {
 	int ce_vector[CE_COUNT_MAX];		/* a copy engine's vector, -1: it has none (ce.c: CE_ATTR_DIS_INTR) */
 	int group_vector[ATH11K_EXT_IRQ_GRP_NUM_MAX];
 	unsigned long long late;		/* work the thread found that no interrupt had brought */
+	unsigned kicks, idle_ms;				/* protected by lx_os_lock */
 } bus;
+
+/* A host frame or a transport IRQ can end a long polling wait. */
+void
+lx_bus_kick(void)
+{
+	lx_os_lock();
+	if (__atomic_load_n(&bus.looking, __ATOMIC_RELAXED) && bus.idle_ms != 0 && !bus.irq) {
+		bus.kicks++;
+		lx_os_wakeup(&bus.kicks);
+	}
+	lx_os_unlock();
+}
 
 /*
  * The radio's interrupt vectors, as pcic.c has them for this chip: 28 of the node's 32, ten for the
@@ -242,7 +257,7 @@ said_write(u32 offset, u32 value)
 	} pointers[24];				/* while the copy engines are looked at: what each pointer was moved to last */
 	static unsigned row;
 
-	if (bus.looks) {
+	if (__atomic_load_n(&bus.looks, __ATOMIC_ACQUIRE)) {
 		for (unsigned i = 0; i < nitems(pointers); i++) {
 			if (pointers[i].offset == offset || pointers[i].offset == 0) {
 				bool moved = pointers[i].offset == 0 || pointers[i].value != value;
@@ -363,15 +378,55 @@ bus_write32(struct ath11k_base *ab, u32 offset, u32 value)
  */
 #define DATA_BUDGET	64
 
+/* After ten quiet looks, polling can sleep until the next deadline or a kick. */
+#define BUS_QUIET	10
+
+/* Aggregate ring activity for the first ten minutes of idle diagnostics. */
+static struct {
+	unsigned long long looks, data, kicked, waits;
+	unsigned long long group[ATH11K_EXT_IRQ_GRP_NUM_MAX];
+	unsigned said;
+} ring_count;
+
+static void
+ring_count_say(void)
+{
+	char groups[160] = "";
+	size_t n = 0;
+
+	for (unsigned i = 0; i < ATH11K_EXT_IRQ_GRP_NUM_MAX && n + 24 < sizeof(groups); i++) {
+		if (ring_count.group[i] != 0) {
+			n += (size_t)snprintf(groups + n, sizeof(groups) - n, " %u:%llu", i, ring_count.group[i]);
+		}
+	}
+	lx_tell("lx: rings, the last minute: %llu looks, %llu with a data group's work (by group:%s), %llu with a kick, "
+	    "%llu long waits\n", ring_count.looks, ring_count.data, groups[0] ? groups : " none", ring_count.kicked,
+	    ring_count.waits);
+	memset(&ring_count, 0, offsetof(typeof(ring_count), said));
+}
+
 static void
 bus_looks(void *argument)
 {
 	struct ath11k_base *ab = argument;
-	unsigned long long said = lx_os_nanoseconds();
+	unsigned long long said = lx_os_nanoseconds(), counted = said;
+	unsigned idle_ms, quiet = 0, kicks;
+	bool looking;
+	/* Groups reporting work in 99% of a 1000-look window are still
+	 * serviced, but their work does not reset the next window's idle count. */
+	unsigned window = 0, wgroup[ATH11K_EXT_IRQ_GRP_NUM_MAX] = { 0 }, steady = 0, steady_said = 0;
 
-	bus.looks = true;
-	while (bus.looking) {
-		bool more = false;
+	lx_os_lock();
+	idle_ms = bus.idle_ms;
+	kicks = bus.kicks;
+	looking = __atomic_load_n(&bus.looking, __ATOMIC_RELAXED);
+	lx_os_unlock();
+	memset(&ring_count, 0, sizeof(ring_count));
+	if (idle_ms != 0 && !bus.irq) {
+		lx_tell("lx: the rings are looked at %u ms apart after %u quiet looks (wifi_idle)\n", idle_ms, BUS_QUIET);
+	}
+	while (looking) {
+		bool more = false, busy = false;
 
 		if (lx_os_nanoseconds() - said > 300000000000ull) {	/* every five minutes: how the station and memory stand */
 			said = lx_os_nanoseconds();
@@ -388,20 +443,70 @@ bus_looks(void *argument)
 		for (unsigned i = 0; i < ab->hw_params.ce_count; i++) {
 			ath11k_ce_per_engine_service(ab, i);
 		}
-		for (unsigned i = 0; bus.data && i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
+		for (unsigned i = 0; __atomic_load_n(&bus.data, __ATOMIC_ACQUIRE) && i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
 			int done = ath11k_dp_service_srng(ab, &ab->ext_irq_grp[i], DATA_BUDGET);
 
 			more |= done >= DATA_BUDGET;
+			if (idle_ms != 0 && done > 0) {
+				wgroup[i]++;
+				busy |= !(steady & (1u << i));
+			}
+			if (idle_ms != 0) {
+				ring_count.group[i] += done > 0;
+			}
 			bus.late += bus.irq && done > 0;
 		}
 		if (bus.irq) {
 			mutex_unlock(&bus.service);
 		}
-		if (!more) {
-			lx_pause_ms(bus.irq ? 100 : 1);
+		if (idle_ms != 0) {
+			ring_count.looks++;
+			ring_count.data += busy;
 		}
+		if (idle_ms != 0 && ++window >= 1000) {
+			unsigned was = steady;
+
+			steady = 0;
+			for (unsigned i = 0; i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
+				steady |= wgroup[i] * 100 >= window * 99 ? 1u << i : 0;
+				wgroup[i] = 0;
+			}
+			window = 0;
+			if (steady != was && steady_said++ < 10) {
+				lx_tell("lx: rings: data groups %#x had work at every look: not counted as activity (wifi_idle)\n",
+				    steady);
+			}
+		}
+		if (idle_ms != 0 && lx_os_nanoseconds() - counted > 60000000000ull) {
+			counted = lx_os_nanoseconds();
+			if (ring_count.said++ < 10) {
+				ring_count_say();
+			}
+		}
+		lx_os_lock();
+		looking = __atomic_load_n(&bus.looking, __ATOMIC_RELAXED);
+		if (idle_ms != 0 && bus.kicks != kicks) {
+			kicks = bus.kicks;
+			busy = true;
+			ring_count.kicked++;
+			more = true;
+		}
+		quiet = busy ? 0 : MIN(quiet + 1, BUS_QUIET);
+		if (looking && !more) {
+			if (!bus.irq && idle_ms != 0 && quiet >= BUS_QUIET) {
+				ring_count.waits++;
+				lx_os_sleep(&bus.kicks, idle_ms * 1000000ull);
+			} else {
+				lx_os_sleep(&bus.looking, (bus.irq ? 100 : 1) * 1000000ull);
+			}
+			looking = __atomic_load_n(&bus.looking, __ATOMIC_RELAXED);
+		}
+		lx_os_unlock();
 	}
-	bus.looks = false;
+	lx_os_lock();
+	__atomic_store_n(&bus.looks, false, __ATOMIC_RELEASE);
+	lx_os_wakeup(&bus.looks);
+	lx_os_unlock();
 }
 
 /*
@@ -413,17 +518,21 @@ bus_looks(void *argument)
 static void
 bus_quiet(void)
 {
-	if (bus.irq && bus.looking) {
+	if (bus.irq && __atomic_load_n(&bus.looking, __ATOMIC_ACQUIRE)) {
 		irq_say();
 	}
 	if (bus.irq) {
 		lx_os_irq_detach_all();
 	}
-	bus.data = false;
-	bus.looking = false;
-	while (bus.looks) {
-		lx_pause_ms(1);
+	lx_os_lock();
+	__atomic_store_n(&bus.data, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&bus.looking, false, __ATOMIC_RELEASE);
+	lx_os_wakeup(&bus.kicks);
+	lx_os_wakeup(&bus.looking);
+	while (__atomic_load_n(&bus.looks, __ATOMIC_RELAXED)) {
+		lx_os_sleep(&bus.looks, 0);
 	}
+	lx_os_unlock();
 	say_repeats();
 }
 
@@ -523,17 +632,44 @@ lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi
 	if (msg_id == QMI_WLANFW_WLAN_MODE_REQ_V01) {
 		u32 mode = ((const struct qmi_wlanfw_wlan_mode_req_msg_v01 *)structure)->mode;
 
-		if (mode != ATH11K_FIRMWARE_MODE_NORMAL && bus.looking) {
+		if (mode != ATH11K_FIRMWARE_MODE_NORMAL && __atomic_load_n(&bus.looking, __ATOMIC_ACQUIRE)) {
 			printf("lx: the driver asks for mode %u while the copy engines are still looked at: they are let go of first\n",
 			    mode);
 		}
 		if (mode != ATH11K_FIRMWARE_MODE_NORMAL) {
 			bus_quiet();
 		}
+		/*
+		 * From xiongnemo/hakios-alioth (8f4b0b0). Munch's MHI queues the packet;
+		 * the separate QMI transaction wait is where the missing reply costs time.
+		 * wifi_off_wait=N  Wait up to N ms for the PCIe WLAN-off reply (0: normal timeout).
+		 */
+		if (bus.pcie && mode == ATH11K_FIRMWARE_MODE_OFF) {
+			unsigned wait_ms = lx_os_option("wifi_off_wait");
+
+			txn->wlan_off_wait_ms = min_t(unsigned, wait_ms, ATH11K_QMI_WLANFW_TIMEOUT_MS);
+		}
 		bus.mission = mode == ATH11K_FIRMWARE_MODE_NORMAL;
 		lx_tell("lx: the firmware is asked for mode %u (0: mission, 4: off, 7: calibration)\n", mode);
 	}
 	return (qmi_send_request(qmi, sq, txn, msg_id, largest, ei, structure));
+}
+
+/*
+ * The caller waits only after a successful send. Keep any actual reply or transport error.
+ * On a shortened WLAN-off timeout, ath11k accepts -ENETRESET and proceeds with shutdown.
+ */
+int
+lx_qmi_txn_wait(struct qmi_txn *txn, unsigned long timeout)
+{
+	unsigned wait_ms = txn->wlan_off_wait_ms;
+
+	if (wait_ms == 0) {
+		return qmi_txn_wait(txn, timeout);
+	}
+	int ret = hakios_qmi_txn_wait_ms(txn, wait_ms);
+
+	return ret == -ETIMEDOUT ? -ENETRESET : ret;
 }
 
 /* ---- the radio's interrupts ---------------------------------------------------------------------- */
@@ -559,10 +695,10 @@ irq_group(void *argument)
 
 	mutex_lock(&bus.service);
 	do {
-		done = bus.data ? ath11k_dp_service_srng(group->ab, group, DATA_BUDGET) : 0;
+		done = __atomic_load_n(&bus.data, __ATOMIC_ACQUIRE) ? ath11k_dp_service_srng(group->ab, group, DATA_BUDGET) : 0;
 	} while (done >= DATA_BUDGET);
 	mutex_unlock(&bus.service);
-	if (bus.data) {
+	if (__atomic_load_n(&bus.data, __ATOMIC_ACQUIRE)) {
 		lx_os_irq_enable(bus.group_vector[group->grp_id]);
 	}
 }
@@ -685,9 +821,19 @@ bus_start(struct ath11k_base *ab)
 			}
 		}
 	}
-	bus.looking = true;
+	unsigned idle_ms = lx_os_option("wifi_idle");
+
+	lx_os_lock();
+	bus.idle_ms = MIN(idle_ms, 500u);
+	__atomic_store_n(&bus.looks, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&bus.looking, true, __ATOMIC_RELEASE);
+	lx_os_unlock();
 	if (lx_os_thread("wifi-rings", bus_looks, ab) != 0) {
-		bus.looking = false;
+		lx_os_lock();
+		__atomic_store_n(&bus.looking, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&bus.looks, false, __ATOMIC_RELEASE);
+		lx_os_wakeup(&bus.looks);
+		lx_os_unlock();
 		return (-ENOMEM);
 	}
 	return (0);
@@ -760,7 +906,8 @@ bus_irq_enable(struct ath11k_base *ab)
 		ab->ext_irq_grp[i].ab = ab;
 		ab->ext_irq_grp[i].grp_id = i;
 	}
-	bus.data = true;
+	__atomic_store_n(&bus.data, true, __ATOMIC_RELEASE);
+	lx_bus_kick();
 	for (unsigned i = 0; bus.irq && i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
 		if (bus.group_vector[i] >= 0) {
 			lx_os_irq_enable((unsigned)bus.group_vector[i]);
@@ -877,6 +1024,33 @@ say_radio(struct ath11k_base *ab)
 
 static struct ath11k_base *volatile driver;	/* the driver, while it is up: between lx_start() and lx_stop() */
 
+/* Report counters from the driver's receive error rings. */
+void
+lx_rx_errors(void)
+{
+	struct ath11k_base *ab = driver;
+	char line[320];
+	int at;
+
+	if (ab == NULL) {
+		return;
+	}
+	at = snprintf(line, sizeof(line), "lx: the driver's receive errors: %u frames to its error ring; DMA's by code:",
+	    ab->soc_stats.err_ring_pkts);
+	for (int i = 0; i < HAL_REO_ENTR_RING_RXDMA_ECODE_MAX && at < (int)sizeof(line) - 24; i++) {
+		if (ab->soc_stats.rxdma_error[i] != 0) {
+			at += snprintf(line + at, sizeof(line) - at, " %d: %u", i, ab->soc_stats.rxdma_error[i]);
+		}
+	}
+	at += snprintf(line + at, sizeof(line) - at, "; reordering's by code:");
+	for (int i = 0; i < HAL_REO_DEST_RING_ERROR_CODE_MAX && at < (int)sizeof(line) - 24; i++) {
+		if (ab->soc_stats.reo_error[i] != 0) {
+			at += snprintf(line + at, sizeof(line) - at, " %d: %u", i, ab->soc_stats.reo_error[i]);
+		}
+	}
+	lx_tell("%s\n", line);
+}
+
 int
 lx_start(void)
 {
@@ -972,7 +1146,7 @@ lx_start(void)
 	    lx_os_nanoseconds() - began < 60000000000ull) {
 		lx_pause_ms(10);
 	}
-	up = test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) && bus.looks;
+	up = test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) && __atomic_load_n(&bus.looks, __ATOMIC_ACQUIRE);
 	lx_tell("lx: %llu ms after its start the driver %s; its flags: %#lx\n", (lx_os_nanoseconds() - began) / 1000000ull,
 	    up ? "IS UP as far as it is built: the firmware has said \"unified ready\"" : test_bit(ATH11K_FLAG_REGISTERED,
 	    &ab->dev_flags) ? "HAS GIVEN UP on the way and wound itself down" : "HAS NOT GOT THROUGH its exchange with the firmware",
@@ -1023,6 +1197,13 @@ lx_stop(void)
 		return;
 	}
 	driver = NULL;
+	/*
+	 * The QRTR transport outlives the driver. Drop late QMI events while
+	 * tearing down IRQ mode so a server exit cannot start crash recovery.
+	 */
+	if (lx_os_option("wifi_irq")) {
+		set_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
+	}
 	lx_station_withdraw();
 	lx_station_leave();
 	ath11k_core_deinit(ab);

@@ -1,4 +1,6 @@
 /*
+ * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/wifi/lx/src/lx_base.c), APSL 2.0.
+ *
  * What the driver's files ask of a Linux kernel around them, as far as the files built so far
  * ask it: locks, sleeping and waking, work queues, timers, memory, memory the radio reads and
  * writes, socket buffers, firmware files. The headers that declare all this are FreeBSD's
@@ -247,18 +249,63 @@ static struct {
 	unsigned long when;
 } later[16];
 
+/*
+ * With wifi_idle above 2 ms, wait until the earliest timer or delayed work deadline,
+ * bounded by the configured timeout. Arming or cancelling work wakes the ticker.
+ * The driver reads jiffies directly, so its clock can advance in steps of up to
+ * wifi_idle milliseconds while idle. The default is a 2 ms cadence.
+ */
+static unsigned
+ticker_wait_ms(unsigned idle_ms, unsigned long now)
+{
+	unsigned long soonest = idle_ms;
+
+	if (idle_ms <= 2) {
+		return (2);
+	}
+	for (unsigned i = 0; i < nitems(armed); i++) {
+		if (armed[i] != NULL) {
+			long left = (long)(armed[i]->expires - now);
+
+			soonest = left < 2 ? 2 : (unsigned long)left < soonest ? (unsigned long)left : soonest;
+		}
+	}
+	for (unsigned i = 0; i < nitems(later); i++) {
+		if (later[i].work != NULL) {
+			long left = (long)(later[i].when - now);
+
+			soonest = left < 2 ? 2 : (unsigned long)left < soonest ? (unsigned long)left : soonest;
+		}
+	}
+	return ((unsigned)soonest);
+}
+
+static unsigned ticker_idle_ms;
+static unsigned long long ticker_began;
+
 static void
 ticker(void *argument)
 {
 	unsigned long long began = lx_os_nanoseconds();
+	unsigned idle_ms = lx_os_option("wifi_idle");
 
+	idle_ms = idle_ms > 500 ? 500 : idle_ms;
+	lx_os_lock();
+	ticker_idle_ms = idle_ms;
+	ticker_began = began;
+	lx_os_unlock();
+	if (idle_ms > 2) {
+		lx_tell("lx: the ticker sleeps until what is due, at most %u ms (wifi_idle)\n", idle_ms);
+	}
 	for (;;) {
 		struct timer_list *due = NULL;
 		struct delayed_work *work = NULL;
 		struct workqueue_struct *queue = NULL;
 
 		lx_os_lock();
-		lx_os_sleep(&jiffies, 2 * 1000000ull);
+		unsigned long now = (unsigned long)((lx_os_nanoseconds() - began) / 1000000ull);
+
+		lx_os_sleep(&jiffies, ticker_wait_ms(idle_ms, now) * 1000000ull);
 		jiffies = (unsigned long)((lx_os_nanoseconds() - began) / 1000000ull);
 		for (unsigned i = 0; i < nitems(armed) && due == NULL; i++) {
 			if (armed[i] != NULL && (long)(jiffies - armed[i]->expires) >= 0) {
@@ -313,7 +360,11 @@ linux_queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed
 	if (slot >= 0) {
 		later[slot].work = dwork;
 		later[slot].queue = wq;
-		later[slot].when = jiffies + delay;
+		later[slot].when = (ticker_idle_ms > 2 ?
+		    (unsigned long)((lx_os_nanoseconds() - ticker_began) / 1000000ull) : jiffies) + delay;
+		if (ticker_idle_ms > 2) {
+			lx_os_wakeup(&jiffies);
+		}
 	}
 	lx_os_unlock();
 	if (slot < 0) {
@@ -333,6 +384,9 @@ linux_cancel_delayed_work(struct delayed_work *dwork)
 		if (later[i].work == dwork) {
 			later[i].work = NULL;
 			waited = true;
+			if (ticker_idle_ms > 2) {
+				lx_os_wakeup(&jiffies);
+			}
 		}
 	}
 	lx_os_unlock();
@@ -350,6 +404,9 @@ timer_delete_sync(struct timer_list *timer)
 		if (armed[i] == timer) {
 			armed[i] = NULL;
 			was = 1;
+			if (ticker_idle_ms > 2) {
+				lx_os_wakeup(&jiffies);
+			}
 		}
 	}
 	lx_os_unlock();
@@ -389,6 +446,9 @@ mod_timer(struct timer_list *timer, unsigned long expires)
 	timer->expires = expires;
 	if (slot >= 0) {
 		armed[slot] = timer;
+		if (ticker_idle_ms > 2) {
+			lx_os_wakeup(&jiffies);
+		}
 	}
 	lx_os_unlock();
 	if (slot < 0) {
@@ -592,19 +652,27 @@ struct lx_workqueue {
 	char name[24];
 };
 
+/* Work enqueues wake the sleeping worker under lx_os_lock. The timeout is a fallback. */
 static void
 worker(void *argument)
 {
 	struct lx_workqueue *queue = argument;
 	struct work_struct *work;
+	unsigned idle_ms = lx_os_option("wifi_wq_idle");
+	unsigned long long slice = SLICE_NS;
 
+	if (idle_ms != 0) {
+		idle_ms = idle_ms < 10 ? 10 : idle_ms > 5000 ? 5000 : idle_ms;
+		slice = idle_ms * 1000000ull;
+		lx_tell("lx: queue %s: an empty queue looks again every %u ms (wifi_wq_idle)\n", queue->name, idle_ms);
+	}
 	queue->thread = lx_os_thread_self();
 	for (;;) {
 		lx_os_lock();
 		queue->running = NULL;
 		lx_os_wakeup(&queue->running);
 		while (queue->count == 0) {
-			lx_os_sleep(queue, SLICE_NS);
+			lx_os_sleep(queue, slice);
 		}
 		work = queue->waiting[queue->first];
 		queue->first = (queue->first + 1) % nitems(queue->waiting);

@@ -1,4 +1,8 @@
 /*
+ * SPDX-License-Identifier: APSL-2.0
+ * WPA3-SAE portions from dekefake/hackios-op8pro 37f3812.
+ */
+/*
  * The arithmetic of WPA2 with a passphrase (lx_wpa.h): SHA-1 and HMAC over it (FIPS 180, RFC
  * 2104), the key of a name and a passphrase (PBKDF2, RFC 8018), the function that makes the
  * handshake's keys out of that key, two addresses and two nonces (IEEE 802.11-2020, 12.7.1.2),
@@ -138,6 +142,273 @@ hmac_sha1(const uint8_t *key, unsigned key_length, const uint8_t *const pieces[]
 	memset(inner, 0, sizeof(inner));
 }
 
+/* ---- SHA-256, HMAC-SHA256 and the standard's KDF (for SAE and its key management, AKM 8) ------------------ */
+
+struct sha256 {
+	uint32_t h[8];
+	uint64_t length;
+	uint8_t block[64];
+};
+
+static const uint32_t sha256_k[64] = {
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+	0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+	0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+	0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+	0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+	0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+};
+
+static uint32_t
+ror(uint32_t x, unsigned n)
+{
+	return (x >> n | x << (32 - n));
+}
+
+static void
+sha256_block(uint32_t h[8], const uint8_t *p)
+{
+	uint32_t w[64], v[8];
+
+	for (unsigned t = 0; t < 16; t++) {
+		w[t] = (uint32_t)p[4 * t] << 24 | (uint32_t)p[4 * t + 1] << 16 | (uint32_t)p[4 * t + 2] << 8 | p[4 * t + 3];
+	}
+	for (unsigned t = 16; t < 64; t++) {
+		uint32_t s0 = ror(w[t - 15], 7) ^ ror(w[t - 15], 18) ^ w[t - 15] >> 3;
+		uint32_t s1 = ror(w[t - 2], 17) ^ ror(w[t - 2], 19) ^ w[t - 2] >> 10;
+
+		w[t] = w[t - 16] + s0 + w[t - 7] + s1;
+	}
+	memcpy(v, h, sizeof(v));
+	for (unsigned t = 0; t < 64; t++) {
+		uint32_t t1 = v[7] + (ror(v[4], 6) ^ ror(v[4], 11) ^ ror(v[4], 25)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + sha256_k[t] + w[t];
+		uint32_t t2 = (ror(v[0], 2) ^ ror(v[0], 13) ^ ror(v[0], 22)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+
+		memmove(v + 1, v, 7 * sizeof(v[0]));
+		v[4] += t1;
+		v[0] = t1 + t2;
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		h[i] += v[i];
+	}
+}
+
+static void
+sha256_begin(struct sha256 *s)
+{
+	static const uint32_t start[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+		                           0x5be0cd19 };
+
+	memcpy(s->h, start, sizeof(start));
+	s->length = 0;
+}
+
+static void
+sha256_more(struct sha256 *s, const uint8_t *data, unsigned length)
+{
+	for (unsigned i = 0; i < length; i++) {
+		s->block[s->length++ % 64] = data[i];
+		if (s->length % 64 == 0) {
+			sha256_block(s->h, s->block);
+		}
+	}
+}
+
+static void
+sha256_end(struct sha256 *s, uint8_t digest[32])
+{
+	uint64_t bits = s->length * 8;
+	uint8_t tail[8];
+
+	sha256_more(s, (const uint8_t *)"\x80", 1);
+	while (s->length % 64 != 56) {
+		sha256_more(s, (const uint8_t *)"", 1);
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		tail[i] = (uint8_t)(bits >> (56 - 8 * i));
+	}
+	sha256_more(s, tail, 8);
+	for (unsigned i = 0; i < 32; i++) {
+		digest[i] = (uint8_t)(s->h[i / 4] >> (24 - 8 * (i % 4)));
+	}
+}
+
+void
+lx_wpa_hmac_sha256(const unsigned char *key, unsigned key_length, const unsigned char *const pieces[], const unsigned lengths[],
+    unsigned count, unsigned char digest[32])
+{
+	uint8_t pad[64], hashed[32], inner[32];
+	struct sha256 s;
+
+	if (key_length > 64) {
+		sha256_begin(&s);
+		sha256_more(&s, key, key_length);
+		sha256_end(&s, hashed);
+		key = hashed;
+		key_length = 32;
+	}
+	for (unsigned i = 0; i < 64; i++) {
+		pad[i] = (i < key_length ? key[i] : 0) ^ 0x36;
+	}
+	sha256_begin(&s);
+	sha256_more(&s, pad, 64);
+	for (unsigned i = 0; i < count; i++) {
+		sha256_more(&s, pieces[i], lengths[i]);
+	}
+	sha256_end(&s, inner);
+	for (unsigned i = 0; i < 64; i++) {
+		pad[i] ^= 0x36 ^ 0x5c;
+	}
+	sha256_begin(&s);
+	sha256_more(&s, pad, 64);
+	sha256_more(&s, inner, 32);
+	sha256_end(&s, digest);
+	memset(pad, 0, sizeof(pad));
+	memset(inner, 0, sizeof(inner));
+	memset(hashed, 0, sizeof(hashed));
+}
+
+/*
+ * IEEE 802.11-2020, 12.7.1.6.2, KDF-SHA-256: HMAC-SHA256(key, i || label || context || length) for i = 1, 2, ...,
+ * i and length (in bits) as 16-bit little-endian numbers; `bits` of it (a multiple of 8) to `out`.
+ */
+void
+lx_wpa_kdf_sha256(const unsigned char *key, unsigned key_length, const char *label, const unsigned char *context,
+    unsigned context_length, unsigned char *out, unsigned bits)
+{
+	uint8_t i_bytes[2], length_bytes[2] = { (uint8_t)bits, (uint8_t)(bits >> 8) }, digest[32];
+	const uint8_t *pieces[4] = { i_bytes, (const uint8_t *)label, context, length_bytes };
+	const unsigned lengths[4] = { 2, (unsigned)strlen(label), context_length, 2 };
+
+	for (unsigned i = 1, done = 0; done < bits / 8; i++, done += 32) {
+		i_bytes[0] = (uint8_t)i;
+		i_bytes[1] = (uint8_t)(i >> 8);
+		lx_wpa_hmac_sha256(key, key_length, pieces, lengths, 4, digest);
+		memcpy(out + done, digest, bits / 8 - done < 32 ? bits / 8 - done : 32);
+	}
+	memset(digest, 0, sizeof(digest));
+}
+
+
+/* ---- MD5 and RC4 for RSN's legacy TKIP key descriptor (version 1) ------------------------------ */
+
+struct md5 {
+	uint32_t h[4];
+	uint64_t length;
+	uint8_t block[64];
+};
+
+static uint32_t
+md5_rol(uint32_t x, unsigned n)
+{
+	return (x << n) | (x >> (32 - n));
+}
+
+static void
+md5_block(uint32_t h[4], const uint8_t *p)
+{
+	static const uint32_t k[64] = {
+		0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+		0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+		0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+		0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+		0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+		0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+		0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+		0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+	};
+	static const uint8_t shifts[64] = {
+		7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22, 5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+		4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23, 6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+	};
+	uint32_t m[16], a = h[0], b = h[1], c = h[2], d = h[3];
+
+	for (unsigned i = 0; i < 16; i++) {
+		m[i] = (uint32_t)p[4 * i] | (uint32_t)p[4 * i + 1] << 8 | (uint32_t)p[4 * i + 2] << 16 | (uint32_t)p[4 * i + 3] << 24;
+	}
+	for (unsigned i = 0; i < 64; i++) {
+		uint32_t f;
+		unsigned g;
+
+		if (i < 16) {
+			f = (b & c) | (~b & d); g = i;
+		} else if (i < 32) {
+			f = (d & b) | (~d & c); g = (5 * i + 1) & 15;
+		} else if (i < 48) {
+			f = b ^ c ^ d; g = (3 * i + 5) & 15;
+		} else {
+			f = c ^ (b | ~d); g = (7 * i) & 15;
+		}
+		uint32_t next = b + md5_rol(a + f + k[i] + m[g], shifts[i]);
+		a = d; d = c; c = b; b = next;
+	}
+	h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+}
+
+static void
+md5_begin(struct md5 *s)
+{
+	s->h[0] = 0x67452301; s->h[1] = 0xefcdab89; s->h[2] = 0x98badcfe; s->h[3] = 0x10325476;
+	s->length = 0;
+}
+
+static void
+md5_more(struct md5 *s, const uint8_t *p, unsigned n)
+{
+	for (unsigned i = 0; i < n; i++) {
+		s->block[s->length++ % 64] = p[i];
+		if (s->length % 64 == 0) md5_block(s->h, s->block);
+	}
+}
+
+static void
+md5_end(struct md5 *s, uint8_t out[16])
+{
+	uint64_t bits = s->length * 8;
+	uint8_t tail[8];
+	md5_more(s, (const uint8_t *)"\x80", 1);
+	while (s->length % 64 != 56) md5_more(s, (const uint8_t *)"", 1);
+	for (unsigned i = 0; i < 8; i++) tail[i] = (uint8_t)(bits >> (8 * i));
+	md5_more(s, tail, 8);
+	for (unsigned i = 0; i < 16; i++) out[i] = (uint8_t)(s->h[i / 4] >> (8 * (i % 4)));
+}
+
+static void
+hmac_md5(const uint8_t *key, unsigned key_length, const uint8_t *const pieces[], const unsigned lengths[], unsigned count,
+	uint8_t out[16])
+{
+	uint8_t pad[64] = { 0 }, inner[16];
+	struct md5 s;
+	if (key_length > sizeof(pad)) {
+		md5_begin(&s); md5_more(&s, key, key_length); md5_end(&s, inner); key = inner; key_length = sizeof(inner);
+	}
+	for (unsigned i = 0; i < sizeof(pad); i++) pad[i] = (i < key_length ? key[i] : 0) ^ 0x36;
+	md5_begin(&s); md5_more(&s, pad, sizeof(pad));
+	for (unsigned i = 0; i < count; i++) md5_more(&s, pieces[i], lengths[i]);
+	md5_end(&s, inner);
+	for (unsigned i = 0; i < sizeof(pad); i++) pad[i] ^= 0x36 ^ 0x5c;
+	md5_begin(&s); md5_more(&s, pad, sizeof(pad)); md5_more(&s, inner, sizeof(inner)); md5_end(&s, out);
+	memset(pad, 0, sizeof(pad)); memset(inner, 0, sizeof(inner));
+}
+
+static void
+rc4_crypt(const uint8_t *key, unsigned key_length, uint8_t *data, unsigned length)
+{
+	uint8_t s[256], j = 0, i = 0, t;
+	for (unsigned n = 0; n < 256; n++) s[n] = (uint8_t)n;
+	for (unsigned n = 0; n < 256; n++) {
+		j = (uint8_t)(j + s[n] + key[n % key_length]); t = s[n]; s[n] = s[j]; s[j] = t;
+	}
+	j = 0;
+	for (unsigned n = 0; n < 256 + length; n++) {
+		i++; j = (uint8_t)(j + s[i]); t = s[i]; s[i] = s[j]; s[j] = t;
+		uint8_t stream = s[(uint8_t)(s[i] + s[j])];
+		if (n >= 256) data[n - 256] ^= stream;
+	}
+	memset(s, 0, sizeof(s));
+}
+
 /* ---- the key of a name and a passphrase -------------------------------------------------------- */
 
 /* PBKDF2 with HMAC-SHA1, 4096 rounds, 32 bytes: two blocks of 20, of the second the first 12. */
@@ -274,7 +545,7 @@ aes_decrypt(const uint8_t round_keys[176], uint8_t s[16])
 		}
 		if (round == 0) {
 			memcpy(s, t, 16);
-			memset(t, 0, sizeof(t));	/* (the last block is part of the key being unwrapped: not left on the stack) */
+			memset(t, 0, sizeof(t));	/* the last block is part of the key unwrapped */
 			break;
 		}
 		for (unsigned c = 0; c < 4; c++) {		/* the columns mixed back */
@@ -287,6 +558,95 @@ aes_decrypt(const uint8_t round_keys[176], uint8_t s[16])
 		}
 	}
 }
+
+static void
+aes_encrypt(const uint8_t round_keys[176], uint8_t s[16])
+{
+	for (unsigned i = 0; i < 16; i++) {
+		s[i] ^= round_keys[i];
+	}
+	for (unsigned round = 1; round <= 10; round++) {
+		uint8_t t[16];
+
+		for (unsigned c = 0; c < 4; c++) {		/* the bytes substituted, and the rows shifted */
+			for (unsigned r = 0; r < 4; r++) {
+				t[4 * c + r] = sbox[s[4 * ((c + r) % 4) + r]];
+			}
+		}
+		if (round != 10) {
+			for (unsigned c = 0; c < 4; c++) {	/* the columns mixed */
+				const uint8_t a0 = t[4 * c], a1 = t[4 * c + 1], a2 = t[4 * c + 2], a3 = t[4 * c + 3];
+
+				t[4 * c + 0] = times(a0, 2) ^ times(a1, 3) ^ a2 ^ a3;
+				t[4 * c + 1] = a0 ^ times(a1, 2) ^ times(a2, 3) ^ a3;
+				t[4 * c + 2] = a0 ^ a1 ^ times(a2, 2) ^ times(a3, 3);
+				t[4 * c + 3] = times(a0, 3) ^ a1 ^ a2 ^ times(a3, 2);
+			}
+		}
+		for (unsigned i = 0; i < 16; i++) {
+			s[i] = t[i] ^ round_keys[16 * round + i];
+		}
+	}
+}
+
+
+void
+lx_wpa_cmac(const unsigned char key[16], const unsigned char *const pieces[], const unsigned lengths[], unsigned count,
+    unsigned char mac[16])
+{
+	uint8_t round_keys[176], k1[16] = { 0 }, k2[16], x[16] = { 0 }, block[16];
+	unsigned total = 0, filled = 0, seen = 0;
+
+	aes_keys(key, round_keys);
+	aes_encrypt(round_keys, k1);			/* L = AES(K, 0), then the subkeys */
+	for (unsigned round = 0; round < 2; round++) {
+		uint8_t *k = round == 0 ? k1 : k2, *from = round == 0 ? k1 : k1, carry = from[0] & 0x80;
+		uint8_t shifted[16];
+
+		for (unsigned i = 0; i < 16; i++) {
+			shifted[i] = (uint8_t)(from[i] << 1 | (i < 15 ? from[i + 1] >> 7 : 0));
+		}
+		shifted[15] ^= carry ? 0x87 : 0;
+		memcpy(k, shifted, 16);
+	}
+	for (unsigned i = 0; i < count; i++) {
+		total += lengths[i];
+	}
+	/* every block but the last goes through as it is; the last is completed with K1 (whole) or K2 (padded) */
+	for (unsigned i = 0; i < count; i++) {
+		for (unsigned j = 0; j < lengths[i]; j++) {
+			if (filled == 16) {
+				for (unsigned b = 0; b < 16; b++) {
+					x[b] ^= block[b];
+				}
+				aes_encrypt(round_keys, x);
+				filled = 0;
+			}
+			block[filled++] = pieces[i][j];
+			seen++;
+		}
+	}
+	if (total != 0 && filled == 16) {
+		for (unsigned b = 0; b < 16; b++) {
+			x[b] ^= block[b] ^ k1[b];
+		}
+	} else {
+		block[filled] = 0x80;
+		for (unsigned b = filled + 1; b < 16; b++) {
+			block[b] = 0;
+		}
+		for (unsigned b = 0; b < 16; b++) {
+			x[b] ^= block[b] ^ k2[b];
+		}
+	}
+	aes_encrypt(round_keys, x);
+	memcpy(mac, x, 16);
+	memset(round_keys, 0, sizeof(round_keys));
+	memset(k1, 0, sizeof(k1));
+	memset(k2, 0, sizeof(k2));
+	(void)seen;
+}
+
 
 /*
  * RFC 3394, 2.2.2: `wrapped` is 8 bytes longer than what comes out, which goes to `plain`. 0, or -1
@@ -340,13 +700,14 @@ aes_unwrap(const uint8_t kek[16], const uint8_t *wrapped, unsigned length, uint8
 #define AT_INFO		5
 #define AT_REPLAY	9
 #define AT_NONCE	17
+#define AT_IV		49
 #define AT_RSC		65
 #define AT_MIC		81
 #define AT_DATA_LENGTH	97
 #define AT_DATA		99
 #define MESSAGE_MOST	640
 
-#define INFO_VERSION	0x0007			/* 2: HMAC-SHA1 for the MIC, the AES key wrap for the key data */
+#define INFO_VERSION	0x0007			/* descriptor version: 1 legacy RC4/MD5, 2 AES/SHA1 */
 #define INFO_PAIRWISE	0x0008
 #define INFO_INSTALL	0x0040
 #define INFO_ACK	0x0080
@@ -354,33 +715,51 @@ aes_unwrap(const uint8_t kek[16], const uint8_t *wrapped, unsigned length, uint8
 #define INFO_SECURE	0x0200
 #define INFO_ENCRYPTED	0x1000
 
+static unsigned
+version_of(const struct lx_wpa *wpa)
+{
+	return wpa->akm == LX_WPA_AKM_SAE ? 0 : wpa->descriptor_version == 1 ? 1 : 2;
+}
+
 static void
 mic_of(const struct lx_wpa *wpa, const uint8_t *message, unsigned length, uint8_t mic[16])
 {
 	const uint8_t zeros[16] = { 0 };
 	const uint8_t *pieces[3] = { message, zeros, message + AT_MIC + 16 };
 	const unsigned lengths[3] = { AT_MIC, 16, length - AT_MIC - 16 };
-	uint8_t digest[20];
-
-	hmac_sha1(wpa->kck, 16, pieces, lengths, 3, digest);
-	memcpy(mic, digest, 16);
+	if (wpa->akm == LX_WPA_AKM_SAE) {
+		lx_wpa_cmac(wpa->kck, pieces, lengths, 3, mic);
+	} else if (wpa->descriptor_version == 1) {
+		hmac_md5(wpa->kck, 16, pieces, lengths, 3, mic);
+	} else {
+		uint8_t digest[20];
+		hmac_sha1(wpa->kck, 16, pieces, lengths, 3, digest);
+		memcpy(mic, digest, 16);
+		memset(digest, 0, sizeof(digest));
+	}
 }
 
 /* The keys of the handshake and the pairwise key, from the PMK, both addresses and both nonces. */
 static void
 derive(struct lx_wpa *wpa)
 {
-	uint8_t data[76], keys[48];
+	uint8_t data[76], keys[64];
+	unsigned key_length = wpa->pairwise_length == 32 ? 32 : 16;
 	int own_first = memcmp(wpa->own, wpa->peer, 6) < 0, own_nonce_first = memcmp(wpa->own_nonce, wpa->peer_nonce, 32) < 0;
 
 	memcpy(data, own_first ? wpa->own : wpa->peer, 6);
 	memcpy(data + 6, own_first ? wpa->peer : wpa->own, 6);
 	memcpy(data + 12, own_nonce_first ? wpa->own_nonce : wpa->peer_nonce, 32);
 	memcpy(data + 44, own_nonce_first ? wpa->peer_nonce : wpa->own_nonce, 32);
-	prf(wpa->pmk, 32, "Pairwise key expansion", data, sizeof(data), keys, sizeof(keys));
+	if (wpa->akm == LX_WPA_AKM_SAE) {
+		lx_wpa_kdf_sha256(wpa->pmk, 32, "Pairwise key expansion", data, sizeof(data), keys, 8 * (32 + key_length));
+	} else {
+		prf(wpa->pmk, 32, "Pairwise key expansion", data, sizeof(data), keys, 32 + key_length);
+	}
 	memcpy(wpa->kck, keys, 16);
 	memcpy(wpa->kek, keys + 16, 16);
-	memcpy(wpa->pairwise, keys + 32, 16);
+	memcpy(wpa->pairwise, keys + 32, key_length);
+	wpa->pairwise_length = key_length;
 	memset(keys, 0, sizeof(keys));
 	wpa->have_keys = 1;
 }
@@ -398,6 +777,7 @@ answer(const struct lx_wpa *wpa, const uint8_t *message, unsigned info, const ui
 	reply[2] = (uint8_t)((length - 4) >> 8);
 	reply[3] = (uint8_t)(length - 4);
 	reply[AT_KIND] = 2;
+	info = (info & ~7u) | version_of(wpa);
 	reply[AT_INFO] = (uint8_t)(info >> 8);
 	reply[AT_INFO + 1] = (uint8_t)info;
 	memcpy(reply + AT_REPLAY, message + AT_REPLAY, 8);
@@ -415,29 +795,66 @@ answer(const struct lx_wpa *wpa, const uint8_t *message, unsigned info, const ui
 
 /* The group key among what message 3 (or a group message) carries: an element 0xdd of the suite 00-0f-ac, kind 1. */
 static int
-group_key(struct lx_wpa *wpa, const uint8_t *data, unsigned length, const uint8_t *counter)
+group_key(struct lx_wpa *wpa, const uint8_t *data, unsigned length, const uint8_t *counter, int pairwise)
 {
+	const uint8_t *gtk = NULL, *igtk = NULL;
+	int sae = wpa->akm == LX_WPA_AKM_SAE;
+
 	for (unsigned at = 0; at + 2 <= length && at + 2 + data[at + 1] <= length; at += 2 + data[at + 1]) {
 		const uint8_t *e = data + at;
 
 		if (e[0] == 0xdd && e[1] == 0) {
-			break;				/* (padding from here on) */
+			break;
 		}
-		/*
-		 * Only a CCMP group key is joined (protection() in lx_80211.c), so the key is 16 bytes -- the length key_set() copies --
-		 * and its number is 1 to 3 (IEEE 802.11-2020, 12.7.2: number 0 is the pairwise key's): a KDE of another length or number
-		 * is not installed with stale bytes of `group` filling it out.
-		 */
-		if (e[0] == 0xdd && e[1] >= 6 + 5 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 1 &&
-		    e[1] - 6u == 16 && (e[6] & 3) != 0) {
-			wpa->group_index = e[6] & 3;
-			wpa->group_length = e[1] - 6u;
-			memcpy(wpa->group, e + 8, wpa->group_length);
-			memcpy(wpa->group_counter, counter, 8);
-			return (0);
+		if (e[0] != 0xdd || e[1] < 4 || e[2] != 0 || e[3] != 0x0f || e[4] != 0xac) {
+			continue;
+		}
+		if (gtk == NULL && e[5] == 1 && (e[1] == 22 || (!sae && e[1] == 38)) && (e[6] & 3) != 0) {
+			gtk = e;
+			if (!sae) {
+				break;
+			}
+		}
+		if (sae && e[5] == 9 && e[1] == 28 && (e[6] == 4 || e[6] == 5) && e[7] == 0) {
+			igtk = e;
 		}
 	}
-	return (-1);
+	if (gtk == NULL || (sae && pairwise && igtk == NULL)) {
+		return -1;
+	}
+	wpa->group_index = gtk[6] & 3;
+	wpa->group_length = gtk[1] - 6u;
+	memcpy(wpa->group, gtk + 8, wpa->group_length);
+	memcpy(wpa->group_counter, counter, 8);
+	if (igtk != NULL) {
+		wpa->igtk_index = igtk[6];
+		memcpy(wpa->igtk_counter, igtk + 8, sizeof(wpa->igtk_counter));
+		memcpy(wpa->igtk, igtk + 14, sizeof(wpa->igtk));
+		wpa->have_igtk = 1;
+	}
+	return 0;
+}
+
+/* Message 3's RSN element and RSNXE, the first of each in its key data, against the beacon's (IEEE 802.11-2020, 12.7.6.4) */
+static int
+same_elements(const struct lx_wpa *wpa, const uint8_t *data, unsigned length)
+{
+	const uint8_t *rsn = NULL, *rsnxe = NULL;
+
+	for (unsigned at = 0; at + 2 <= length && at + 2 + data[at + 1] <= length; at += 2 + data[at + 1]) {
+		if (data[at] == 48 && rsn == NULL) {
+			rsn = data + at;
+		} else if (data[at] == 244 && rsnxe == NULL) {
+			rsnxe = data + at;
+		}
+	}
+	if (rsn == NULL || 2u + rsn[1] != wpa->peer_rsn_length || memcmp(rsn, wpa->peer_rsn, wpa->peer_rsn_length) != 0) {
+		return (0);
+	}
+	if ((rsnxe == NULL) != (wpa->peer_rsnxe == NULL)) {
+		return (0);
+	}
+	return (rsnxe == NULL || (2u + rsnxe[1] == wpa->peer_rsnxe_length && memcmp(rsnxe, wpa->peer_rsnxe, wpa->peer_rsnxe_length) == 0));
 }
 
 int
@@ -466,8 +883,8 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 		*why = "it is not an RSN key message (WPA of the first kind?)";
 		return (LX_WPA_BAD);
 	}
-	if ((info & INFO_VERSION) != 2) {
-		*why = "its key descriptor is not version 2 (the network wants another kind of key management)";
+	if ((info & INFO_VERSION) != version_of(wpa)) {
+		*why = "its EAPOL-Key descriptor version does not match the negotiated cipher";
 		return (LX_WPA_BAD);
 	}
 	if (AT_DATA + data_length > length) {
@@ -476,10 +893,10 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 	}
 
 	/*
-	 * message 1: the access point's nonce, unsigned. Message 1 starts the four-way handshake and nothing else (IEEE 802.11i,
-	 * 8.5.3: the supplicant takes it in the states before the pairwise key is installed): once a signed message has been
-	 * accepted (replay_known) the keys are proven and in use, and an unsigned frame -- anyone in range can send one -- must not
-	 * re-derive and overwrite the KCK, KEK and TK. It is left alone, as every frame that is not for us to answer is.
+	 * message 1: the access point's nonce, unsigned. It starts the four-way handshake and nothing else (IEEE 802.11i
+	 * 8.5.3): once a signed message has been accepted (replay_known) the keys are proven and in use, and an unsigned
+	 * frame must not make and overwrite the KCK, KEK and TK again. Left alone, as every frame
+	 * that is not ours to answer is.
 	 */
 	if ((info & (INFO_PAIRWISE | INFO_ACK | INFO_MIC)) == (INFO_PAIRWISE | INFO_ACK)) {
 		if (wpa->replay_known) {
@@ -516,14 +933,40 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 		*why = "its nonce is not message 1's";
 		return (LX_WPA_BAD);
 	}
-	if (!(info & INFO_ENCRYPTED) || aes_unwrap(wpa->kek, message + AT_DATA, data_length, data) != 0) {
-		memset(data, 0, sizeof(data));	/* (a failed unwrap leaves partial plaintext of the key data in it) */
+	if (!(info & INFO_ENCRYPTED) || data_length > sizeof(data)) {
 		*why = "its key data does not unwrap";
 		return (LX_WPA_BAD);
 	}
-	if (group_key(wpa, data, data_length - 8, message + AT_RSC) != 0) {
+	unsigned plain_length;
+	if (wpa->descriptor_version == 1) {
+		uint8_t rc4_key[32];
+		memcpy(rc4_key, message + AT_IV, 16);
+		memcpy(rc4_key + 16, wpa->kek, 16);
+		memcpy(data, message + AT_DATA, data_length);
+		rc4_crypt(rc4_key, sizeof(rc4_key), data, data_length);
+		memset(rc4_key, 0, sizeof(rc4_key));
+		plain_length = data_length;
+	} else {
+		if (aes_unwrap(wpa->kek, message + AT_DATA, data_length, data) != 0) {
+			memset(data, 0, sizeof(data));	/* (a failed unwrap leaves part of the key data in it) */
+			*why = "its AES-wrapped key data does not unwrap";
+			return (LX_WPA_BAD);
+		}
+		if (data_length < 8) {
+			memset(data, 0, sizeof(data));
+			*why = "its AES-wrapped key data is too short";
+			return (LX_WPA_BAD);
+		}
+		plain_length = data_length - 8;
+	}
+	if ((info & INFO_PAIRWISE) && wpa->peer_rsn != NULL && !same_elements(wpa, data, plain_length)) {
 		memset(data, 0, sizeof(data));
-		*why = "there is no group key in it";
+		*why = "its RSN element or RSNXE differs from the beacon";
+		return (LX_WPA_BAD);
+	}
+	if (group_key(wpa, data, plain_length, message + AT_RSC, (info & INFO_PAIRWISE) != 0) != 0) {
+		memset(data, 0, sizeof(data));
+		*why = "it is missing a required group key";
 		return (LX_WPA_BAD);
 	}
 	memset(data, 0, sizeof(data));
