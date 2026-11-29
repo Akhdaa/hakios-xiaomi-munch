@@ -79,7 +79,7 @@ bool hakios_munch_amp_start(void);     /* operating, the samples silent: only wh
 bool hakios_munch_amp_volume(uint32_t below, uint32_t step_ms);
 bool hakios_munch_amp_healthy(void);
 void hakios_munch_amp_scale(int16_t *frames, uint32_t count);  /* stereo frames on their way to the DSP, in place */
-void hakios_munch_amp_stop(void);
+bool hakios_munch_amp_stop(void);     /* both amplifiers confirmed in powerdown */
 void hakios_munch_amp_quiesce(void);
 
 /*
@@ -117,6 +117,7 @@ void hakios_audio_record_fed(const int16_t *frames, uint32_t count);
 struct hakios_apr_answer {
 	uint32_t opcode, token, length;         /* length: of the payload, in bytes */
 	uint32_t words[64];
+	uint16_t port;                         /* responding service port */
 };
 typedef bool (*hakios_apr_events_t)(uint8_t service, uint16_t port, uint32_t opcode, uint32_t token, const uint32_t *payload,
     uint32_t length);
@@ -126,6 +127,18 @@ bool hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t op
 void hakios_adsp_apr_events(hakios_apr_events_t handler);
 const uint8_t *hakios_adsp_fw_file(const char *name, uint64_t *size);        /* /fw/name, read whole; give back with: */
 void hakios_adsp_fw_free(const uint8_t *data, uint64_t size);
+
+bool hakios_adsp_sat_ready(void);
+int hakios_adsp_sat_send(const void *data, uint32_t length);
+bool hakios_adsp_sat_range(uint64_t physical, uint64_t bytes);
+
+/* Call mailbox uses a dedicated range in the existing DSP audio stream. */
+#define HAKIOS_VOICE_MAILBOX_BYTES (128u * 1024u)
+bool hakios_audio_voice_mailbox(uintptr_t *memory, uint64_t *dsp_address);
+void hakios_audio_voice_mailbox_put(void);
+bool hakios_sound_voice_format(uint32_t *rate, uint16_t *format);
+bool hakios_sound_voice_hold(bool hold);
+bool hakios_mic_voice_hold(bool hold);
 
 void hakios_sound_dsp_up(void);        /* the DSP's audio services are up (adsp=1): boot-arg sound=N begins */
 void hakios_sound_dsp_down(void);      /* before the DSP is shut down at the run's end: everything of the sound's stopped */

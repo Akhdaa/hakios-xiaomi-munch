@@ -53,6 +53,8 @@
 #define GICD_IPRIORITYR(n)      (0x0400 + (n))
 #define GICD_ICFGR(n)           (0x0c00 + 4 * (n))
 #define GICD_IGRPMODR(n)        (0x0d00 + 4 * (n))
+#define GICD_TYPER              0x0004
+#define GICD_ICENABLERE(n)     (0x1400 + 4 * (n))
 #define GICD_IROUTER(n)         (0x6000 + 8 * (n))
 
 #define GICR_FRAME_SIZE         0x20000     /* RD_base + SGI_base per CPU */
@@ -74,6 +76,8 @@
 #define GIC_SGI_STOP            1           /* psci_smp_stop_here(): the system is going back to the boot loader */
 #define GIC_INTID_VTIMER        27          /* EL1 virtual timer PPI */
 #define GIC_INTID_SPI_MIN       32
+#define GIC_INTID_SPURIOUS_MAX  1023
+#define GIC_INTID_ESPI_MIN      4096
 #define GIC_INTID_SPURIOUS_MIN  1020
 #define GIC_SPI_MOST            48          /* attached at a time */
 #define GIC_PRIORITY_DEFAULT    0xa0
@@ -106,6 +110,7 @@ struct gic_spi {
 	uint32_t busy;                      /* handlers of it running now */
 	uint64_t count;
 };
+static uint32_t gic_espi_max;
 static struct gic_spi gic_spi[GIC_SPI_MOST];
 static decl_simple_lock_data(, gic_spi_lock);
 
@@ -137,8 +142,10 @@ gic_mask(uint32_t intid)
 {
 	if (intid < 32) {
 		gic_write32(gicr_cpu_base[cpu_number()] + GICR_ICENABLER0, 1u << intid);
-	} else {
+	} else if (intid < GIC_INTID_SPURIOUS_MIN) {
 		gic_write32(gicd_base + GICD_ICENABLER(intid / 32), 1u << (intid % 32));
+	} else if (intid >= GIC_INTID_ESPI_MIN && intid <= gic_espi_max) {
+		gic_write32(gicd_base + GICD_ICENABLERE((intid - GIC_INTID_ESPI_MIN) / 32), 1u << (intid % 32));
 	}
 }
 
@@ -178,8 +185,9 @@ gic_spi_handle(uint32_t intid)
 		struct gic_spi *spi = &gic_spi[i];
 
 		if (os_atomic_load(&spi->intid, acquire) == intid) {
-			os_atomic_inc(&spi->busy, acquire);
-			if (os_atomic_load(&spi->intid, relaxed) == intid) {
+			/* oosexgang/hakios-xnu-kernel 299eb9c9: pair with detach's store/load. */
+			os_atomic_inc(&spi->busy, seq_cst);
+			if (os_atomic_load(&spi->intid, seq_cst) == intid) {
 				spi->count++;
 				spi->handler(spi->context, intid);
 			}
@@ -276,8 +284,8 @@ gic_v3_spi_detach(uint32_t intid)
 	}
 	for (unsigned i = 0; i < GIC_SPI_MOST; i++) {
 		if (gic_spi[i].intid == intid) {
-			os_atomic_store(&gic_spi[i].intid, 0, release);
-			while (os_atomic_load(&gic_spi[i].busy, acquire) != 0) {
+			os_atomic_store(&gic_spi[i].intid, 0, seq_cst);
+			while (os_atomic_load(&gic_spi[i].busy, seq_cst) != 0) {
 				/* a handler of it on another processor is finishing */
 			}
 		}
@@ -305,7 +313,8 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 		uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
 		uint32_t intid = (uint32_t)(iar & 0xffffff);
 
-		if (intid >= GIC_INTID_SPURIOUS_MIN) {
+		/* oosexgang/hakios-xnu-kernel 299eb9c9: an acknowledged ESPI or LPI needs EOI. */
+		if (intid >= GIC_INTID_SPURIOUS_MIN && intid <= GIC_INTID_SPURIOUS_MAX) {
 			break;
 		}
 		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
@@ -392,6 +401,35 @@ gic_v3_irq_cpu_shutdown(void)
 	__builtin_arm_isb(ISB_SY);
 }
 
+/*
+ * Restore the reset CPU interface after a power-down with interrupts masked. The redistributor
+ * retains its pending interrupts. Adapted from xiongnemo/hakios-alioth.
+ */
+void
+gic_v3_irq_cpu_resume(void)
+{
+	vm_offset_t gicr;
+	uint32_t waker;
+
+	if (gicd_base == 0 || (gicr = gicr_cpu_base[cpu_number()]) == 0) {
+		return;
+	}
+	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
+	__builtin_arm_isb(ISB_SY);
+	waker = gic_read32(gicr + GICR_WAKER);
+	if (waker & (GICR_WAKER_PROCSLEEP | GICR_WAKER_CHILDASLEEP)) {
+		gic_write32(gicr + GICR_WAKER, waker & ~GICR_WAKER_PROCSLEEP);
+		while (gic_read32(gicr + GICR_WAKER) & GICR_WAKER_CHILDASLEEP) {
+			/* spin until the redistributor is awake */
+		}
+	}
+	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
+	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
+	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
+	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
+	__builtin_arm_isb(ISB_SY);
+}
+
 static vm_offset_t
 gic_find_redistributor(void)
 {
@@ -440,15 +478,22 @@ gic_v3_irq_cpu_init(void)
 		if (gicd_base == 0 || gicr_base == 0) {
 			panic("gic: cannot map the distributor/redistributor");
 		}
-	} else if (gicr_cpu_base[cpu] != 0) {
-		return;
+		uint32_t typer = gic_read32(gicd_base + GICD_TYPER);
+
+		if ((typer & (1u << 8)) && reg[1] >= GICD_ICENABLERE(31) + sizeof(uint32_t)) {
+			gic_espi_max = GIC_INTID_ESPI_MIN - 1 + 32 * ((typer >> 27) + 1);
+		}
 	}
 
 	/* System-register CPU interface */
 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
 	__builtin_arm_isb(ISB_SY);
 
-	gicr = gicr_cpu_base[cpu] = gic_find_redistributor();
+	/* oosexgang/hakios-xnu-kernel 299eb9c9: reprogram the interface on a restarted core. */
+	if (gicr_cpu_base[cpu] == 0) {
+		gicr_cpu_base[cpu] = gic_find_redistributor();
+	}
+	gicr = gicr_cpu_base[cpu];
 
 	uint32_t waker = gic_read32(gicr + GICR_WAKER);
 	if (waker & (GICR_WAKER_PROCSLEEP | GICR_WAKER_CHILDASLEEP)) {

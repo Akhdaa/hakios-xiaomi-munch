@@ -38,8 +38,10 @@ struct hakios_touch {
 #ifdef KERNEL
 /* For drivers; not from interrupt context. */
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
+uint64_t hakios_input_last_activity(void); /* last driver-reported press or move in mach_absolute_time() units */
 /* an SM8250 phone's charger, read from its PMIC (drivers/input/hakios.buttons.c): USB input status, port kind, charger state */
 bool hakios_munch_charger(uint8_t *input_status, uint8_t *port_kind, uint8_t *charger_state);
+uint64_t hakios_input_activity(void);  /* most recent hardware touch or button, in absolute time */
 void hakios_input_init(void);
 void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 bool hakios_hw_is(const char *name);   /* hw= from xnuloader names this device; none: redwood (an older loader) */
@@ -129,7 +131,7 @@ uint64_t hakios_gpu_address(uint64_t size);
 void hakios_gpu_address_free(uint64_t address, uint64_t size);
 bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
 void hakios_gpu_mapped(void);
-void hakios_gpu_unmap(uint64_t address, uint64_t size);
+bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void *start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 bool hakios_gpu_done(uint32_t fence);

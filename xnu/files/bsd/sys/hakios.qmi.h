@@ -115,6 +115,7 @@ struct sockaddr_qrtr {
 /* ---- a handle, services, transactions ------------------------------------------------------------ */
 
 struct qmi_handle;
+struct qmi_state;
 struct qmi_txn;
 struct socket;                          /* (only ever a pointer here: what a handle's `sock` is called in Linux) */
 
@@ -148,19 +149,22 @@ struct qmi_msg_handler {
 };
 
 struct qmi_handle {
-	struct socket *sock;            /* what kernel_connect() is given; not NULL while the handle is in use */
+	struct socket *sock;            /* opaque token for kernel_connect() */
+	struct qmi_state *state;        /* private to the QMI helpers */
 };
 
 struct hakios_qrtr_ops;
 
 struct qmi_txn {
 	struct qmi_handle *qmi;
-	uint16_t id;
+	uint16_t id, message;
+	uint32_t node, port;            /* destination of the request */
 	int result;                     /* of decoding the reply */
 	const struct qmi_elem_info *ei; /* the reply's description, and ... */
 	void *dest;                     /* ... the structure it goes into */
 	struct qmi_txn *next;           /* the helpers' */
-	bool done, waiting;
+	bool done, waiting, sent;
+	uint16_t wlan_off_wait_ms;       /* optional ath11k WLAN-off reply timeout */
 };
 
 /*
@@ -171,6 +175,7 @@ int qmi_handle_init(struct qmi_handle *qmi, size_t largest, const struct qmi_ops
 /* Bind a handle to a specific processor's QRTR transport (e.g. WPSS or MPSS). */
 int hakios_qmi_handle_init_transport(struct qmi_handle *qmi, size_t largest, const struct qmi_ops *ops,
     const struct qmi_msg_handler *handlers, const struct hakios_qrtr_ops *transport);
+/* Cancels pending waits with -ENETRESET. Serialize initialization and reinitialization with release. */
 void qmi_handle_release(struct qmi_handle *qmi);
 /* Ask for a service: ops->new_server is called for every server of it there is and will be. */
 int qmi_add_lookup(struct qmi_handle *qmi, unsigned int service, unsigned int version, unsigned int instance);

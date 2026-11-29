@@ -32,6 +32,10 @@ void psci_smp_init(void);
 kern_return_t psci_smp_start_cpu(int cpu);
 void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
+#if defined(GENERIC_PSCI_SMP)
+bool psci_idle_wanted(void);
+void psci_processor_idle(void *cpu_id, boolean_t enter, uint64_t *new_timeout_ticks);
+#endif
 void gic_v3_irq_signal(uint32_t phys_id);
 }
 
@@ -102,6 +106,11 @@ GenericARMCPU::start(IOService * provider)
 	info.phys_id = physID;
 	info.cluster_id = topology->cluster_id;
 	info.cluster_type = topology->cluster_type;
+#if defined(GENERIC_PSCI_SMP)
+	if (psci_idle_wanted()) {
+		info.processor_idle = psci_processor_idle;
+	}
+#endif
 	if (ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler) != KERN_SUCCESS) {
 		IOLog("GenericARMCPU: ml_processor_register failed\n");
 		return false;

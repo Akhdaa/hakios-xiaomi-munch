@@ -32,7 +32,8 @@ struct hakios_nas_client {
 	void *context;
 	uint32_t peer_node, peer_port;
 	uint16_t transaction;
-	uint32_t answers;       /* NAS frames received, changed or not */
+	uint16_t pending[2];    /* Serving System and Get Signal Info */
+	uint32_t answers;       /* accepted NAS frames, changed or not */
 	bool connected;
 };
 

@@ -89,6 +89,8 @@ unsigned long long lx_os_irq_count(unsigned vector);		/* how many have arrived *
 /* ---- the station: scanning and joining, for whoever asks the kernel (hakios.sta.h) ---- */
 void	 lx_os_station(const struct hakios_sta_ops *ops);	/* here it is, to be asked; NULL: no longer (returns when no call is under way) */
 void	 lx_os_station_lost(int error);				/* the network joined is gone by itself */
+void	 lx_os_station_associated(void);			/* association is complete and 802.1X begins */
+int	 lx_os_station_asked(void);				/* a leave, new join, power change or detach is pending */
 
 /*
  * ---- the names the object shows the kernel. lx_start(): bring the driver up on the radio and
@@ -101,6 +103,8 @@ void	 lx_os_station_lost(int error);				/* the network joined is gone by itself 
 int	 lx_start(void);
 void	 lx_stop(void);
 int	 lx_transmit(const unsigned char *frame, unsigned long length);
+/* A transport worker in thread context can wake the Wi-Fi ring poller. */
+void	 lx_bus_kick(void);
 /* before lx_start(), if the kernel wants it early: take the memory the radio will be shown. 0, or an errno. */
 int	 lx_prepare(void);
 

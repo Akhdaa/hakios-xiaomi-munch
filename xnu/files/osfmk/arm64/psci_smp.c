@@ -35,12 +35,17 @@
 #include <kern/debug.h>
 #include <kern/kalloc.h>
 #include <kern/misc_protos.h>
+#include <kern/processor.h>
+#include <kern/simple_lock.h>
+#include <kern/thread.h>
+#include <kern/timer_queue.h>
 #include <libkern/kernel_mach_header.h>
 #include <machine/atomic.h>
 #include <arm/caches_internal.h>
 #include <arm/cpu_data_internal.h>
 #include <arm/cpu_internal.h>
 #include <arm/machine_routines.h>
+#include <arm/rtclock.h>
 #include <arm64/proc_reg.h>
 #include <arm64/psci_smp.h>
 #include <pexpert/pexpert.h>
@@ -53,6 +58,7 @@
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
+#define PSCI_FEATURES           0x8400000au
 #define PSCI_AFFINITY_OFF       1
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
@@ -76,12 +82,14 @@ struct psci_smp_start_fault {
 _Static_assert(sizeof(struct psci_smp_start_fault) == 64, "one cache line");
 
 static uint32_t psci_smp_cpu_stage[MAX_CPUS];   /* PSCI_SMP_CPU_*, by cpu number */
-static uint32_t psci_smp_started;               /* a bit per core that CPU_ON was granted for */
+static uint32_t psci_smp_started;               /* boot attempts that may still be running */
 
 static int      psci_smp_stop_owner = -1;       /* the processor that began the return to the boot loader */
 static bool     psci_smp_boot_wanted;           /* it was not the boot processor: that one is to finish */
 static bool     psci_smp_boot_busy;             /* ... and has begun to */
 static bool     psci_smp_stopping;              /* every other core switches itself off */
+
+static void psci_idle_quiesce(void);
 
 static int64_t
 psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
@@ -138,6 +146,10 @@ void
 psci_smp_cpu_running(void)
 {
 	psci_smp_cpu_reached(PSCI_SMP_CPU_RUNNING);
+	/* oosexgang/hakios-xnu-kernel 2eb749b6: GIC setup may have cleared a late core's stop signal. */
+	if (cpu_number() != master_cpu && os_atomic_load(&psci_smp_stopping, acquire)) {
+		psci_smp_cpu_off();
+	}
 }
 
 static void
@@ -164,6 +176,7 @@ psci_smp_start_cpu(int cpu)
 	uint64_t entry = ml_static_vtop((vm_offset_t)&LowResetVectorBase);
 	uint64_t now, deadline;
 	int64_t status;
+	bool faulted = false;
 
 	/*
 	 * What that core reads with its MMU off: the code and the page tables of start.s, and what
@@ -186,14 +199,16 @@ psci_smp_start_cpu(int cpu)
 	__builtin_arm_dsb(DSB_SY);
 
 	os_atomic_store(&psci_smp_cpu_stage[cpu], PSCI_SMP_CPU_ASKED, release);
+	/* oosexgang/hakios-xnu-kernel c1b05450: the secondary can enter panic before CPU_ON returns. */
+	os_atomic_or(&psci_smp_started, 1u << cpu, release);
 	status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
 	if (status != 0) {
+		os_atomic_andnot(&psci_smp_started, 1u << cpu, release);
 		os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
 		printf("psci: cpu %d (MPIDR 0x%x) was not started: the firmware answers %lld (%s)\n",
 		    cpu, phys_id, status, psci_error(status));
 		return KERN_FAILURE;
 	}
-	os_atomic_or(&psci_smp_started, 1u << cpu, relaxed);
 
 	clock_interval_to_deadline(PSCI_SMP_START_SECONDS, NSEC_PER_SEC, &deadline);
 	do {
@@ -203,14 +218,17 @@ psci_smp_start_cpu(int cpu)
 		}
 		/* memory, not this processor's copy of it */
 		FlushPoC_DcacheRegion((vm_offset_t)&psci_smp_start_fault, sizeof(psci_smp_start_fault));
-		if (psci_smp_start_fault.valid != 0) {
+		/* The reset vector identifies a core by Aff2 through Aff0. */
+		faulted = psci_smp_start_fault.valid != 0 &&
+		    (psci_smp_start_fault.mpidr & 0xffffff) == (phys_id & 0xffffff);
+		if (faulted) {
 			break;
 		}
 		delay_for_interval(1, NSEC_PER_MSEC);
 		now = mach_absolute_time();
 	} while (now < deadline);
 
-	if (psci_smp_start_fault.valid != 0) {
+	if (faulted) {
 		struct psci_smp_start_fault *f = &psci_smp_start_fault;
 		uint64_t to_virtual = gVirtBase - gPhysBase;
 
@@ -271,7 +289,7 @@ psci_smp_stop_rest(void)
 	for (int cpu = 0; cpu <= max_cpu; cpu++) {
 		cpu_data_t *cdp = cpu_datap(cpu);
 
-		if (cpu != me && cdp != NULL && (cpu == master_cpu || (psci_smp_started & (1u << cpu)))) {
+		if (cpu != me && cdp != NULL && (cpu == master_cpu || (os_atomic_load(&psci_smp_started, acquire) & (1u << cpu)))) {
 			gic_v3_irq_signal_stop(cdp->cpu_phys_id);
 		}
 	}
@@ -291,7 +309,7 @@ psci_smp_stop_others(void)
 	int me, max_cpu;
 	uint64_t now, deadline;
 
-	if (psci_smp_started == 0) {
+	if (os_atomic_load(&psci_smp_started, acquire) == 0) {
 		return;                 /* there is only this one */
 	}
 	__builtin_arm_wsr("DAIFSet", DAIFSC_ALL);
@@ -337,7 +355,7 @@ psci_smp_stop_others(void)
 	for (int cpu = 0; cpu <= max_cpu; cpu++) {
 		cpu_data_t *cdp = cpu_datap(cpu);
 
-		if (cpu == me || cdp == NULL || !(psci_smp_started & (1u << cpu))) {
+		if (cpu == me || cdp == NULL || !(os_atomic_load(&psci_smp_started, acquire) & (1u << cpu))) {
 			continue;
 		}
 		while (now < deadline) {
@@ -356,6 +374,7 @@ psci_smp_stop_others(void)
 			psci_smp_note(" did not stop: it is left running\n", cpu);
 		}
 	}
+	psci_idle_quiesce();
 }
 
 /*
@@ -366,7 +385,7 @@ psci_smp_stop_others(void)
 void
 psci_smp_stop_here(void)
 {
-	if (psci_smp_started == 0) {
+	if (os_atomic_load(&psci_smp_started, acquire) == 0) {
 		return;
 	}
 	if (cpu_number() != master_cpu) {
@@ -382,6 +401,416 @@ psci_smp_stop_here(void)
 			__builtin_arm_wfi();
 		}
 	}
+}
+
+/* PSCI idle support adapted from xiongnemo/hakios-alioth. */
+
+#define PSCI_CPU_SUSPEND_64     0xC4000001u
+#define PSCI_EXTENDED_STATE     (1u << 1)
+
+typedef void (*psci_idle_hook_t)(boolean_t enter);
+static psci_idle_hook_t psci_idle_hook;                /* set by a platform driver; NULL: the notifier does nothing */
+
+/* boot-arg cpu_suspend=MASK given and not 0: GenericARMPE registers psci_processor_idle() for every core */
+bool
+psci_idle_wanted(void)
+{
+	uint32_t mask = 0;
+
+	return PE_parse_boot_argn("cpu_suspend", &mask, sizeof(mask)) && (mask & 0xffu) != 0;
+}
+
+/* The idle notifier (processor_idle_t): interrupts are off; the driver's hook decides everything. */
+void
+psci_processor_idle(void *cpu_id __unused, boolean_t enter, uint64_t *new_timeout_ticks __unused)
+{
+	psci_idle_hook_t hook = os_atomic_load(&psci_idle_hook, acquire);
+
+	if (hook != NULL) {
+		hook(enter);
+	}
+}
+
+/*
+ * CPU_SUSPEND: a power-down state comes back at the reset vector -- LowResetVectorBase, which finds this core's
+ * cpu_data and jumps to its cpu_reset_handler, resume_idle_cpu since cpu_machine_idle_init() -- and from there
+ * through arm_init_idle_cpu() to cpu_idle_exit(TRUE): nothing of this call's frame is needed again. A return means
+ * the core did not go down (an interrupt was pending, or the state was refused): its status.
+ */
+static int64_t
+psci_cpu_suspend(uint32_t power_state)
+{
+	return psci_call(PSCI_CPU_SUSPEND_64, power_state, ml_static_vtop((vm_offset_t)&LowResetVectorBase), 0);
+}
+
+/*
+ * SM8250 rail power collapse. Munch's stock device tree describes the state and timer frame below.
+ *
+ * boot-arg cpu_suspend=MASK: the cores whose bit is set (physical index = MPIDR Aff1; never the boot core) power
+ * down in idle -- PSCI power_state 0x40000004, "rail-pc" in the phone's qcom,lpm-levels (is-reset,
+ * use-broadcast-timer) -- when their next timer is at least cpu_suspend_min microseconds away (10000; rail-pc's
+ * own minimum residency is 3934 us silver, 4488 gold). The core's generic timer stops down there, so its deadline
+ * goes to the QTimer's frame 0 (0x17c21000, "arm,armv7-timer-mem" in the phone's tree; Linux's broadcast timer
+ * too), whose interrupt (SPI 8 physical / SPI 6 virtual) is routed to the boot core, which wakes the sleeper with
+ * an IPI. The deadline is taken early by the state's exit latency (531 us silver, 1061 gold). A core that comes
+ * back through reset gets its GIC CPU interface and its own timer again (psci_idle_hook(FALSE)).
+ * Counters: kern.hakios.cpuidle (psci_idle_text()). Without the boot-arg none of this runs.
+ */
+#define IDLE_CORES              8
+#define IDLE_STATE_RAIL_PC      0x40000004u
+#define QTIMER_CTL_PHYS         0x17c20000ull           /* CNTCTLBase */
+#define QTIMER_FRAME0_PHYS      0x17c21000ull           /* CNTBase of frame 0 */
+#define QT_CNTTIDR              0x008
+#define QT_TIDR_VIRT0           (1u << 1)
+#define QT_CNTACR0              0x040
+#define QT_CNTPCT_LO            0x000
+#define QT_CNTVCT_LO            0x008
+#define QT_CNTP_CVAL_LO         0x020
+#define QT_CNTP_CTL             0x02c
+#define QT_CNTV_CVAL_LO         0x030
+#define QT_CNTV_CTL             0x03c
+#define QT_CTL_ENABLE           1u
+#define QT_CTL_IMASK            2u
+#define QT_ACR_RPCT             (1u << 0)
+#define QT_ACR_RVCT             (1u << 1)
+#define QT_ACR_RWVT             (1u << 4)
+#define QT_ACR_RWPT             (1u << 5)
+#define QTIMER_INTID_PHYS       (32 + 8)
+#define QTIMER_INTID_VIRT       (32 + 6)
+
+static struct {
+	uint32_t        mask, boot_core, intid;
+	bool            virt;                           /* use the frame's virtual timer if physical access is unavailable */
+	vm_offset_t     frame;
+	uint64_t        offset;                         /* the frame's count - mach_absolute_time() */
+	uint64_t        min_ticks, exit_ticks[IDLE_CORES];
+	int             cpu_of[IDLE_CORES];             /* kernel cpu number of a physical core, -1 none */
+	uint64_t        want[IDLE_CORES];               /* a sleeper's wake-up (absolute time), 0 none */
+	uint64_t        pop[IDLE_CORES];                /* ... and the deadline it was for */
+	uint64_t        entries[IDLE_CORES], not_entered[IDLE_CORES], resumed[IDLE_CORES], too_soon[IDLE_CORES];
+	uint64_t        ipis[IDLE_CORES], late_sum_us[IDLE_CORES], late_max_us[IDLE_CORES];
+	int64_t         last_status[IDLE_CORES];
+	uint64_t        fired, test_deadline;
+	const char      *why;                           /* why it is not running, if it is not */
+} idle;
+/* Set before CPU_SUSPEND; still set in the exit hook after a reset. */
+static uint32_t idle_down[IDLE_CORES];
+static bool idle_timer_verified;
+decl_simple_lock_data(static, idle_lock);
+
+static inline uint32_t
+qt_read(uint32_t reg)
+{
+	return *(volatile uint32_t *)(idle.frame + reg);
+}
+
+static inline void
+qt_write(uint32_t reg, uint32_t value)
+{
+	*(volatile uint32_t *)(idle.frame + reg) = value;
+}
+
+static uint64_t
+qt_count(void)
+{
+	uint32_t lo_reg = idle.virt ? QT_CNTVCT_LO : QT_CNTPCT_LO, hi, lo;
+
+	do {
+		hi = qt_read(lo_reg + 4);
+		lo = qt_read(lo_reg);
+	} while (hi != qt_read(lo_reg + 4));
+	return (uint64_t)hi << 32 | lo;
+}
+
+/* the QTimer at the earliest sleeper's wake-up, or off (masked: a level interrupt quieted). idle_lock held. */
+static void
+qt_arm_locked(void)
+{
+	uint32_t ctl = idle.virt ? QT_CNTV_CTL : QT_CNTP_CTL, cval = idle.virt ? QT_CNTV_CVAL_LO : QT_CNTP_CVAL_LO;
+	uint64_t next = idle.test_deadline != 0 ? idle.test_deadline : UINT64_MAX;
+
+	for (int i = 0; i < IDLE_CORES; i++) {
+		if (idle.want[i] != 0 && idle.want[i] < next) {
+			next = idle.want[i];
+		}
+	}
+	qt_write(ctl, QT_CTL_IMASK);
+	if (next != UINT64_MAX && !os_atomic_load(&psci_smp_stopping, acquire)) {
+		next += idle.offset;
+		qt_write(cval, (uint32_t)next);
+		qt_write(cval + 4, (uint32_t)(next >> 32));
+		qt_write(ctl, QT_CTL_ENABLE);
+	}
+	__builtin_arm_dsb(DSB_SY);
+}
+
+static void
+psci_idle_quiesce(void)
+{
+	if (os_atomic_load(&psci_idle_hook, acquire) != NULL) {
+		qt_write(idle.virt ? QT_CNTV_CTL : QT_CNTP_CTL, QT_CTL_IMASK);
+		__builtin_arm_dsb(DSB_SY);
+	}
+}
+
+/* Wake each core whose deadline is due with an IPI. This handler runs on the boot core. */
+static void
+qt_fired(__unused void *context, __unused uint32_t intid)
+{
+	uint32_t wake = 0;
+	uint64_t now;
+
+	simple_lock(&idle_lock, LCK_GRP_NULL);
+	now = mach_absolute_time();
+	idle.fired++;
+	if (idle.test_deadline != 0 && now >= idle.test_deadline) {
+		idle.test_deadline = 0;
+		os_atomic_store(&idle_timer_verified, true, release);
+	}
+	for (int i = 0; i < IDLE_CORES; i++) {
+		if (idle.want[i] != 0 && idle.want[i] <= now + idle.exit_ticks[i] / 8) {
+			idle.want[i] = 0;
+			idle.ipis[i]++;
+			wake |= 1u << i;
+		}
+	}
+	qt_arm_locked();
+	simple_unlock(&idle_lock);
+	for (int i = 0; i < IDLE_CORES; i++) {
+		if ((wake & (1u << i)) && idle.cpu_of[i] >= 0) {
+			(void) cpu_signal(cpu_datap(idle.cpu_of[i]), SIGPnop, NULL, NULL);
+		}
+	}
+}
+
+/* cpu_idle()'s notifier (psci_processor_idle()): interrupts are off */
+static void
+idle_hook(boolean_t enter)
+{
+	cpu_data_t *cdp = getCpuDatap();
+	uint32_t core = (uint32_t)(cdp->cpu_phys_id >> 8) & 0xff;
+	uint64_t now, pop;
+
+	if (core >= IDLE_CORES) {
+		return;
+	}
+	if (!enter) {
+		if (os_atomic_load(&idle_down[core], relaxed) == 0) {
+			return;
+		}
+		/* back through reset: the CPU interface and this core's own timer were lost */
+		os_atomic_store(&idle_down[core], 0, relaxed);
+		gic_v3_irq_cpu_resume();
+		now = mach_absolute_time();
+		simple_lock(&idle_lock, LCK_GRP_NULL);
+		idle.resumed[core]++;
+		if (idle.pop[core] != 0 && now > idle.pop[core]) {
+			uint64_t late_us;
+
+			absolutetime_to_nanoseconds(now - idle.pop[core], &late_us);
+			late_us /= NSEC_PER_USEC;
+			idle.late_sum_us[core] += late_us;
+			idle.late_max_us[core] = late_us > idle.late_max_us[core] ? late_us : idle.late_max_us[core];
+		}
+		idle.want[core] = idle.pop[core] = 0;
+		qt_arm_locked();
+		simple_unlock(&idle_lock);
+		ClearIdlePop(FALSE);
+		timer_resync_deadlines();
+		psci_smp_stop_here();
+		return;
+	}
+	if (!(idle.mask & (1u << core)) || core == idle.boot_core ||
+	    os_atomic_load(&psci_smp_stopping, acquire)) {
+		return;
+	}
+	now = mach_absolute_time();
+	pop = cdp->rtcPop;
+	if (pop != EndOfAllTime && pop < now + idle.min_ticks) {
+		simple_lock(&idle_lock, LCK_GRP_NULL);
+		idle.too_soon[core]++;
+		simple_unlock(&idle_lock);
+		return;
+	}
+	simple_lock(&idle_lock, LCK_GRP_NULL);
+	idle.pop[core] = pop == EndOfAllTime ? 0 : pop;
+	idle.want[core] = pop == EndOfAllTime ? 0 : pop - idle.exit_ticks[core];
+	idle.entries[core]++;
+	qt_arm_locked();
+	simple_unlock(&idle_lock);
+	os_atomic_store(&idle_down[core], 1, relaxed);
+	/* The reset vector reaches this CPU's idle handler with the caches off. */
+	CleanPoC_DcacheRegion((vm_offset_t)cdp, sizeof(*cdp));
+	__builtin_arm_dsb(DSB_SY);
+	int64_t status = psci_cpu_suspend(IDLE_STATE_RAIL_PC);
+	/* returned: it did not go down (an interrupt pending, or refused) */
+	os_atomic_store(&idle_down[core], 0, relaxed);
+	simple_lock(&idle_lock, LCK_GRP_NULL);
+	idle.last_status[core] = status;
+	idle.not_entered[core]++;
+	idle.want[core] = idle.pop[core] = 0;
+	qt_arm_locked();
+	simple_unlock(&idle_lock);
+}
+
+/* set-up, on a thread bound to the boot processor (the QTimer's SPI is routed to the core that attaches it) */
+static void
+idle_setup(__unused void *arg, __unused wait_result_t wr)
+{
+	vm_offset_t ctl;
+	uint32_t acr, timer_id, mask = 0, us = 10000;
+	uint64_t a, b, c, test_ticks;
+	int32_t features;
+	bool interrupts;
+
+	thread_bind(master_processor);
+	thread_block(THREAD_CONTINUE_NULL);
+	/* PSCI_FEATURES is SMC32/HVC32 even when querying CPU_SUSPEND64. */
+	features = (int32_t)psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND_64, 0, 0);
+	if (features < 0 || !(features & PSCI_EXTENDED_STATE)) {
+		os_atomic_store(&idle.why, "firmware does not advertise extended CPU_SUSPEND", release);
+		goto out;
+	}
+	ctl = ml_io_map(QTIMER_CTL_PHYS, 0x1000);
+	idle.frame = ml_io_map(QTIMER_FRAME0_PHYS, 0x1000);
+	if (ctl == 0 || idle.frame == 0) {
+		os_atomic_store(&idle.why, "the QTimer could not be mapped", release);
+		goto out;
+	}
+	/* CNTACR0 reads as zero from non-secure EL1 if frame 0 is reserved. */
+	acr = *(volatile uint32_t *)(ctl + QT_CNTACR0);
+	timer_id = *(volatile uint32_t *)(ctl + QT_CNTTIDR);
+	printf("psci idle: QTimer CNTTIDR 0x%x CNTACR0 0x%x\n", timer_id, acr);
+	if ((acr & (QT_ACR_RPCT | QT_ACR_RWPT)) == (QT_ACR_RPCT | QT_ACR_RWPT)) {
+		idle.virt = false;
+		idle.intid = QTIMER_INTID_PHYS;
+	} else if ((timer_id & QT_TIDR_VIRT0) && (acr & (QT_ACR_RVCT | QT_ACR_RWVT)) == (QT_ACR_RVCT | QT_ACR_RWVT)) {
+		idle.virt = true;
+		idle.intid = QTIMER_INTID_VIRT;
+	} else {
+		os_atomic_store(&idle.why, "QTimer frame 0 has no accessible counter and comparator", release);
+		goto out;
+	}
+	a = mach_absolute_time();
+	c = qt_count();
+	b = mach_absolute_time();
+	idle.offset = c - (a + (b - a) / 2);
+	PE_parse_boot_argn("cpu_suspend_min", &us, sizeof(us));
+	us = MAX(us, 4488u); /* Munch DTS: longest minimum residency */
+	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &idle.min_ticks);
+	for (int i = 0; i < IDLE_CORES; i++) {
+		idle.cpu_of[i] = -1;
+		nanoseconds_to_absolutetime((i < 4 ? 531 : 1061) * NSEC_PER_USEC, &idle.exit_ticks[i]);
+	}
+	for (int n = 0; n <= ml_get_max_cpu_number(); n++) {
+		cpu_data_t *cdp = cpu_datap(n);
+
+		if (cdp != NULL && ((cdp->cpu_phys_id >> 8) & 0xff) < IDLE_CORES) {
+			uint32_t core = (cdp->cpu_phys_id >> 8) & 0xff;
+
+			idle.cpu_of[core] = n;
+			mask |= 1u << core;
+		}
+	}
+	idle.boot_core = (uint32_t)(cpu_datap(master_cpu)->cpu_phys_id >> 8) & 0xff;
+	if (idle.boot_core >= IDLE_CORES || (idle.mask & mask & ~(1u << idle.boot_core)) == 0) {
+		os_atomic_store(&idle.why, "the mask selects no eligible secondary core", release);
+		goto out;
+	}
+	idle.mask &= mask & ~(1u << idle.boot_core);
+	simple_lock_init(&idle_lock, 0);
+	if (gic_v3_spi_attach(idle.intid, false, qt_fired, NULL) != KERN_SUCCESS) {
+		os_atomic_store(&idle.why, "the QTimer interrupt could not be attached", release);
+		goto out;
+	}
+	/* Prove the comparator and routed SPI work before any core depends on them. */
+	nanoseconds_to_absolutetime(2 * NSEC_PER_MSEC, &test_ticks);
+	interrupts = ml_set_interrupts_enabled(false);
+	simple_lock(&idle_lock, LCK_GRP_NULL);
+	idle.test_deadline = mach_absolute_time() + test_ticks;
+	qt_arm_locked();
+	simple_unlock(&idle_lock);
+	ml_set_interrupts_enabled(interrupts);
+	for (int attempt = 0; attempt < 10 && !os_atomic_load(&idle_timer_verified, acquire); attempt++) {
+		delay_for_interval(10, NSEC_PER_MSEC);
+	}
+	if (!os_atomic_load(&idle_timer_verified, acquire)) {
+		gic_v3_spi_detach(idle.intid);
+		interrupts = ml_set_interrupts_enabled(false);
+		simple_lock(&idle_lock, LCK_GRP_NULL);
+		idle.test_deadline = 0;
+		qt_arm_locked();
+		simple_unlock(&idle_lock);
+		ml_set_interrupts_enabled(interrupts);
+		os_atomic_store(&idle.why, "the QTimer test interrupt did not arrive", release);
+		goto out;
+	}
+	os_atomic_store(&psci_idle_hook, idle_hook, release);
+	printf("psci idle: cores 0x%x power down in idle (rail-pc 0x%x) when their next timer is %u us away; boot core %u "
+	    "never; QTimer frame 0 %s timer (interrupt %u), offset %lld\n", idle.mask & ~(1u << idle.boot_core),
+	    IDLE_STATE_RAIL_PC, us, idle.boot_core, idle.virt ? "virtual" : "physical", idle.intid, (long long)idle.offset);
+out:
+	if (idle.why != NULL) {
+		printf("psci idle: NOT started: %s\n", idle.why);
+	}
+	thread_bind(PROCESSOR_NULL);
+	/* (returning ends the thread: Call_continuation goes on to thread_terminate) */
+}
+
+/* From the platform's start-up (hakios.cpufreq.c), in thread context: starts the set-up if cpu_suspend=MASK. */
+void
+psci_idle_start(void)
+{
+	thread_t thread;
+
+	uint32_t mask = 0;
+
+	if (!PE_parse_boot_argn("cpu_suspend", &mask, sizeof(mask)) || (mask & 0xffu) == 0) {
+		return;
+	}
+	idle.mask = mask & 0xffu;
+	if (kernel_thread_start(idle_setup, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "psci:idle_setup");
+		thread_deallocate(thread);
+	} else {
+		os_atomic_store(&idle.why, "could not start the setup thread", release);
+	}
+}
+
+/* Snapshot counters with interrupts masked before formatting them for kern.hakios.cpuidle. */
+size_t
+psci_idle_text(char *buf, size_t size)
+{
+	size_t n;
+	bool running = os_atomic_load(&psci_idle_hook, acquire) != NULL;
+	const char *why = os_atomic_load(&idle.why, acquire);
+
+	if (size == 0) {
+		return 0;
+	}
+	if (!running) {
+		n = snprintf(buf, size, "%s\n", why != NULL ? why : "off or starting");
+		return MIN(n, size - 1);
+	}
+	typeof(idle) snapshot;
+	bool interrupts = ml_set_interrupts_enabled(false);
+
+	simple_lock(&idle_lock, LCK_GRP_NULL);
+	snapshot = idle;
+	simple_unlock(&idle_lock);
+	ml_set_interrupts_enabled(interrupts);
+	n = snprintf(buf, size, "mask 0x%x boot core %u running, QTimer fired %llu\n",
+	    snapshot.mask, snapshot.boot_core, snapshot.fired);
+	for (int i = 0; i < IDLE_CORES && n + 1 < size; i++) {
+		if (snapshot.entries[i] == 0 && snapshot.too_soon[i] == 0) {
+			continue;
+		}
+		n += snprintf(buf + n, size - n, "core %d: entries %llu not-entered %llu (last status %lld) resumed %llu "
+		    "too-soon %llu ipis %llu late mean %llu max %llu us\n", i, snapshot.entries[i], snapshot.not_entered[i],
+		    snapshot.last_status[i], snapshot.resumed[i], snapshot.too_soon[i], snapshot.ipis[i],
+		    snapshot.resumed[i] ? snapshot.late_sum_us[i] / snapshot.resumed[i] : 0, snapshot.late_max_us[i]);
+	}
+	return MIN(n, size - 1);
 }
 
 #endif /* defined(GENERIC_PSCI_SMP) */

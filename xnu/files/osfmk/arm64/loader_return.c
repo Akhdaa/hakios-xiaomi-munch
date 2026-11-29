@@ -18,16 +18,24 @@
 #include <kern/startup.h>
 #include <kern/thread_call.h>
 #include <kern/processor.h>
+#include <kern/recount.h>
+#include <kern/task.h>
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
+#include <kern/recount.h>
+#include <kern/task.h>
 #include <arm/cpu_internal.h>
 #include <arm/machine_routines.h>
 #include <arm64/psci_smp.h>
 #include <arm64/proc_reg.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <pexpert/arm64/board_config.h>
 #include <vm/vm_page.h>
 #include <vm/vm_compressor.h>
+#include <vm/vm_object.h>
+#include <vm/vm_map.h>
+#include <vm/vm_kern.h>
 
 /*
  * The console log handed back to the loader. A long session writes more than fits, and both
@@ -65,13 +73,17 @@ extern void hakios_munch_modem_quiesce(void) __attribute__((weak));    /* device
 extern void hakios_slpi_quiesce(void) __attribute__((weak));   /* devices/munch/drivers/sensors (the sensor DSP) */
 extern void hakios_slpi_stop(void) __attribute__((weak));
 extern void hakios_munch_display_quiesce(void) __attribute__((weak));        /* devices/munch/drivers/display (page flips) */
+extern void hakios_munch_display_trace(const char *where) __attribute__((weak));       /* return_trace=1 */
+#define RETURN_TRACE(where) do { if (hakios_munch_display_trace != NULL) hakios_munch_display_trace(where); } while (0)
 extern void hakios_mic_quiesce(void);
 extern void hakios_ufs_quiesce(void);
+extern void hakios_usb_quiesce(void);
 extern void hakios_var_save_on_return(void);   /* drivers/storage/hakios.ufs.c: the data volume into the flash */
 void loader_checkpoint(uint64_t n);
 
 /* Also referenced from the early exception vector in start.s. */
-char     loader_log[LOADER_LOG_SIZE];
+/* oosexgang/hakios-xnu-kernel 299eb9c9: start.s flushes the early log in 64-byte steps. */
+char     loader_log[LOADER_LOG_SIZE] __attribute__((aligned(64)));
 uint32_t loader_log_len;
 static bool     loader_return_entered;
 
@@ -91,23 +103,62 @@ static char     loader_log_scratch[LOADER_LOG_RING];
  * inside this very function) goes ahead without it.
  */
 static uint32_t loader_log_lock;
+static bool loader_log_lock_broken;
+
+/* The CDC console drains a separate tail of the loader log in usb=2. */
+#define LOADER_LOG_TEE (64 * 1024)
+char loader_log_tee[LOADER_LOG_TEE];
+volatile uint64_t loader_log_tee_total;
+static bool loader_log_tee_enabled;
+
+void loader_log_usb_enable(void);
+
+void
+loader_log_usb_enable(void)
+{
+	os_atomic_store(&loader_log_tee_enabled, true, release);
+}
+
 
 static void loader_log_put_locked(char c);
+
+/* oosexgang/hakios-xnu-kernel 299eb9c9: write without waiting on a recursive or abandoned lock. */
+static bool
+loader_log_lock_take(void)
+{
+	uint32_t owner = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") & 0xffffff) + 1;
+
+	if (os_atomic_load(&loader_log_lock, relaxed) == owner ||
+	    os_atomic_load(&loader_log_lock_broken, relaxed)) {
+		return false;
+	}
+	for (uint32_t tries = 0; tries < 10000000; tries++) {
+		if (os_atomic_cmpxchg(&loader_log_lock, 0, owner, acquire)) {
+			return true;
+		}
+	}
+	if (!os_atomic_xchg(&loader_log_lock_broken, true, relaxed)) {
+		const char *note = "\n[loader log lock timed out; writing without it]\n";
+
+		for (; *note != 0; note++) {
+			loader_log_put_locked(*note);
+		}
+	}
+	return false;
+}
 
 void
 loader_log_putc(char c)
 {
 	uint64_t daif;
-	bool locked = false;
+	bool locked;
 
 	if (c == '\r') {
 		return;
 	}
 	daif = __builtin_arm_rsr64("DAIF");
 	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
-	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
-		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
-	}
+	locked = loader_log_lock_take();
 	loader_log_put_locked(c);
 	if (locked) {
 		os_atomic_store(&loader_log_lock, 0, release);
@@ -125,13 +176,11 @@ void
 loader_log_line(const char *line)
 {
 	uint64_t daif;
-	bool locked = false;
+	bool locked;
 
 	daif = __builtin_arm_rsr64("DAIF");
 	__builtin_arm_wsr("DAIFSet", DAIFSC_IRQF | DAIFSC_FIQF);
-	for (uint32_t tries = 0; !locked && tries < 10000000; tries++) {
-		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
-	}
+	locked = loader_log_lock_take();
 	for (; *line != 0; line++) {
 		if (*line != '\r') {
 			loader_log_put_locked(*line);
@@ -146,6 +195,11 @@ loader_log_line(const char *line)
 static void
 loader_log_put_locked(char c)
 {
+	if (os_atomic_load(&loader_log_tee_enabled, acquire)) {
+		loader_log_tee[loader_log_tee_total % LOADER_LOG_TEE] = c;
+		os_atomic_store(&loader_log_tee_total, loader_log_tee_total + 1, release);
+	}
+
 	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
 		if (loader_log_len < LOADER_LOG_SIZE) {
 			loader_log[loader_log_len++] = c;
@@ -285,13 +339,14 @@ loader_jump(uint64_t reason, uint64_t code)
 	for (uintptr_t p = loader_recording[2] & ~63UL; p < loader_recording[2] + loader_recording[1]; p += 64) {
 		__asm__ volatile ("dc cvac, %0" : : "r" (p));
 	}
-	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_recording));
-	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_recording + 16));
+	/* oosexgang/hakios-xnu-kernel 8871a9c0: order these cache cleans after the handoff writes. */
+	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_recording) : "memory");
+	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_recording + 16) : "memory");
 	for (uintptr_t p = loader_sound[2] & ~63UL; p < loader_sound[2] + loader_sound[1]; p += 64) {
 		__asm__ volatile ("dc cvac, %0" : : "r" (p));
 	}
-	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound));
-	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound + 16));
+	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound) : "memory");
+	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound + 16) : "memory");
 	__asm__ volatile ("dsb sy");
 
 	register uint64_t r_ttbr0 __asm__("x0") = static_kvtophys(loader_l1);
@@ -356,11 +411,15 @@ loader_log_append_msgbuf(void)
 		return;
 	}
 	loader_log_puts("\n--- kernel message buffer ---\n");
-	/* oldest data first: [bufx, size) is only meaningful once the buffer has wrapped */
+	/* Keep the newest 256 KiB so the panic log still fits (xiongnemo/hakios-alioth). */
+	int skip = mb->msg_size > 256 * 1024 ? mb->msg_size - 256 * 1024 : 0;
 	for (int pass = 0; pass < 2; pass++) {
 		int from = pass == 0 ? mb->msg_bufx : 0;
 		int to = pass == 0 ? mb->msg_size : mb->msg_bufx;
-		for (int i = from; i < to; i++) {
+		int dropped = MIN(to - from, skip);
+
+		skip -= dropped;
+		for (int i = from + dropped; i < to; i++) {
 			if (mb->msg_bufc[i] != 0) {
 				loader_log_putc(mb->msg_bufc[i]);
 			}
@@ -371,6 +430,9 @@ loader_log_append_msgbuf(void)
 void
 loader_return(void)
 {
+	static bool quiescing;
+	uint32_t mask_irqs = 0;
+
 #if defined(GENERIC_PSCI_SMP)
 	/*
 	 * With more than one processor: the others switch themselves off first, and the rest of
@@ -378,29 +440,56 @@ loader_return(void)
 	 * on that processor only (on another one it has it call loader_return() in its turn).
 	 */
 	psci_smp_stop_others();
+	RETURN_TRACE("smp_stop");
 #endif
+	/* oosexgang/hakios-xnu-kernel 27b8103d: do not re-enter a driver quiesce after a panic. */
+	if (quiescing) {
+		loader_jump(0, 0);
+		return;
+	}
+	quiescing = true;
+	/* loader_quiesce_irqoff=1  Mask interrupts before driver quiesce, including on single-core boots (default 0). */
+	if (PE_parse_boot_argn("loader_quiesce_irqoff", &mask_irqs, sizeof(mask_irqs)) && mask_irqs == 1) {
+		(void) ml_set_interrupts_enabled(FALSE);
+	}
+	hakios_usb_quiesce();          /* stop USB DMA before handing the controller back */
+	RETURN_TRACE("usb_quiesce");
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
+	RETURN_TRACE("ufs_quiesce");
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
+	RETURN_TRACE("adreno_quiesce");
 	if (hakios_munch_bt_quiesce != NULL) {
 		hakios_munch_bt_quiesce();
+		RETURN_TRACE("bt_quiesce");
 	}
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
+	RETURN_TRACE("wifi_quiesce");
 	hakios_adsp_quiesce();         /* nor the audio DSP */
+	RETURN_TRACE("adsp_quiesce");
 	if (hakios_slpi_quiesce != NULL) {
 		hakios_slpi_quiesce();  /* nor the sensor DSP */
+		RETURN_TRACE("slpi_quiesce");
 	}
 	if (hakios_munch_display_quiesce != NULL) {
 		hakios_munch_display_quiesce();         /* the display engine back on Silicium's framebuffer */
+		RETURN_TRACE("display_quiesce");
 	}
 	hakios_mpss_quiesce();         /* nor the modem */
+	RETURN_TRACE("mpss_quiesce");
 	if (hakios_munch_modem_quiesce != NULL) {
 		hakios_munch_modem_quiesce();  /* (the POCO F4's X55, on its PCIe 2) */
+		RETURN_TRACE("modem_quiesce");
 	}
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
+	RETURN_TRACE("ddr_quiesce");
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
+	RETURN_TRACE("haptic_quiesce");
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
+	RETURN_TRACE("torch_quiesce");
 	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */
+	RETURN_TRACE("camera_quiesce");
 	hakios_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
+	RETURN_TRACE("mic_quiesce");
 	/*
 	 * A panic's text is first collected in the panic buffer and only later
 	 * flushed to the console; if the console itself is what failed, that
@@ -424,8 +513,18 @@ loader_return(void)
 void
 loader_checkpoint(uint64_t n)
 {
+	uint32_t hang = 0;
+
 	if (loader_stub_slot[2] == n) {
 		loader_jump(2, n);
+	}
+	/* Opt-in loader recovery test adapted from xiongnemo/hakios-alioth. */
+	if (n >= 17 && PE_parse_boot_argn("test_hang", &hang, sizeof(hang)) && hang == n) {
+		loader_log_puts("\n--- test_hang: stopping at the requested checkpoint ---\n");
+		__asm__ volatile ("msr daifset, #0xf");
+		for (;;) {
+			__asm__ volatile ("wfe");
+		}
 	}
 }
 
@@ -507,21 +606,30 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	}
 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
 	if (!PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu))) {
+		RETURN_TRACE("begin");
 		loader_return_move_to_boot_cpu();       /* (return_cpu=N asks for the other way on purpose) */
 	}
 	if (!as_panic) {
 		loader_return_wake_panel();
+		RETURN_TRACE("wake_panel");
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
+		RETURN_TRACE("var_save");
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+		RETURN_TRACE("adreno_stop");
 		if (hakios_munch_bt_stop != NULL) {
 			hakios_munch_bt_stop();
+			RETURN_TRACE("bt_stop");
 		}
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+		RETURN_TRACE("wifi_stop");
 		hakios_adsp_stop();            /* and the audio DSP */
+		RETURN_TRACE("adsp_stop");
 		if (hakios_slpi_stop != NULL) {
 			hakios_slpi_stop();     /* and the sensor DSP */
+			RETURN_TRACE("slpi_stop");
 		}
 		hakios_mpss_stop();            /* and the modem */
+		RETURN_TRACE("mpss_stop");
 	}
 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
@@ -564,17 +672,25 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
 		}
+		RETURN_TRACE("begin");
 		loader_return_move_to_boot_cpu();
 		loader_return_wake_panel();
+		RETURN_TRACE("wake_panel");
 		hakios_var_save_on_return();
+		RETURN_TRACE("var_save");
 		hakios_adreno_stop();
+		RETURN_TRACE("adreno_stop");
 		if (hakios_munch_bt_stop != NULL) {
 			hakios_munch_bt_stop();
+			RETURN_TRACE("bt_stop");
 		}
 		hakios_wifi_stop();
+		RETURN_TRACE("wifi_stop");
 		hakios_adsp_stop();
+		RETURN_TRACE("adsp_stop");
 		if (hakios_slpi_stop != NULL) {
 			hakios_slpi_stop();
+			RETURN_TRACE("slpi_stop");
 		}
 		loader_return();
 	}
@@ -639,13 +755,52 @@ hakios_memory_line(char *buf, size_t len)
 #undef MB
 }
 
+/* Large kernel data allocation range metrics adapted from xiongnemo/hakios-alioth. */
+static void
+hakios_data_range(uint32_t *size_mb, uint32_t *used_mb, uint32_t *hole_mb)
+{
+	const struct mach_vm_range r = kmem_large_ranges[KMEM_RANGE_ID_DATA];
+	mach_vm_offset_t at = r.min_address;
+	uint64_t used = 0, hole = 0;
+	vm_map_entry_t e;
+
+	vm_map_lock_read(kernel_map);
+	for (e = vm_map_first_entry(kernel_map); e != vm_map_to_entry(kernel_map); e = e->vme_next) {
+		mach_vm_offset_t s = e->vme_start, t = e->vme_end;
+
+		if (t <= r.min_address) {
+			continue;
+		}
+		if (s >= r.max_address) {
+			break;
+		}
+		s = MAX(s, r.min_address);
+		t = MIN(t, r.max_address);
+		if (s > at && s - at > hole) {
+			hole = s - at;
+		}
+		used += t - s;
+		at = t;
+	}
+	vm_map_unlock_read(kernel_map);
+	if (r.max_address > at && r.max_address - at > hole) {
+		hole = r.max_address - at;
+	}
+	*size_mb = (uint32_t)((r.max_address - r.min_address) >> 20);
+	*used_mb = (uint32_t)(used >> 20);
+	*hole_mb = (uint32_t)(hole >> 20);
+}
+
 static void
 memory_report(void)
 {
 	char line[256];
+	uint32_t size, used, hole;
 
 	hakios_memory_line(line, sizeof(line));
 	printf("%s", line);
+	hakios_data_range(&size, &used, &hole);
+	printf("memory: large data range %u MiB total, %u used, %u largest free span\n", size, used, hole);
 	hakios_adreno_minute();                /* (and how warm the GPU is, if it is in use) */
 }
 
@@ -681,3 +836,185 @@ hv_wdt_pet_init(void)
 	hv_wdt_pet(NULL, NULL);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hv_wdt_pet_init);
+
+
+/* Ramfs backing pages adapted from xiongnemo/hakios-alioth. They are wired
+ * VM pages accessed through the physical map without using kernel_map VA. */
+static vm_object_t hakios_file_object;
+
+void hakios_file_pages_init(void);
+void *hakios_file_page_alloc(bool wait);
+void hakios_file_page_free(void *page);
+
+void
+hakios_file_pages_init(void)
+{
+	if (hakios_file_object == VM_OBJECT_NULL) {
+		hakios_file_object = vm_object_allocate((vm_object_size_t)64 << 30);
+		hakios_file_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+	}
+}
+
+/* wait=false: never wait for memory (the page-out path may be the one asking) */
+void *
+hakios_file_page_alloc(bool wait)
+{
+	vm_page_t mem;
+	pmap_paddr_t pa;
+
+	while ((mem = vm_page_grab()) == VM_PAGE_NULL) {
+		if (!wait) {
+			return NULL;
+		}
+		VM_PAGE_WAIT();
+	}
+	vm_page_lock_queues();
+	vm_page_wire(mem, VM_KERN_MEMORY_FILE, TRUE);
+	vm_page_unlock_queues();
+	pa = (pmap_paddr_t)ptoa(VM_PAGE_GET_PHYS_PAGE(mem));
+	vm_object_lock(hakios_file_object);
+	vm_page_insert_wired(mem, hakios_file_object, (vm_object_offset_t)(pa - gPhysBase), VM_KERN_MEMORY_FILE);
+	vm_object_unlock(hakios_file_object);
+	bzero((void *)phystokv(pa), PAGE_SIZE);
+	return (void *)phystokv(pa);
+}
+
+void
+hakios_file_page_free(void *page)
+{
+	pmap_paddr_t pa = kvtophys((vm_offset_t)page);
+	vm_page_t mem;
+
+	vm_object_lock(hakios_file_object);
+	mem = vm_page_lookup(hakios_file_object, (vm_object_offset_t)(pa - gPhysBase));
+	if (mem == VM_PAGE_NULL) {
+		panic("hakios_file_page_free: %p (%#llx) is not a page of a file", page, (unsigned long long)pa);
+	}
+	vm_page_lock_queues();
+	vm_page_free(mem);
+	vm_page_unlock_queues();
+	vm_object_unlock(hakios_file_object);
+}
+
+/* Default to quiet TCP logs, as in xiongnemo/hakios-alioth. tcp_init can
+ * still read the same tcp_log boot argument. */
+extern uint32_t tcp_log_enable_flags;
+__startup_func
+static void
+tcp_log_quiet_init(void)
+{
+	uint32_t flags = 0;
+
+	PE_parse_boot_argn("tcp_log", &flags, sizeof(flags));
+	tcp_log_enable_flags = flags;
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, tcp_log_quiet_init);
+
+/* PSCI version and capability queries and kernel thread census are adapted
+ * from xiongnemo/hakios-alioth. The PSCI calls here only query firmware. */
+static int64_t
+psci_probe_call(bool hvc, uint64_t function, uint64_t arg1)
+{
+	register uint64_t x0 __asm__("x0") = function;
+	register uint64_t x1 __asm__("x1") = arg1;
+	register uint64_t x2 __asm__("x2") = 0;
+	register uint64_t x3 __asm__("x3") = 0;
+
+	if (hvc) {
+		__asm__ volatile ("hvc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+	} else {
+		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+	}
+	return (int64_t)x0;
+}
+
+/*
+ * Read on demand by kern.hakios.psci. Firmware is queried only with psci_probe=1.
+ */
+size_t hakios_psci_probe_text(char *buf, size_t size);
+
+size_t
+hakios_psci_probe_text(char *buf, size_t size)
+{
+	uint32_t want = 0;
+	static const struct {
+		const char *name;
+		uint32_t id;
+	} asked[] = {
+		{ "CPU_SUSPEND (64)", 0xC4000001u }, { "PSCI_SET_SUSPEND_MODE", 0x8400000Fu },
+		{ "SYSTEM_SUSPEND (64)", 0xC400000Eu }, { "CPU_DEFAULT_SUSPEND (64)", 0xC400000Cu },
+		{ "PSCI_STAT_RESIDENCY (64)", 0xC4000010u }, { "PSCI_STAT_COUNT (64)", 0xC4000011u },
+		{ "CPU_OFF", 0x84000002u }, { "AFFINITY_INFO (64)", 0xC4000004u },
+	};
+	size_t n = 0;
+	int64_t version;
+	DTEntry chosen;
+	const void *method;
+	unsigned int method_size;
+	bool hvc;
+
+	if (size < 1024) {
+		return 0;
+	}
+	if (!PE_parse_boot_argn("psci_probe", &want, sizeof(want)) || want == 0) {
+		return (size_t)scnprintf(buf, size, "off (boot-arg psci_probe=1 asks the firmware when this is read)\n");
+	}
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "psci-method", &method, &method_size) != kSuccess ||
+	    method_size != 4 || (memcmp(method, "hvc", 4) != 0 && memcmp(method, "smc", 4) != 0)) {
+		return (size_t)scnprintf(buf, size, "PSCI conduit unavailable\n");
+	}
+	hvc = memcmp(method, "hvc", 4) == 0;
+	version = (int32_t)psci_probe_call(hvc, 0x84000000u, 0);      /* PSCI_VERSION */
+	if (version < 0) {
+		return (size_t)scnprintf(buf, size, "PSCI_VERSION returned %lld\n", version);
+	}
+	n += (size_t)scnprintf(buf + n, size - n, "PSCI %lld.%lld (%#llx), by %s\n", (version >> 16) & 0xffff,
+	    version & 0xffff, (unsigned long long)version, hvc ? "HVC" : "SMC");
+	for (unsigned i = 0; i < sizeof(asked) / sizeof(asked[0]); i++) {
+		int64_t r = (int32_t)psci_probe_call(hvc, 0x8400000Au, asked[i].id);     /* PSCI_FEATURES */
+
+		n += (size_t)scnprintf(buf + n, size - n, "FEATURES %s (%#x): %lld (%#llx)%s\n", asked[i].name, asked[i].id,
+		    r, (unsigned long long)r, r < 0 ? " = not supported" : "");
+	}
+	return n;
+}
+
+/*
+ * The kernel thread census reports IDs, switch counts, CPU time in
+ * microseconds, priorities and names for kern.hakios.kthreads.
+ */
+size_t hakios_kthreads_text(char *buf, size_t size);
+
+size_t
+hakios_kthreads_text(char *buf, size_t size)
+{
+	size_t n = 0;
+	unsigned count = 0;
+	bool truncated = false;
+	thread_t th;
+
+	task_lock(kernel_task);
+	queue_iterate(&kernel_task->threads, th, thread_t, task_threads) {
+		char name[MAXTHREADNAMESIZE] = "";
+		uint64_t ns = 0;
+
+		if (size - n < sizeof(name) + 96) {
+			truncated = true;
+			break;
+		}
+		absolutetime_to_nanoseconds(recount_thread_time_mach(th), &ns);
+		if (get_bsdthread_info(th) != NULL) {
+			thread_get_thread_name(th, name);
+			name[sizeof(name) - 1] = '\0';
+		}
+		n += (size_t)snprintf(buf + n, size - n, "%llu %u %llu %d %s\n", thread_tid(th),
+		    __atomic_load_n(&th->c_switch, __ATOMIC_RELAXED), ns / 1000, th->sched_pri, name[0] ? name : "-");
+		count++;
+	}
+	task_unlock(kernel_task);
+	n += (size_t)snprintf(buf + n, size - n, "# %u kernel threads%s\n", count, truncated ? " (truncated)" : "");
+	return n;
+}

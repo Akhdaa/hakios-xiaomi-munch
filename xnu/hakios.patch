@@ -122,7 +122,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 index 44274016a4cf..5756743c60db 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -109,6 +109,57 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -109,6 +109,59 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c optional monotonic
@@ -176,11 +176,13 @@ index 44274016a4cf..5756743c60db 100644
 +bsd/dev/hakios.munch_battery.c           optional hakios_munch_battery
 +bsd/dev/hakios.munch_pcie.c              optional hakios_munch_wifi
 +bsd/dev/hakios.munch_mhi.c               optional hakios_munch_wifi
++bsd/dev/hakios.usb.c                     standard
++bsd/dev/hakios.dwc3.c                    standard
 +# end of the HakiOS drivers
  bsd/dev/dev_perfmon.c optional config_perfmon
  
  bsd/libkern/crc32.c			standard
-@@ -155,6 +206,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +208,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -233,7 +235,7 @@ index 44274016a4cf..5756743c60db 100644
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -361,6 +458,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -361,6 +460,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -241,7 +243,7 @@ index 44274016a4cf..5756743c60db 100644
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -383,6 +481,7 @@ bsd/kern/kern_debug.c			standard
+@@ -383,6 +483,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -471,10 +473,12 @@ diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index 4df41ba1f61b..b5a79a02a3f5 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -147,6 +147,14 @@
+@@ -147,6 +147,16 @@
  #include <net/if_ether.h>               /* for ether_family_init() */
  #include <net/if_gif.h>                 /* for gif_init() */
  #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
++extern void hakios_usb_init(void);
++
 +#include <sys/hakios.input.h>
 +#include <sys/hakios.audio.h>
 +#include <sys/hakios.virtio_blk.h>
@@ -486,7 +490,7 @@ index 4df41ba1f61b..b5a79a02a3f5 100644
  #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
  #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
  #include <netinet/flow_divert.h>        /* flow_divert_init() */
-@@ -490,7 +498,7 @@ bsd_init(void)
+@@ -490,7 +500,7 @@ bsd_init(void)
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_BSD_INIT);
  #endif
  
@@ -495,11 +499,12 @@ index 4df41ba1f61b..b5a79a02a3f5 100644
  
  #if DEBUG_BSDINIT
  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
-@@ -976,6 +984,15 @@ bsd_init(void)
+@@ -976,6 +986,16 @@ bsd_init(void)
  
  		bsd_init_kprintf("calling devfs_kernel_mount\n");
  		devfs_kernel_mount(mounthere);
 +		hakios_version_init();         /* kern.hakios.version, and the version in the boot log */
++		hakios_usb_init();             /* SM8250 USB diagnostics or device port */
 +		hakios_input_init();           /* /dev/hakios-touch */
 +		hakios_audio_init();           /* /dev/hakios-audio */
 +		hakios_virtio_blk_init();      /* /dev/rvblk0, a disk image of the host (QEMU) */
@@ -525,7 +530,7 @@ index 95192dd62449..b00da803b5b4 100644
  
  	/*
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 1d71c66629fb..a22095ccf5f0 100644
+index 1d71c66629fb..38799336febf 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -1157,6 +1157,9 @@ SYSCTL_PROC(_vm, OID_AUTO, shared_region_control,
@@ -718,7 +723,7 @@ index 1d71c66629fb..a22095ccf5f0 100644
  	ret = persona_proc_adopt(p, persona, cred);
  
  	kauth_cred_unref(&cred);
-@@ -5586,10 +5685,75 @@ bad:
+@@ -5586,10 +5685,98 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -732,9 +737,28 @@ index 1d71c66629fb..a22095ccf5f0 100644
 + * from a job description, which is why the kernel adds this one. Set once by our init (from
 + * etc/inject.conf) before it hands over to launchd.
 + */
-+static char exec_inject_conf[512];
++/* Ported from xiongnemo/hakios-alioth 226b0f0 (devices/redmi-k40/xnu-device.patch), APSL 2.0.
++ * Reserve 4 KB, including NUL, to match init's read buffer. */
++static char exec_inject_conf[4096];
 +SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
 +    "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
++
++/*
++ * From xiongnemo/hakios-alioth. A NAME "*SUFFIX" in kern.exec_inject names every program whose directory's name ends in SUFFIX:
++ * "*.app" and "*.appex" are all the applications and their extensions, which RunningBoard starts from wherever
++ * they were installed. The path is the one looked up, its last component the program's file name.
++ */
++static bool
++exec_inject_in_bundle(struct image_params *imgp, const char *suffix, size_t length)
++{
++	const char *start = imgp->ip_ndp->ni_cnd.cn_pnbuf;
++	const char *name = imgp->ip_ndp->ni_cnd.cn_nameptr;
++
++	if (start == NULL || name == NULL || name <= start || (size_t)(name - start) <= length || name[-1] != '/') {
++		return false;
++	}
++	return strncmp(name - 1 - length, suffix, length) == 0;
++}
 +
 +static bool
 +exec_inject_env(struct image_params *imgp, char *env, size_t size)
@@ -772,6 +796,10 @@ index 1d71c66629fb..a22095ccf5f0 100644
 +			    strncmp(word, name, namelen) == 0) {
 +				matched = true;         /* this group names this program; its library is added once */
 +			}
++			if (!matched && liblen != 0 && p - word > 1 && word[0] == '*' &&
++			    exec_inject_in_bundle(imgp, word + 1, (size_t)(p - word) - 1)) {
++				matched = true;         /* "*.app": a program in such a bundle */
++			}
 +		}
 +		if (matched && liblen != 0 && used + 1 + liblen < size) {
 +			if (any) {
@@ -794,7 +822,7 @@ index 1d71c66629fb..a22095ccf5f0 100644
  	int error = 0;
  	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
  	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
-@@ -5759,6 +5923,33 @@ exec_extract_strings(struct image_params *imgp)
+@@ -5759,6 +5946,33 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -828,7 +856,7 @@ index 1d71c66629fb..a22095ccf5f0 100644
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -6636,7 +6827,23 @@ handle_mac_transition:
+@@ -6636,7 +6850,23 @@ handle_mac_transition:
  	}
  
  	/* Update the process' identity version and set the security token */
@@ -853,7 +881,7 @@ index 1d71c66629fb..a22095ccf5f0 100644
  	task_set_uniqueid(task);
  	set_security_token_task_internal(p, task);
  
-@@ -7538,6 +7745,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7538,6 +7768,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1909,7 +1937,7 @@ diff --git a/iokit/conf/files b/iokit/conf/files
 index 5fb0a52062e0..7cfee3142b5b 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -79,6 +79,17 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -79,6 +79,18 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
@@ -1921,6 +1949,7 @@ index 5fb0a52062e0..7cfee3142b5b 100644
 +iokit/Kernel/hakios.gpu.cpp              optional hakios_adreno iokitcpp
 +iokit/Kernel/hakios.battery.cpp          optional hakios_battery iokitcpp
 +iokit/Kernel/hakios.wlan.cpp             optional hakios_wifi iokitcpp
++iokit/Kernel/hakios.usbmux.cpp           optional iokitcpp
 +# end of the HakiOS drivers
 +iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
 +iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
@@ -2982,7 +3011,7 @@ index 9d98c50094a0..9e3476124e54 100644
 +osfmk/minicrypto/mc_provider.c	standard
 +osfmk/minicrypto/mc_aes.c	standard
 diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
-index c40d57bcc677..1b7a1fcdfcdf 100644
+index c40d57b..b92c6fe 100644
 --- a/osfmk/conf/files.arm64
 +++ b/osfmk/conf/files.arm64
 @@ -25,8 +25,8 @@ osfmk/arm64/WKdmCompress_4k.s	standard
@@ -2996,7 +3025,7 @@ index c40d57bcc677..1b7a1fcdfcdf 100644
  osfmk/arm64/bcopy.s standard
  osfmk/arm64/bzero.s standard
  osfmk/arm/caches.c		standard
-@@ -104,3 +104,8 @@ osfmk/arm64/machine_remote_time.c optional config_mach_bridge_recv_time
+@@ -104,3 +104,9 @@ osfmk/arm64/machine_remote_time.c optional config_mach_bridge_recv_time
  osfmk/arm64/corecrypto/sha256_compress_arm64.s	standard
  
  osfmk/arm/counter.c	standard
@@ -3005,6 +3034,7 @@ index c40d57bcc677..1b7a1fcdfcdf 100644
 +osfmk/arm64/user_exception_trace.c	standard
 +osfmk/arm64/gic_v3_irq.c	optional nos_arm_asm
 +osfmk/arm64/psci_smp.c	optional nos_arm_asm
++osfmk/arm64/hakios_prof.c	optional nos_arm_asm
 diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 index 384118e8d7a9..2573d2ebd4e6 100644
 --- a/osfmk/console/video_console.c
@@ -3527,3 +3557,162 @@ index 3ebc295117a3..de101eafc83b 100755
  def find_non_ascii(s):
      for c in s:
          if ord(c) >= 0x80: return True
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index 9ba4ffb..44e92f7 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2163,12 +2163,8 @@ STATIC int
+ sysctl_sysctl_bootargs
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+-	int error;
+-	char buf[BOOT_LINE_LENGTH];
+-
+-	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
+-	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
+-	return error;
++	/* The loader may supply an extended immutable line through /chosen. */
++	return sysctl_io_string(req, PE_boot_args(), 0, 0, NULL);
+ }
+ 
+ SYSCTL_PROC(_kern, OID_AUTO, bootargs,
+diff --git a/bsd/kern/subr_log_stream.c b/bsd/kern/subr_log_stream.c
+index e994afa..ca60ab8 100644
+--- a/bsd/kern/subr_log_stream.c
++++ b/bsd/kern/subr_log_stream.c
+@@ -653,7 +653,8 @@ log_stream_teardown(log_stream_t *ls)
+ 		kfree_data(ls->ls_buf, buf_size);
+ 	}
+ 	if (ls->ls_blk) {
+-		kfree_type(uint8_t, ls->ls_blk_count, ls->ls_blk);
++		/* Match log_stream_init()'s data heap allocation (xiongnemo/hakios-alioth). */
++		kfree_data(ls->ls_blk, ls->ls_blk_count);
+ 	}
+ 	bzero(ls, sizeof(*ls));
+ }
+diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
+index c6b87b0..12a166c 100644
+--- a/pexpert/arm/pe_bootargs.c
++++ b/pexpert/arm/pe_bootargs.c
+@@ -3,10 +3,24 @@
+  */
+ #include <pexpert/pexpert.h>
+ #include <pexpert/boot.h>
++#include <pexpert/device_tree.h>
+ 
+ char *
+ PE_boot_args(
+ 	void)
+ {
++	/*
++	 * Extended boot arguments adapted from xiongnemo/hakios-alioth.
++	 * The tree is immutable. Before SecureDTInit, use the fixed boot_args line.
++	 */
++	DTEntry chosen;
++	const void *line;
++	unsigned int size;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "hakios-boot-args", &line, &size) == kSuccess &&
++	    size > 1 && size <= 1023 && ((const char *)line)[size - 1] == '\0') {
++		return __DECONST(char *, line);
++	}
+ 	return (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
+ }
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 1780c2a..5bad7fb 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -172,6 +172,18 @@ handle_ux_exception(thread_t                    thread,
+ 		}
+ 	}
+ 
++#if defined(__arm64__) && defined(NOS_ARM_ASM)
++	/* Capture the fault before signal delivery (xiongnemo/hakios-alioth). */
++	if (ux_signal == SIGSEGV || ux_signal == SIGBUS || ux_signal == SIGILL ||
++	    ux_signal == SIGTRAP || ux_signal == SIGFPE) {
++		extern void hakios_user_fault(thread_t, int, int64_t, int64_t, const char *);
++		char name[32] = "";
++
++		proc_name(proc_pid(p), name, sizeof(name));
++		hakios_user_fault(thread, ux_signal, code, subcode, name);
++	}
++#endif
++
+ 	/* Send signal to thread */
+ 	if (ux_signal != 0) {
+ 		ut->uu_exception = exception;
+diff --git a/bsd/netinet/tcp_usrreq.c b/bsd/netinet/tcp_usrreq.c
+--- a/bsd/netinet/tcp_usrreq.c
++++ b/bsd/netinet/tcp_usrreq.c
+@@ -2076,6 +2076,8 @@
+ 	return 0;
+ }
+ 
++extern int hakios_usb_mux_pid(void);
++
+ static int
+ tcp_lookup_peer_pid_locked(struct socket *so, pid_t *out_pid)
+ {
+@@ -2094,6 +2096,7 @@
+ 	struct inpcb    *finp = NULL;
+ 	struct  in6_addr laddr6, faddr6;
+ 	struct in_addr laddr4, faddr4;
++	bool lockdown = false;
+ 
+ 	if (inp->inp_vflag & INP_IPV6) {
+ 		laddr6 = inp->in6p_laddr;
+@@ -2101,6 +2104,8 @@
+ 	} else if (inp->inp_vflag & INP_IPV4) {
+ 		laddr4 = inp->inp_laddr;
+ 		faddr4 = inp->inp_faddr;
++		lockdown = lport == htons(62078) &&
++		    laddr4.s_addr == htonl(INADDR_LOOPBACK) && faddr4.s_addr == htonl(INADDR_LOOPBACK);
+ 	}
+ 
+ 	socket_unlock(so, 0);
+@@ -2112,6 +2117,19 @@
+ 
+ 	if (finp) {
+ 		*out_pid = finp->inp_socket->last_pid;
++		/*
++		 * xiongnemo/hakios-alioth USB mux compatibility. Only the
++		 * registered USB mux's IPv4 loopback connection to lockdownd
++		 * has AppleUSBDeviceMux's kernel peer PID.
++		 */
++		if (lockdown && *out_pid > 0 && *out_pid == hakios_usb_mux_pid()) {
++			char name[MAXCOMLEN + 1] = { 0 };
++
++			proc_selfname(name, sizeof(name));
++			if (strcmp(name, "lockdownd") == 0) {
++				*out_pid = 0;
++			}
++		}
+ 		error = 0;
+ 		in_pcb_checkstate(finp, WNT_RELEASE, 0);
+ 	}
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3322,6 +3322,21 @@
+ 
+ 		void* osent = csblob_os_entitlements_get(blob);
+ 		if (!osent) {
++			/*
++			 * xiongnemo/hakios-alioth pairing support. MiniAMFI
++			 * has no OS entitlements object. For the pairing
++			 * daemon's check of lockdownd, copy the signed XML
++			 * whose hash matches the code directory.
++			 */
++			if (strcmp(current_proc()->p_name, "remotepairingdeviced") == 0 &&
++			    strcmp(pt->p_name, "lockdownd") == 0) {
++				void *xml = NULL;
++				size_t xml_length = 0;
++
++				if (csblob_get_entitlements(blob, &xml, &xml_length) == 0 && xml != NULL && xml_length != 0) {
++					error = csops_copy_token(xml, xml_length, usize, uaddr);
++				}
++			}
+ 			goto out;
+ 		}
+ 		CS_GenericBlob* xmlblob = NULL;

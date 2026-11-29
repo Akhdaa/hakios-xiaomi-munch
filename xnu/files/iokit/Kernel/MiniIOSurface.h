@@ -1,9 +1,12 @@
 /*
- * MiniIOSurface: a stand-in for Apple's closed IOSurface.kext, enough of it for the Darwin
+ * Ported from xiongnemo/hakios-alioth 4f061c2 (devices/redmi-k40/overlays/xnu/files/iokit/Kernel/MiniIOSurface.h), APSL 2.0.
+ * GPU metadata and scan-out readback adapted from xiongnemo/hakios-alioth.
+ *
+ * MiniIOSurface: a stand-in for Apple's closed IOSurface.kext, enough of it for the iOS
  * window server and its clients to share pixel buffers on a machine without Apple hardware.
  *
  * The protocol (user client selectors, traps and the layout of the structures the kernel
- * hands to IOSurface.framework) was worked out from the user-space side of Darwin userland 16.5.
+ * hands to IOSurface.framework) was worked out from the user-space side of iOS 16.5.
  */
 #ifndef _IOKIT_MINIIOSURFACE_H
 #define _IOKIT_MINIIOSURFACE_H
@@ -13,6 +16,9 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniDrivers.h"
+
+/* bsd/dev/hakios.adreno.c: a range's lines out of this processor's cache (readPixels()) */
+extern "C" void hakios_gpu_from_memory(void * start, uint64_t size);
 
 #define MINISURF_MAX_PLANES     4
 #define MINISURF_RESULT_MAX     0xa68           /* what IOSurface.framework reserves for a result */
@@ -114,20 +120,44 @@ public:
 	 */
 	IOMemoryDescriptor *            client;
 	IOMemoryMap *                   clientMap;
-	task_t                          clientTask;     /* whose memory it is (not held: only compared) */
+	task_t                          clientTask;     /* owner task pointer, used only for comparison */
+	uint64_t                        clientTaskID;   /* owner process ID, unique across task storage reuse */
 	mach_vm_address_t               clientAddress;  /* ... and where it is there */
 	uint8_t *                       kpixels;        /* where the pixel memory starts in the kernel, either way */
-	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; hakios.gpu.cpp) */
+	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; HakiosGPU.cpp) */
+	bool                            gpu_written;    /* CPU cache lines may be stale after that submission */
+	/* (11-19) its maker's GPU user said only GPUs touch the pixels (the value "HakiosGPUOnly": a CAMetalLayer drawable,
+	 * libhakios.metal): hakios.gpu.cpp's cache pass need not push it on the gpu_push_ms interval (gpu_push_gpuonly=1) */
+	bool                            gpu_only;
+	/* (11-19) the seed's moves that said "HakiosGPUDrawn" (a GPU drew the pixels, no processor wrote them: eagl.c
+	 * gl_drawn_seed): hakios.gpu.cpp's cache pass takes the seed less these, so that only the other moves push it */
+	uint32_t                        drawn_moves;
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
 	uint32_t                        useCount[2];
 	uint32_t                        purgeable;
 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
+	uint64_t                        scanPhys;       /* the pixels' physical address if the display can scan them out (one piece below 4 GB), else 0 */
+	/*
+	 * (the K40's) A slot's pixels once more in the kernel, CACHED, for the framebuffer's reads alone (readPixels()):
+	 * the slot's own mapping is write-combined, through which the processors read uncached -- scaling a display-sized
+	 * frame out of a slot took 14 ms, out of ordinary memory 3 (touch_lat trace, 2026-11-10). Nothing writes through
+	 * it, so it never holds a dirty line, and its lines are dropped before every read.
+	 */
+	IOMemoryMap *                   readMap;
+	uint8_t *                       kreadPixels;
 
 	virtual bool
 	init(void) APPLE_KEXT_OVERRIDE
 	{
+		drawn = 0;
+		gpu_written = false;
+		gpu_only = false;
+		drawn_moves = 0;
+		scanPhys = 0;
+		readMap = NULL;
+		kreadPixels = NULL;
 		return OSObject::init();
 	}
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
@@ -148,6 +178,20 @@ public:
 	{
 		return kpixels + info.offset;
 	}
+	/*
+	 * (the K40's) The pixels for the processors to READ -- the framebuffer's copies of a frame: a slot's through its
+	 * cached alias, the lines of all of it dropped first (dc ivac: what the GPU or a program wrote since is what is
+	 * read); any other surface's as they are.
+	 */
+	const uint8_t *
+	readPixels(void) const
+	{
+		if (kreadPixels == NULL) {
+			return pixels();
+		}
+		hakios_gpu_from_memory(kreadPixels, info.allocSize);
+		return kreadPixels + info.offset;
+	}
 	void updateValuesState(void);
 };
 
@@ -166,7 +210,17 @@ void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (hakios.gpu.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
+/*
+ * Surfaces of this size with 4-byte pixels get their pixels in one of `slots` pieces of `slotBytes` from
+ * `phys` on -- memory the display's engine can scan out as it is (scanPhys) -- while one is free; the
+ * framebuffer says where (width 0: none).
+ */
+void            MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, uint64_t phys, uint64_t slotBytes, unsigned slots);
+/* one slot more, of the same size, elsewhere (below 4 GB, one piece), before the first surface */
+void            MiniIOSurfaceAddScanoutSlot(uint64_t phys);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
+/* The display's own use of a surface (+1 while it is on the panel or about to be, -1 after): what IOSurfaceIsInUse() reads. */
+void            MiniIOSurfaceUse(MiniIOSurface * surface, int delta);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
 

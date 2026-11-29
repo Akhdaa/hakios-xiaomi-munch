@@ -20,6 +20,8 @@
  *
  * A node lives while it is named by a directory or has a vnode; after the
  * last unlink it is freed when its vnode is reclaimed.
+ *
+ * Memory pressure, physical-map pages and flagged rename adapted from xiongnemo/hakios-alioth.
  */
 
 #include <kern/assert.h>
@@ -27,15 +29,18 @@
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/vm_param.h>
+#include <pexpert/pexpert.h>
 #include <sys/attr.h>
 #include <sys/dirent.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
+#include <sys/kernel.h>
 #include <sys/mount_internal.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/time.h>
 #include <sys/ubc.h>
@@ -61,7 +66,7 @@ struct ramfs_dirent {
 	uint32_t           rd_namelen;
 };
 
-/* An extended attribute: Darwin keeps container metadata, ACLs and much else in them. */
+/* An extended attribute: iOS keeps container metadata, ACLs and much else in them. */
 struct ramfs_xattr {
 	TAILQ_ENTRY(ramfs_xattr) rx_link;
 	char   *rx_name;                        /* rx_namelen bytes and a terminator */
@@ -127,6 +132,119 @@ _Atomic uint64_t ramfs_pages_in_use;
 #define RAMFS_NODE(vp)  ((struct ramfs_node *)vnode_fsnode(vp))
 
 static LCK_GRP_DECLARE(ramfs_lck_grp, "ramfs");
+
+/*
+ * A volume's size is the memory available at mount time or ramfs_mb=.
+ * Free blocks track the current memory above jetsam's critical threshold
+ * plus ramfs_keep_mb (64 MiB by default). A write may wait for jetsam before
+ * returning ENOSPC.
+ *
+ * kern.ramfs tells the numbers of the first volume mounted (/private/var).
+ */
+#if CONFIG_JETSAM
+extern unsigned int memorystatus_available_pages, memorystatus_available_pages_pressure,
+    memorystatus_available_pages_critical;
+#else
+extern uint64_t memorystatus_available_pages, memorystatus_available_pages_pressure,
+    memorystatus_available_pages_critical;
+#endif
+
+static uint32_t ramfs_mb;
+static uint64_t ramfs_keep_pages;               /* kept above jetsam's critical line */
+static struct ramfs_mount *ramfs_first;         /* the first volume mounted, for kern.ramfs */
+static LCK_MTX_DECLARE(ramfs_first_lock, &ramfs_lck_grp);
+static int ramfs_room_chan;                     /* slept on for a while; nobody wakes it */
+
+#define RAMFS_NO_SAY    (~0ULL)
+
+/* Pages the volumes could still take as memory goes; RAMFS_NO_SAY before the kernel has counted its memory. */
+static uint64_t
+ramfs_memory_room(void)
+{
+	uint64_t have = (uint64_t)memorystatus_available_pages;
+	uint64_t critical = (uint64_t)memorystatus_available_pages_critical;
+
+	if (have == (uint64_t)(unsigned int)-1 || have == RAMFS_NO_SAY || critical == RAMFS_NO_SAY) {
+		return RAMFS_NO_SAY;
+	}
+	uint64_t floor = critical + ramfs_keep_pages;
+
+	return have > floor ? have - floor : 0;
+}
+
+/* Pages this volume may still take: its size, and memory. Under the mount lock. */
+static uint64_t
+ramfs_room(struct ramfs_mount *rm)
+{
+	uint64_t left = rm->rm_max_pages > rm->rm_pages ? rm->rm_max_pages - rm->rm_pages : 0;
+
+	return MIN(left, ramfs_memory_room());
+}
+
+/* The size of a volume being mounted: what memory allows now (at least 256 MB), or boot-arg ramfs_mb=. */
+static uint64_t
+ramfs_size_pages(void)
+{
+	uint64_t room;
+
+	if (ramfs_mb != 0) {
+		return atop_64((uint64_t)ramfs_mb << 20);
+	}
+	room = ramfs_memory_room();
+	if (room == RAMFS_NO_SAY) {
+		return atop_64(max_mem / 4);            /* memory not counted yet: upstream's quarter */
+	}
+	return MAX(room, atop_64(256ULL << 20));
+}
+
+/*
+ * A write about to take a new page finds no room in memory: jetsam is at work below the pressure line already,
+ * so give it up to two seconds. Not under the lock; not when the volume is full by its own size.
+ */
+static void
+ramfs_wait_room(struct ramfs_mount *rm)
+{
+	for (int i = 0; i < 40; i++) {
+		bool wait;
+
+		lck_mtx_lock(&rm->rm_lock);
+		wait = rm->rm_pages < rm->rm_max_pages && ramfs_room(rm) == 0;
+		lck_mtx_unlock(&rm->rm_lock);
+		if (!wait) {
+			return;
+		}
+		(void)tsleep(&ramfs_room_chan, PRIBIO, "ramfsroom", MAX(hz / 20, 1));
+	}
+}
+
+static int
+ramfs_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	struct ramfs_mount *rm;
+	uint64_t used = 0, size = 0, room = 0;
+	char text[256];
+
+	lck_mtx_lock(&ramfs_first_lock);
+	rm = ramfs_first;
+	if (rm != NULL) {
+		lck_mtx_lock(&rm->rm_lock);
+		used = rm->rm_pages;
+		size = rm->rm_max_pages;
+		room = ramfs_room(rm);
+		lck_mtx_unlock(&rm->rm_lock);
+	}
+	lck_mtx_unlock(&ramfs_first_lock);
+	snprintf(text, sizeof(text), "used %llu MB of %llu MB, room now %llu MB; memory that can be had %llu MB, "
+	    "pressure line %llu MB, critical line %llu MB, kept above it %llu MB", (unsigned long long)(ptoa_64(used) >> 20),
+	    (unsigned long long)(ptoa_64(size) >> 20), (unsigned long long)(ptoa_64(room) >> 20),
+	    (unsigned long long)(ptoa_64((uint64_t)memorystatus_available_pages) >> 20),
+	    (unsigned long long)(ptoa_64((uint64_t)memorystatus_available_pages_pressure) >> 20),
+	    (unsigned long long)(ptoa_64((uint64_t)memorystatus_available_pages_critical) >> 20),
+	    (unsigned long long)(ptoa_64(ramfs_keep_pages) >> 20));
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, ramfs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, ramfs_sysctl, "A",
+    "the data volume's size and room");
 
 extern int(**ramfs_vnodeop_p)(void *);
 
@@ -194,12 +312,27 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
  * of kernel_map each, as the contents of a RAM disk are. wait=false: never wait for memory (the
  * page-out path, which may be the pageout daemon looking for some).
  */
+/*
+ * Since 2026-11-03 (ramfs_physmap=1, the default) not even that: a page each from the VM, reached through the
+ * physical map, which takes none of the kernel's address space (hakios_file_page_alloc(), osfmk/arm64/
+ * loader_return.c). A page of kernel_map each had put 1.3 GB of files as 333,000 allocations into the range the
+ * GPU's buffers and the surfaces come from, and those of 4-11 MB were refused with 3 GB of memory free.
+ */
+extern void hakios_file_pages_init(void);
+extern void *hakios_file_page_alloc(bool wait);
+extern void hakios_file_page_free(void *page);
+
+static bool ramfs_physmap = true;
+
 static void *
 ramfs_page_alloc(bool wait)
 {
 	vm_offset_t addr = 0;
 	kma_flags_t flags = KMA_KOBJECT | KMA_DATA | KMA_ZERO | (wait ? KMA_NONE : KMA_NOPAGEWAIT);
 
+	if (ramfs_physmap) {
+		return hakios_file_page_alloc(wait);
+	}
 	return kmem_alloc(kernel_map, &addr, PAGE_SIZE, flags, VM_KERN_MEMORY_FILE) == KERN_SUCCESS ?
 	       (void *)addr : NULL;
 }
@@ -207,6 +340,10 @@ ramfs_page_alloc(bool wait)
 static void
 ramfs_page_free(void *page)
 {
+	if (ramfs_physmap) {
+		hakios_file_page_free(page);
+		return;
+	}
 	kmem_free(kernel_map, (vm_offset_t)page, PAGE_SIZE);
 }
 
@@ -482,6 +619,7 @@ ramfs_grow_slots(struct ramfs_node *node, uint64_t index)
 	}
 	slots = kalloc_type(void *, want, Z_NOWAIT | Z_ZERO);
 	if (slots == NULL) {
+		printf("ramfs: no page array of %llu slots (kalloc, no wait)\n", (unsigned long long)want);
 		return ENOSPC;
 	}
 	if (node->rn_pages != NULL) {
@@ -503,14 +641,28 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 {
 	struct ramfs_mount *rm = node->rn_mount;
 	uint64_t index = off / PAGE_SIZE;
-	int error = ramfs_grow_slots(node, index);
+	if (index >= node->rn_nslots || node->rn_pages[index] == NULL) {
+		bool room = ramfs_room(rm) != 0;
 
-	if (error) {
-		return error;
-	}
-	if (node->rn_pages[index] == NULL) {
-		if (*spare == NULL || rm->rm_pages >= rm->rm_max_pages) {
+		if (!room || *spare == NULL) {
+			static uint32_t told;
+			uint32_t attempt = os_atomic_inc_orig(&told, relaxed);
+
+			/* Rate-limit diagnostics for full volumes and depleted backing pages. */
+			if (attempt < 10 || attempt % 100 == 0) {
+				printf("ramfs: no new page (%s): volume %llu of %llu MB; memory that can be had %llu MB, critical "
+				    "line %llu MB, %llu MB in all volumes\n", room ? "allocation failed" : "no room",
+				    (unsigned long long)(ptoa_64(rm->rm_pages) >> 20), (unsigned long long)(ptoa_64(rm->rm_max_pages) >> 20),
+				    (unsigned long long)(ptoa_64((uint64_t)memorystatus_available_pages) >> 20),
+				    (unsigned long long)(ptoa_64((uint64_t)memorystatus_available_pages_critical) >> 20),
+				    (unsigned long long)(ptoa_64(os_atomic_load(&ramfs_pages_in_use, relaxed)) >> 20));
+			}
 			return ENOSPC;
+		}
+		int error = ramfs_grow_slots(node, index);
+
+		if (error != 0) {
+			return error;
 		}
 		node->rn_pages[index] = *spare;
 		*spare = NULL;
@@ -847,14 +999,15 @@ ramfs_link(struct vnop_link_args *ap)
 	return error;
 }
 
+/* rename(2), and renamex_np(2)'s RENAME_EXCL (EXCL: an existing target is EEXIST, decided under the lock) */
 static int
-ramfs_rename(struct vnop_rename_args *ap)
+ramfs_rename_names(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp, struct componentname *tcnp,
+    bool excl)
 {
-	struct ramfs_node *fdir = RAMFS_NODE(ap->a_fdvp);
-	struct ramfs_node *tdir = RAMFS_NODE(ap->a_tdvp);
-	struct ramfs_node *node = RAMFS_NODE(ap->a_fvp);
+	struct ramfs_node *fdir = RAMFS_NODE(fdvp);
+	struct ramfs_node *tdir = RAMFS_NODE(tdvp);
+	struct ramfs_node *node = RAMFS_NODE(fvp);
 	struct ramfs_mount *rm = node->rn_mount;
-	struct componentname *fcnp = ap->a_fcnp, *tcnp = ap->a_tcnp;
 	struct ramfs_dirent *fde, *tde, *spare;
 	int error = 0;
 
@@ -869,6 +1022,10 @@ ramfs_rename(struct vnop_rename_args *ap)
 
 	if (fde == NULL || fde->rd_node != node || tdir->rn_nlink == 0) {
 		error = ENOENT;
+		goto out;
+	}
+	if (excl && tde != NULL) {
+		error = EEXIST;
 		goto out;
 	}
 	if (node->rn_type == VDIR) {
@@ -927,8 +1084,108 @@ out:
 		ramfs_dirent_free(spare);
 	}
 	if (!error) {
-		vnode_update_identity(ap->a_fvp, ap->a_tdvp, tcnp->cn_nameptr, tcnp->cn_namelen, tcnp->cn_hash,
+		vnode_update_identity(fvp, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen, tcnp->cn_hash,
 		    VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME);
+	}
+	return error;
+}
+
+static int
+ramfs_rename(struct vnop_rename_args *ap)
+{
+	return ramfs_rename_names(ap->a_fdvp, ap->a_fvp, ap->a_fcnp, ap->a_tdvp, ap->a_tcnp, false);
+}
+
+/*
+ * renamex_np(2) (11-22, WEEK-1121 N1b): RENAME_SWAP -- two existing names exchange their files, as usermanagerd
+ * saves /private/var/keybags/{usersession,persona}.kb (an atomic swap with a temporary file; ENOTSUP here kept the
+ * user personas from the usermanagerd daemon and so from lsd, which asked for them ~1,860 times a boot) -- and
+ * RENAME_EXCL. Boot-arg ramfs_swap=1; without it renamex answers ENOTSUP for every flag, as before (the VFS then has no
+ * fallback for either). VFS has already refused a swap without a target and an EXCL with one at lookup.
+ */
+static uint32_t ramfs_swap;
+
+/* DIR is NODE or lies below it. rm_lock held. */
+static bool
+ramfs_is_below(struct ramfs_mount *rm, struct ramfs_node *dir, struct ramfs_node *node)
+{
+	for (struct ramfs_node *up = dir; up != NULL; up = (up == rm->rm_root) ? NULL : up->rn_parent) {
+		if (up == node) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static int
+ramfs_renamex(struct vnop_renamex_args *ap)
+{
+	struct componentname *fcnp = ap->a_fcnp, *tcnp = ap->a_tcnp;
+	struct ramfs_node *fdir, *tdir, *fnode, *tnode;
+	struct ramfs_mount *rm;
+	struct ramfs_dirent *fde, *tde;
+	int error = 0;
+
+	if (ramfs_swap == 0 || (ap->a_flags != VFS_RENAME_SWAP && ap->a_flags != VFS_RENAME_EXCL)) {
+		return ENOTSUP;
+	}
+	if (ap->a_flags == VFS_RENAME_EXCL) {
+		return ramfs_rename_names(ap->a_fdvp, ap->a_fvp, fcnp, ap->a_tdvp, tcnp, true);
+	}
+	if (ap->a_tvp == NULLVP) {
+		return ENOENT;
+	}
+	fdir = RAMFS_NODE(ap->a_fdvp);
+	tdir = RAMFS_NODE(ap->a_tdvp);
+	fnode = RAMFS_NODE(ap->a_fvp);
+	tnode = RAMFS_NODE(ap->a_tvp);
+	rm = fnode->rn_mount;
+
+	lck_mtx_lock(&rm->rm_lock);
+	fde = ramfs_dir_find(fdir, fcnp->cn_nameptr, (size_t)fcnp->cn_namelen);
+	tde = ramfs_dir_find(tdir, tcnp->cn_nameptr, (size_t)tcnp->cn_namelen);
+	if (fde == NULL || tde == NULL || fde->rd_node != fnode || tde->rd_node != tnode ||
+	    fdir->rn_nlink == 0 || tdir->rn_nlink == 0) {
+		error = ENOENT;
+		goto out;
+	}
+	if (fnode == tnode) {
+		goto out;                       /* two names of one file: nothing to exchange */
+	}
+	/* a directory may not end up inside itself */
+	if ((fnode->rn_type == VDIR && ramfs_is_below(rm, tdir, fnode)) ||
+	    (tnode->rn_type == VDIR && ramfs_is_below(rm, fdir, tnode))) {
+		error = EINVAL;
+		goto out;
+	}
+	fde->rd_node = tnode;
+	tde->rd_node = fnode;
+	if (fdir != tdir) {
+		if (fnode->rn_type == VDIR) {
+			fnode->rn_parent = tdir;
+			fdir->rn_nlink--;
+			tdir->rn_nlink++;
+		}
+		if (tnode->rn_type == VDIR) {
+			tnode->rn_parent = fdir;
+			tdir->rn_nlink--;
+			fdir->rn_nlink++;
+		}
+	}
+	ramfs_touch(fnode, false);
+	ramfs_touch(tnode, false);
+	ramfs_touch(fdir, true);
+	if (tdir != fdir) {
+		ramfs_touch(tdir, true);
+	}
+out:
+	lck_mtx_unlock(&rm->rm_lock);
+	if (!error && fnode != tnode) {
+		/* both vnodes: new name and parent, and nothing of the old ones left in the name cache */
+		vnode_update_identity(ap->a_fvp, ap->a_tdvp, tcnp->cn_nameptr, tcnp->cn_namelen, tcnp->cn_hash,
+		    VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME | VNODE_UPDATE_PURGE);
+		vnode_update_identity(ap->a_tvp, ap->a_fdvp, fcnp->cn_nameptr, fcnp->cn_namelen, fcnp->cn_hash,
+		    VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME | VNODE_UPDATE_PURGE);
 	}
 	return error;
 }
@@ -1118,6 +1375,7 @@ ramfs_write(struct vnop_write_args *ap)
 	void *spare = NULL;
 	char *bounce;
 	uint64_t start, old_size;
+	bool waited = false;
 	int error = 0;
 
 	if (node->rn_type == VDIR) {
@@ -1148,11 +1406,27 @@ ramfs_write(struct vnop_write_args *ap)
 		if (error) {
 			break;
 		}
-		if (spare == NULL) {
-			spare = ramfs_page_alloc(true);
-		}
-		ramfs_reserve_slots(rm, node, off / PAGE_SIZE);
+		uint64_t index = off / PAGE_SIZE;
+
 		lck_mtx_lock(&rm->rm_lock);
+		if ((index >= node->rn_nslots || node->rn_pages[index] == NULL) &&
+		    !waited && ramfs_room(rm) == 0) {
+			/* Wait once for memory pressure to abate before rechecking the slot. */
+			lck_mtx_unlock(&rm->rm_lock);
+			ramfs_wait_room(rm);
+			waited = true;
+			lck_mtx_lock(&rm->rm_lock);
+		}
+		if ((index >= node->rn_nslots || node->rn_pages[index] == NULL) && ramfs_room(rm) != 0) {
+			lck_mtx_unlock(&rm->rm_lock);
+			if (spare == NULL) {
+				spare = ramfs_page_alloc(true);
+			}
+			if (spare != NULL) {
+				ramfs_reserve_slots(rm, node, index);
+			}
+			lck_mtx_lock(&rm->rm_lock);
+		}
 		error = ramfs_store(node, off, bounce, len, &spare);
 		lck_mtx_unlock(&rm->rm_lock);
 		if (error) {
@@ -1685,6 +1959,7 @@ const struct vnodeopv_entry_desc ramfs_vnodeop_entries[] = {
 	{ .opve_op = &vnop_remove_desc, .opve_impl = (VOPFUNC)ramfs_remove },
 	{ .opve_op = &vnop_link_desc, .opve_impl = (VOPFUNC)ramfs_link },
 	{ .opve_op = &vnop_rename_desc, .opve_impl = (VOPFUNC)ramfs_rename },
+	{ .opve_op = &vnop_renamex_desc, .opve_impl = (VOPFUNC)ramfs_renamex },
 	{ .opve_op = &vnop_mkdir_desc, .opve_impl = (VOPFUNC)ramfs_mkdir },
 	{ .opve_op = &vnop_rmdir_desc, .opve_impl = (VOPFUNC)ramfs_rmdir },
 	{ .opve_op = &vnop_symlink_desc, .opve_impl = (VOPFUNC)ramfs_symlink },
@@ -1727,8 +2002,10 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	lck_mtx_init(&rm->rm_lock, &ramfs_lck_grp, LCK_ATTR_NULL);
 	rm->rm_mp = mp;
 	rm->rm_next_ino = RAMFS_ROOT_INO + 1;
-	/* a runaway writer must not be able to take the whole machine: a quarter of memory at most */
-	rm->rm_max_pages = (max_mem / 4) / PAGE_SIZE;
+	/* a runaway writer must not be able to take the whole machine: what memory allows, see ramfs_memory_room() */
+	rm->rm_max_pages = ramfs_size_pages();
+	printf("ramfs: a volume of %llu MB (memory that can be had now, above jetsam's critical line and %llu MB kept)\n",
+	    (unsigned long long)(ptoa_64(rm->rm_max_pages) >> 20), (unsigned long long)(ptoa_64(ramfs_keep_pages) >> 20));
 
 	rm->rm_hash = kalloc_type(struct ramfs_node *, RAMFS_HASH_SIZE, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 	rm->rm_root = ramfs_node_alloc(rm, VDIR, NULL);
@@ -1754,6 +2031,11 @@ ramfs_mount(mount_t mp, __unused vnode_t devvp, __unused user_addr_t data, __unu
 	sp->f_files = rm->rm_max_pages;
 	sp->f_ffree = rm->rm_max_pages - 1;
 	strlcpy(sp->f_mntfromname, "ramfs", sizeof(sp->f_mntfromname));
+	lck_mtx_lock(&ramfs_first_lock);
+	if (ramfs_first == NULL) {
+		ramfs_first = rm;
+	}
+	lck_mtx_unlock(&ramfs_first_lock);
 	return 0;
 }
 
@@ -1792,6 +2074,11 @@ ramfs_unmount(mount_t mp, int mntflags, __unused vfs_context_t ctx)
 	lck_mtx_unlock(&rm->rm_lock);
 
 	vfs_setfsprivate(mp, NULL);
+	lck_mtx_lock(&ramfs_first_lock);
+	if (ramfs_first == rm) {
+		ramfs_first = NULL;
+	}
+	lck_mtx_unlock(&ramfs_first_lock);
 	lck_mtx_destroy(&rm->rm_lock, &ramfs_lck_grp);
 	kfree_type(struct ramfs_node *, RAMFS_HASH_SIZE, rm->rm_hash);
 	kfree_type(struct ramfs_mount, rm);
@@ -1838,19 +2125,21 @@ static int
 ramfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
 {
 	struct ramfs_mount *rm = RAMFS_MP(mp);
-	uint64_t used, nodes;
+	uint64_t used, nodes, room;
 
 	lck_mtx_lock(&rm->rm_lock);
 	used = rm->rm_pages;
 	nodes = rm->rm_nodes;
+	room = ramfs_room(rm);
 	lck_mtx_unlock(&rm->rm_lock);
 
 	VFSATTR_RETURN(fsap, f_objcount, nodes);
 	VFSATTR_RETURN(fsap, f_bsize, PAGE_SIZE);
 	VFSATTR_RETURN(fsap, f_iosize, PAGE_SIZE);
 	VFSATTR_RETURN(fsap, f_blocks, rm->rm_max_pages);
-	VFSATTR_RETURN(fsap, f_bfree, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
-	VFSATTR_RETURN(fsap, f_bavail, rm->rm_max_pages - MIN(used, rm->rm_max_pages));
+	/* free: what memory allows now (ramfs_memory_room), never more than the size leaves */
+	VFSATTR_RETURN(fsap, f_bfree, room);
+	VFSATTR_RETURN(fsap, f_bavail, room);
 	VFSATTR_RETURN(fsap, f_bused, used);
 	VFSATTR_RETURN(fsap, f_files, rm->rm_max_pages);
 	VFSATTR_RETURN(fsap, f_ffree, rm->rm_max_pages - MIN(nodes, rm->rm_max_pages));
@@ -1984,6 +2273,18 @@ ramfs_sync(__unused mount_t mp, __unused int waitfor, __unused vfs_context_t ctx
 static int
 ramfs_init(__unused struct vfsconf *vfsc)
 {
+	uint32_t physmap = 1, keep_mb = 64;
+
+	PE_parse_boot_argn("ramfs_keep_mb", &keep_mb, sizeof(keep_mb));
+	ramfs_keep_pages = atop_64((uint64_t)keep_mb << 20);
+	PE_parse_boot_argn("ramfs_mb", &ramfs_mb, sizeof(ramfs_mb));
+	PE_parse_boot_argn("ramfs_swap", &ramfs_swap, sizeof(ramfs_swap));
+	if (PE_parse_boot_argn("ramfs_physmap", &physmap, sizeof(physmap)) && physmap == 0) {
+		ramfs_physmap = false;
+		printf("ramfs: ramfs_physmap=0: a page of a file is an allocation of kernel_map, as before 2026-11-03\n");
+	} else {
+		hakios_file_pages_init();
+	}
 	return 0;
 }
 

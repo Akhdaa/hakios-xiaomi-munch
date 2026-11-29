@@ -43,10 +43,15 @@ void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
 /* ---- hakios.cell.c: the interface ---- */
 
 /*
- * Called by the modem driver: the data session is up with these settings (network byte order
+ * Called by the modem driver: the data session is up with these settings (numeric host order
  * addresses; mtu 0: unknown), or down. From any thread.
  */
 void hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu);
+/* Raw IPv4 transport callbacks for the X55. Transmit must copy the packet before returning. */
+void hakios_cell_session6(const uint8_t *address, const uint8_t *dns1, const uint8_t *dns2, uint32_t mtu);
+void hakios_cell_announce6(void);
+bool hakios_cell_attach_transport(const char *name, bool (*transmit)(uint8_t, const void *, size_t));
+void hakios_cell_receive(uint8_t mux, const uint8_t *packet, size_t length);
 /* Make en1 on the IPA's data path once hakios_ipa_data_setup() has succeeded. */
 void hakios_cell_attach(void);
 
