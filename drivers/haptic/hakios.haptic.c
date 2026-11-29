@@ -1,3 +1,5 @@
+/* Ported from xiongnemo/hakios-alioth dfcd597 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.haptic.c), APSL 2.0. */
+/* Ported from xiongnemo/hakios-alioth 88ec9e6 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.haptic.c), APSL 2.0. */
 /*
  * The vibration motor of the POCO X5 Pro (redwood): a linear resonant actuator driven by an
  * Awinic AW86927 (chip ID 0x9270), Android's "haptic_hv" (Xiaomi's driver aw8692x, version 1.7.0).
@@ -43,6 +45,11 @@
  *              for HAPTIC_MAX_MS at most, after which the motor rests for as long before it plays
  *              again. The gain follows how loud Darwin's waveform is: Android's own (0x80) from a third
  *              of full scale up, five eighths of it for the softest, never above it (gain_for()).
+ *   haptic_tap_wave=N   Selects a short RAM waveform (1..10, default 1).
+ *   haptic_tap_floor=P   Sets the minimum service gain to P percent of the stock cap (1..100, 0: five eighths).
+ *   haptic_warm=1   Plays waveform 11 once at low gain before serving requests (default off).
+ *   haptic_i2c_fix=0 restores the original bit-bang timing. By default, GPIO writes are flushed
+ *                    and repeated starts observe the data setup and clock low times.
  *
  * Limits, whatever asks: Android's own values only (its gain 0x80, its boost and drive levels, its
  * waveforms); no effect longer than HAPTIC_MAX_MS, and the chip is told to stop and put into
@@ -52,8 +59,10 @@
  * is done for the rest of the run. At the run's end (and on a panic's way out) the chip goes back
  * into reset. Nothing is written anywhere but to the chip's registers and its RAM.
  */
+#include <sys/hakios.idle.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
@@ -178,6 +187,9 @@ reset_pin(bool high)
 
 /* ---- I2C by hand (as in hakios.speaker.c) ---------------------------------------------------------- */
 
+/* Repeated-start timing adapted from xiongnemo/hakios-alioth. */
+static bool careful = true;
+
 static void
 half_bit(void)
 {
@@ -189,6 +201,9 @@ line(unsigned pin, bool high)
 {
 	wr(GPIO_IO(pin), 0);
 	wr(GPIO_CFG(pin), CFG_PULL_UP | (high ? 0 : CFG_OUTPUT));
+	if (careful) {
+		(void)rd(GPIO_CFG(pin));
+	}
 }
 
 static bool
@@ -198,10 +213,30 @@ level_of(unsigned pin)
 }
 
 static void
+clock_up(void)
+{
+	line(PIN_SCL, true);
+	for (unsigned stretched = 0; !level_of(PIN_SCL) && stretched < 100; stretched++) {
+		half_bit();
+	}
+}
+
+static void
 i2c_start(void)
 {
+	if (careful) {
+		half_bit();             /* full clock low time after an ACK */
+	}
 	line(PIN_SDA, true);
-	line(PIN_SCL, true);
+	if (careful) {
+		for (unsigned waited = 0; !level_of(PIN_SDA) && waited < 20; waited++) {
+			half_bit();
+		}
+		spin_us(1);
+		clock_up();
+	} else {
+		line(PIN_SCL, true);
+	}
 	half_bit();
 	line(PIN_SDA, false);
 	half_bit();
@@ -214,7 +249,11 @@ i2c_stop(void)
 {
 	line(PIN_SDA, false);
 	half_bit();
-	line(PIN_SCL, true);
+	if (careful) {
+		clock_up();
+	} else {
+		line(PIN_SCL, true);
+	}
 	half_bit();
 	line(PIN_SDA, true);
 	half_bit();
@@ -227,13 +266,13 @@ i2c_bit(bool out)
 
 	line(PIN_SDA, out);
 	half_bit();
-	line(PIN_SCL, true);
-	for (unsigned stretched = 0; !level_of(PIN_SCL) && stretched < 100; stretched++) {
-		half_bit();
-	}
+	clock_up();
 	half_bit();
 	in = level_of(PIN_SDA);
 	line(PIN_SCL, false);
+	if (careful) {
+		spin_us(1);             /* data hold time after the falling edge */
+	}
 	return in;
 }
 
@@ -699,6 +738,7 @@ static volatile uint64_t heard_us;              /* when the last write that was 
 static volatile uint64_t quiet_us;              /* when the last write that was silence came */
 static volatile uint64_t onset_us;              /* when Darwin's last waveform began: the first write not silence after a pause */
 static volatile uint32_t heard_peak;            /* the largest sample of that waveform, or since the service last looked */
+static uint32_t haptic_idle_ms;
 static uint64_t written_frames;
 static unsigned taps, loops, capped;            /* what has been played, for the run's end */
 
@@ -709,6 +749,30 @@ now_us(void)
 
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / NSEC_PER_USEC;
+}
+
+static void
+waveform_sample(uint32_t peak)
+{
+	uint64_t now = now_us();
+
+	if (peak <= SILENT_BELOW) {
+		quiet_us = now;
+		return;
+	}
+	bool began = heard_us == 0 || quiet_us > heard_us || now - heard_us >= ACTIVE_US;
+
+	if (began) {
+		onset_us = now;
+		heard_peak = 0;
+	}
+	heard_us = now;
+	if (peak > heard_peak) {
+		heard_peak = peak;
+	}
+	if (began && haptic_idle_ms != 0) {
+		thread_wakeup((event_t)&onset_us);
+	}
 }
 
 /* From the audio server's I/O thread: never waits. */
@@ -735,20 +799,7 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			peak = v > peak ? v : peak;
 		}
 		written_frames += (uint64_t)bytes / 2;
-		if (peak > SILENT_BELOW) {
-			uint64_t now = now_us();
-
-			if (heard_us == 0 || quiet_us > heard_us || now - heard_us >= ACTIVE_US) {
-				onset_us = now;
-				heard_peak = 0;
-			}
-			heard_us = now;
-			if (peak > heard_peak) {
-				heard_peak = peak;
-			}
-		} else {
-			quiet_us = now_us();
-		}
+		waveform_sample(peak);
 	}
 	return error;
 }
@@ -761,20 +812,7 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 void
 hakios_haptic_pretend(uint32_t peak)
 {
-	uint64_t now = now_us();
-
-	if (peak <= SILENT_BELOW) {
-		quiet_us = now;
-		return;
-	}
-	if (heard_us == 0 || quiet_us > heard_us || now - heard_us >= ACTIVE_US) {
-		onset_us = now;
-		heard_peak = 0;
-	}
-	heard_us = now;
-	if (peak > heard_peak) {
-		heard_peak = peak;
-	}
+	waveform_sample(peak);
 }
 
 static int
@@ -827,6 +865,27 @@ chip_state(void)
 	return get(AW_GLBRD5, &state) ? state & 0x0f : 0xff;
 }
 
+static uint32_t tap_floor_pct;  /* 0: five eighths of the stock cap */
+static unsigned tap_wave = 1;
+static uint32_t haptic_warm;
+
+static void
+warm_up(void)
+{
+	uint8_t gain = MIN(android_regs[AW_PLAYCFG2], 0x08);
+
+	if (!start_waveform(11, false, gain)) {
+		return;
+	}
+	if (!wait_standby(HAPTIC_MAX_MS)) {
+		(void)stop_waveform();
+	}
+	if (!broken && healthy("after warm-up")) {
+		say("haptic: haptic_warm=1: a warm-up played (waveform 11 at gain %#04x); the chip's state %u\n",
+		    gain, chip_state());
+	}
+}
+
 /*
  * How strong to play what Darwin plays. Darwin drives its Taptic Engine with waveforms far under full
  * scale for most feedbacks (a tap's peak anywhere from 1000 to 33000 of 32768, a vibration's
@@ -838,7 +897,8 @@ chip_state(void)
 static uint8_t
 gain_for(uint32_t peak)
 {
-	uint32_t top = android_regs[AW_PLAYCFG2], low = top * 5 / 8, third = 32767 / 3;
+	uint32_t top = android_regs[AW_PLAYCFG2], third = 32767 / 3;
+	uint32_t low = tap_floor_pct ? top * tap_floor_pct / 100 : top * 5 / 8;
 
 	return (uint8_t)(peak >= third ? top : low + (top - low) * peak / third);
 }
@@ -857,9 +917,13 @@ serve(void)
 		return;
 	}
 	say("haptic: THE MOTOR PLAYS WHAT DARWIN PLAYS ON ITS ACTUATOR (/dev/hakios-haptic) from here on, until the run ends\n");
+	thread_set_thread_name(current_thread(), "haptic-service");
+	if (haptic_idle_ms != 0) {
+		say("haptic: waits up to %u ms for a waveform while idle (haptic_idle)\n", haptic_idle_ms);
+	}
 	while (!broken) {
-		uint64_t now = now_us();
-		bool active = heard_us != 0 && now - heard_us < ACTIVE_US;
+		uint64_t heard = heard_us, now = now_us();
+		bool active = heard != 0 && now - heard < ACTIVE_US;
 		uint32_t peak = heard_peak;
 		uint8_t gain = gain_for(peak);
 
@@ -877,7 +941,7 @@ serve(void)
 				if (state == TAP && !wait_standby(0) && !stop_waveform()) {
 					break;
 				}
-				if (!start_waveform(1, false, gain ? gain : 1)) {
+				if (!start_waveform(tap_wave, false, gain ? gain : 1)) {
 					break;
 				}
 				state = TAP;
@@ -886,8 +950,8 @@ serve(void)
 				taps++;
 				if (taps + loops <= TOLD_EVENTS) {
 					wait_ms(4);
-					say("haptic: tap %u: Darwin's waveform peaks at %u of 32768: Android's waveform 1 at gain %#04x; the "
-					    "chip's state %u\n", taps, peak, gain ? gain : 1, chip_state());
+					say("haptic: tap %u: Darwin's waveform peaks at %u of 32768: Android's waveform %u at gain %#04x; the "
+					    "chip's state %u\n", taps, peak, tap_wave, gain ? gain : 1, chip_state());
 				}
 				break;
 			}
@@ -955,7 +1019,16 @@ serve(void)
 				break;
 			}
 		}
-		wait_ms(4);
+		if (haptic_idle_ms != 0 && state == IDLE && !active && !leaving) {
+			assert_wait_timeout((event_t)&onset_us, THREAD_UNINT, haptic_idle_ms, NSEC_PER_MSEC);
+			if (heard_us != heard || leaving) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		} else {
+			wait_ms(4);
+		}
 	}
 	say("haptic: the motor is given up on (%u taps and %u vibrations played, %u cut at %u ms)\n", taps, loops, capped,
 	    HAPTIC_MAX_MS);
@@ -999,7 +1072,12 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 			(void)play_effect(effect);
 		} else if (level == 5 && !broken && loaded) {
 			/* (not started when the waveforms did not load: it would play whatever the RAM held) */
-			serve();
+			if (haptic_warm) {
+				warm_up();
+			}
+			if (!broken) {
+				serve();
+			}
 		} else if (level == 5 && !broken) {
 			give_up("the waveforms are not loaded");
 		}
@@ -1012,6 +1090,7 @@ void
 hakios_haptic_init(void)
 {
 	thread_t thread;
+	uint32_t fix = 1;
 
 	if (hakios_soc_is("sm8250")) {
 		board = &board_munch;
@@ -1027,6 +1106,22 @@ hakios_haptic_init(void)
 	if (level > 5) {
 		level = 5;
 	}
+	hakios_idle_arg("haptic_idle", &haptic_idle_ms, HAKIOS_IDLE_HAPTIC);
+	haptic_idle_ms = MIN(haptic_idle_ms, 1000u);
+	uint32_t wave = 0;
+	if (PE_parse_boot_argn("haptic_tap_wave", &wave, sizeof(wave)) && wave >= 1 && wave <= 10) {
+		tap_wave = wave;
+		say("haptic: haptic_tap_wave=%u: taps play Android's waveform %u\n", wave, wave);
+	}
+	(void)PE_parse_boot_argn("haptic_warm", &haptic_warm, sizeof(haptic_warm));
+	if (PE_parse_boot_argn("haptic_tap_floor", &tap_floor_pct, sizeof(tap_floor_pct))) {
+		if (tap_floor_pct > 100) {
+			tap_floor_pct = 100;
+		}
+		say("haptic: haptic_tap_floor=%u (0: five eighths of the stock cap)\n", tap_floor_pct);
+	}
+	PE_parse_boot_argn("haptic_i2c_fix", &fix, sizeof(fix));
+	careful = fix != 0;
 	if (kernel_thread_start(haptic_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

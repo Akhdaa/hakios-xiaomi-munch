@@ -13,6 +13,7 @@
  * There can be two interfaces: en0 for the Wi-Fi (or virtio), en1 for the modem's packets
  * through the IPA (hakios.cell.c); each has its link, its state and its thread.
  */
+#include <sys/hakios.idle.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
@@ -35,6 +36,7 @@
 #include <sys/systm.h>
 
 extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* drivers/wifi/hakios.wlan.cpp */
+extern void thread_set_thread_name(thread_t thread, const char *name);
 
 static LCK_GRP_DECLARE(net_lck_grp, "hakios-net");
 
@@ -86,6 +88,9 @@ trace_frame(const char *way, const uint8_t *frame, size_t length, size_t whole)
 		return;
 	}
 	type = (uint16_t)(frame[12] << 8 | frame[13]);
+	if (type == ETHERTYPE_PAE) {
+		return;
+	}
 	l4 = ip + 4 * (ip[0] & 0xf);
 	ports = type == ETHERTYPE_IP && (ip[9] == IPPROTO_TCP || ip[9] == IPPROTO_UDP) && l4 + 4 <= end;
 	if (net_names && names < NAMES_MAX && ports && way[0] == 'o') {
@@ -144,9 +149,17 @@ net_output(ifnet_t ifp, mbuf_t packet)
 {
 	struct net_if *n = net_if_of(ifp);
 	size_t length = mbuf_pkthdr_len(packet);
-	bool sent = false;
+	bool sent = false, eapol = false;
+	uint8_t type[2];
 
-	if (length <= HAKIOS_NET_FRAME_MAX && n->up) {
+	/*
+	 * Ported from xiongnemo/hakios-alioth. An 802.1X client uses its NDRV socket
+	 * before the wireless link is up. The station gates EAPOL on its association.
+	 */
+	if (!n->up && n->link->wireless && length >= ETHER_HDR_LEN && mbuf_copydata(packet, 12, 2, type) == 0) {
+		eapol = (type[0] << 8 | type[1]) == ETHERTYPE_PAE;
+	}
+	if (length <= HAKIOS_NET_FRAME_MAX && (n->up || eapol)) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
 		trace_packet(packet, length);
 		lck_mtx_lock(&n->tx_lock);
@@ -312,20 +325,38 @@ static void
 net_thread(void *parameter, __unused wait_result_t result)
 {
 	struct net_if *n = parameter;
-	uint64_t said = 0, total;
+	uint64_t said = 0, total, say_at = 0;
 	unsigned quiet = 0;
+	uint32_t idle_ms = 0;
+	char name[16];
 
+	snprintf(name, sizeof(name), "net-en%u", n->unit);
+	thread_set_thread_name(current_thread(), name);
+	/* Interrupt-driven links use this thread only to report counters. */
+	if (n->link->poll == NULL && hakios_idle_arg("net_idle", &idle_ms, HAKIOS_IDLE_NET) && idle_ms != 0) {
+		idle_ms = idle_ms < 20 ? 20 : idle_ms > 60000 ? 60000 : idle_ms;
+		clock_interval_to_deadline(60, NSEC_PER_SEC, &say_at);
+		printf("net: en%u checks counters every %u ms (net_idle)\n", n->unit, idle_ms);
+	} else {
+		idle_ms = 0;
+	}
 	for (unsigned tick = 1;; tick++) {
+		bool say_now;
+
 		quiet = n->link->poll != NULL && n->link->poll() ? 0 : quiet + 1;
 		/* about once a minute, if anything has moved since */
 		total = n->count.sent + n->count.received + n->count.dropped_out + n->count.dropped_in;
-		if (tick % 8192 == 0 && total != said) {
+		say_now = idle_ms != 0 ? mach_absolute_time() >= say_at : tick % 8192 == 0;
+		if (say_now && idle_ms != 0) {
+			clock_interval_to_deadline(60, NSEC_PER_SEC, &say_at);
+		}
+		if (say_now && total != said) {
 			said = total;
 			printf("net: en%u so far %llu frames sent (%llu bytes), %llu received (%llu bytes); dropped: %llu out, %llu in\n",
 			    n->unit, n->count.sent, n->count.sent_bytes, n->count.received, n->count.received_bytes,
 			    n->count.dropped_out, n->count.dropped_in);
 		}
-		delay_for_interval(quiet < 100 ? 2 : 10, NSEC_PER_MSEC);
+		delay_for_interval(idle_ms != 0 ? idle_ms : quiet < 100 ? 2 : 10, NSEC_PER_MSEC);
 	}
 }
 
@@ -414,6 +445,7 @@ hakios_net_attach(const struct hakios_net_link *link)
 		    address[1], address[2], address[3], address[4], address[5], n->up ? "up" : "down");
 	}
 	if (kernel_thread_start(net_thread, n, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "net:net_thread");
 		thread_deallocate(thread);
 	}
 	return true;

@@ -4,8 +4,11 @@
  * It only consumes reports. It never changes modem registration or radio power.
  */
 #include <sys/hakios.nas.h>
+#include <sys/hakios.qmi.h>
 #include <sys/systm.h>
 #include <sys/hakios.qrtr.h>
+
+static const uint16_t nas_poll_messages[] = { 0x24, 0x4f };
 
 static uint16_t
 le16(const uint8_t *p)
@@ -81,8 +84,15 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 
 			next.mcc = le16(value);
 			next.mnc = le16(value + 2);
-			memcpy(next.operator_name, value + 5, n);
-			next.operator_name[n] = 0;
+			/* Keep a printable operator name (oosexgang/hakios-xnu-kernel a83116bb). */
+			unsigned i;
+
+			for (i = 0; i < n && value[5 + i] != 0; i++) {
+				uint8_t ch = value[5 + i];
+
+				next.operator_name[i] = ch >= 0x20 && ch <= 0x7e ? (char)ch : '?';
+			}
+			next.operator_name[i] = 0;
 		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
 			level = (int16_t)le16(value); radio = 12; signal = true;
 		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6 && radio != 12) {
@@ -112,11 +122,36 @@ static void
 nas_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
 	struct hakios_nas_client *client = context;
+	const uint8_t *frame = data;
+	unsigned i = 0;
+	int result;
 
-	if (!client->connected || node != client->peer_node || port != client->peer_port) return;
+	if (!client->connected || node != client->peer_node || port != client->peer_port || length < QMI_HEADER_SIZE) {
+		return;
+	}
+	if (frame[0] == QMI_RESPONSE) {
+		/* Match the latest transaction for each message (oosexgang/hakios-xnu-kernel 29d5884a, c2a8ab36). */
+		while (i < sizeof(nas_poll_messages) / sizeof(nas_poll_messages[0]) && nas_poll_messages[i] != le16(frame + 3)) {
+			i++;
+		}
+		if (i == sizeof(nas_poll_messages) / sizeof(nas_poll_messages[0]) || client->pending[i] == 0 ||
+		    client->pending[i] != le16(frame + 1)) {
+			return;
+		}
+	} else if (frame[0] != QMI_INDICATION || (le16(frame + 3) != 0x24 && le16(frame + 3) != 0x51)) {
+		return;
+	}
+	result = hakios_nas_apply(&client->state, data, length);
+	if (result < 0) {
+		return;
+	}
+	if (frame[0] == QMI_RESPONSE) {
+		client->pending[i] = 0;
+	}
 	client->answers++;
-	if (hakios_nas_apply(&client->state, data, length) == 1 && client->changed != NULL)
+	if (result == 1 && client->changed != NULL) {
 		client->changed(client->context, &client->state);
+	}
 }
 
 static void
@@ -134,6 +169,7 @@ nas_server(void *context, bool arrived, uint32_t service, uint32_t version, uint
 		if (client->port != NULL) (void)hakios_nas_client_poll(client);
 	} else if (!arrived && client->connected && node == client->peer_node && port == client->peer_port) {
 		client->connected = false;
+		memset(client->pending, 0, sizeof(client->pending));
 		client->state = (struct hakios_nas_state){0};
 		if (client->changed != NULL) client->changed(client->context, &client->state);
 	}
@@ -164,18 +200,21 @@ int
 hakios_nas_client_poll(struct hakios_nas_client *client)
 {
 	uint8_t request[7] = {0};
-	const uint16_t messages[2] = {0x24, 0x4f};
 	int error;
 	if (client == NULL || client->port == NULL || !client->connected) return -1;
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < sizeof(nas_poll_messages) / sizeof(nas_poll_messages[0]); i++) {
 		client->transaction++;
 		if (client->transaction == 0) client->transaction++;
 		request[1] = (uint8_t)client->transaction;
 		request[2] = (uint8_t)(client->transaction >> 8);
-		request[3] = (uint8_t)messages[i];
-		request[4] = (uint8_t)(messages[i] >> 8);
+		request[3] = (uint8_t)nas_poll_messages[i];
+		request[4] = (uint8_t)(nas_poll_messages[i] >> 8);
+		client->pending[i] = client->transaction;
 		error = client->transport->send(client->port, client->peer_node, client->peer_port, request, sizeof(request));
-		if (error != 0) return error;
+		if (error != 0) {
+			client->pending[i] = 0;
+			return error;
+		}
 	}
 	return 0;
 }

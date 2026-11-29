@@ -10,12 +10,14 @@
  * what the stack asks of the router: ARP for any address (everything is behind the router) and
  * DHCP with the data session's settings (the address and DNS servers the modem got from the
  * network, hakios.mpss.c, QMI WDS). Packets to the router go to the modem; packets from the modem
- * come from the router. IPv6 is not carried (the session is IPv4).
+ * come from the router. The optional X55 IPv6 session uses router discovery.
  *
  * The mask and the router given to DHCP are not the modem's: a cellular session is a point-to-point
  * link, and its "gateway" need not be in any subnet with the address, which DHCP cannot express.
  * The interface gets a /24 around its address with the router at its .1 (or .2): any router will
  * do, since every packet goes to the modem anyway.
+ * cell_ipv4_guard=1: route only IPv4 unicast, validate local DHCP, and refresh changed leases
+ * (upstream 41e9deb0 and 95e2d6d2).
  */
 #include <kern/locks.h>
 #include <libkern/libkern.h>
@@ -27,6 +29,7 @@
 #include <sys/hakios.ipa.h>
 
 #define CELL_UNIT               1
+#define CELL_MUX6               2
 #define CELL_MUX                1               /* the QMAP mux id the session is bound to (WDS Bind Mux Data Port) */
 
 static const uint8_t cell_mac[6] = { 0x02, 0x68, 0x61, 0x6b, 0x69, 0x01 };      /* locally administered: "haki", 1 */
@@ -40,9 +43,21 @@ static struct {
 	uint32_t        modem_mask, modem_gateway;                      /* what the modem said, for the log */
 } session;
 static struct {
+	bool up;
+	uint8_t prefix[8], dns[2][16];
+	uint32_t mtu;
+} session6;
+static struct {
 	uint64_t        arp, dhcp, to_modem, from_modem, dropped_out, dropped_in, not_ip4;
 } cell_count;
-static bool cell_attached, cell_trace;
+static bool cell_attached, cell_trace, cell_ipv4_guard;
+static bool (*cell_send)(uint8_t mux, const void *packet, size_t length);
+
+static inline uint16_t
+get16(const uint8_t *p)
+{
+	return (uint16_t)(p[0] << 8 | p[1]);
+}
 
 static inline uint32_t
 get32(const uint8_t *p)
@@ -79,6 +94,21 @@ checksum(const uint8_t *data, size_t length)
 	return (uint16_t)~sum;
 }
 
+/* Find a synthetic subnet whose network and broadcast addresses both differ from the lease. */
+static uint32_t
+cell_mask(uint32_t address)
+{
+	for (unsigned bits = 24; bits >= 8; bits--) {
+		uint32_t mask = UINT32_MAX << (32 - bits);
+		uint32_t host = address & ~mask;
+
+		if (host != 0 && host != ~mask) {
+			return mask;
+		}
+	}
+	return 0;
+}
+
 /* ---- ARP: the router answers for everything ---------------------------------------------------- */
 
 static bool
@@ -89,6 +119,9 @@ arp_answer(const uint8_t *frame, size_t length)
 
 	/* Ethernet/IPv4, a request, not for our own address */
 	if (length < 42 || get32(arp) != 0x00010800 || arp[4] != 6 || arp[5] != 4 || arp[7] != 1 || get32(arp + 24) == session.address) {
+		return false;
+	}
+	if (cell_ipv4_guard && (!session.up || (get32(arp + 14) != 0 && get32(arp + 14) != session.address))) {
 		return false;
 	}
 	memcpy(reply, frame + 6, 6);                    /* to the asker */
@@ -116,9 +149,9 @@ arp_answer(const uint8_t *frame, size_t length)
 #define DHCP_ACK                5
 #define DHCP_NAK                6
 
-/* Is this a DHCP request (UDP 68 -> 67)? `udp` is set to its UDP header. */
+/* Locate a local DHCP request and bound its options by the datagram when guarding IPv4. */
 static bool
-dhcp_request(const uint8_t *frame, size_t length, const uint8_t **udp)
+dhcp_request(const uint8_t *frame, size_t length, const uint8_t **udp, const uint8_t **end)
 {
 	const uint8_t *ip = frame + 14;
 	size_t ihl;
@@ -131,27 +164,45 @@ dhcp_request(const uint8_t *frame, size_t length, const uint8_t **udp)
 		return false;
 	}
 	*udp = ip + ihl;
-	return ((*udp)[2] << 8 | (*udp)[3]) == 67;
+	if (get16(*udp + 2) != 67) {
+		return false;
+	}
+	*end = frame + length;
+	if (cell_ipv4_guard) {
+		uint32_t to = get32(ip + 16);
+		size_t ip_length = get16(ip + 2), udp_length = get16(*udp + 4);
+
+		if ((get16(ip + 6) & 0x3fff) != 0 || get16(*udp) != 68 || (to != UINT32_MAX && to != session.router) ||
+		    ip_length > length - 14 || udp_length < 8 + 240 || ip_length != ihl + udp_length) {
+			return false;
+		}
+		*end = ip + ip_length;
+	}
+	return true;
 }
 
 /* The answer to a DHCP request: an offer for a discover, an acknowledgement for a request, with the session's settings. */
 static bool
-dhcp_answer(const uint8_t *frame, size_t length, const uint8_t *udp)
+dhcp_answer(const uint8_t *udp, const uint8_t *end)
 {
-	const uint8_t *request = udp + 8, *end = frame + length, *option;
+	const uint8_t *request = udp + 8, *option;
 	uint8_t reply[14 + 20 + 8 + 240 + 64], *ip = reply + 14, *rudp = ip + 20, *bootp = rudp + 8, *o;
 	uint32_t type = 0, wanted = 0, kind;
 	size_t size;
+	bool stale_lease;
 
 	if (request[0] != 1 || request[1] != 1 || request[2] != 6 || get32(request + 236) != 0x63825363) {
 		return false;
 	}
 	/* the options: the message type, the address asked for */
-	for (option = request + 240; option + 2 <= end && *option != 255; option += option[0] == 0 ? 1 : 2 + option[1]) {
+	for (option = request + 240; option < end && *option != 255; option += option[0] == 0 ? 1 : 2 + option[1]) {
 		if (option[0] == 0) {
 			continue;
 		}
-		if (option + 2 + option[1] > end) {
+		if (end - option < 2 || option[1] > end - option - 2) {
+			if (cell_ipv4_guard) {
+				return false;
+			}
 			break;
 		}
 		if (option[0] == 53 && option[1] == 1) {
@@ -160,10 +211,15 @@ dhcp_answer(const uint8_t *frame, size_t length, const uint8_t *udp)
 			wanted = get32(option + 2);
 		}
 	}
+	if (cell_ipv4_guard && option == end) {
+		return false;
+	}
 	if (type != DHCP_DISCOVER && type != DHCP_REQUEST) {
 		return false;
 	}
-	kind = type == DHCP_DISCOVER ? DHCP_OFFER : wanted != 0 && wanted != session.address ? DHCP_NAK : DHCP_ACK;
+	stale_lease = (wanted != 0 && wanted != session.address) ||
+	    (cell_ipv4_guard && get32(request + 12) != 0 && get32(request + 12) != session.address);
+	kind = type == DHCP_DISCOVER ? DHCP_OFFER : stale_lease ? DHCP_NAK : DHCP_ACK;
 	bzero(reply, sizeof(reply));
 	/* BOOTP */
 	bootp[0] = 2; bootp[1] = 1; bootp[2] = 6;      /* a reply, Ethernet */
@@ -222,14 +278,193 @@ dhcp_answer(const uint8_t *frame, size_t length, const uint8_t *udp)
 	return true;
 }
 
+/* dekefake/hackios-op8pro befec8d (APSL 2.0): present a point-to-point PDN as
+ * Ethernet with a local router, a SLAAC prefix and DNS from WDS.
+ */
+static const uint8_t router6[16] = { 0xfe, 0x80, [15] = 1 };
+static const uint8_t nodes6[16] = { 0xff, 2, [15] = 1 };
+
+static bool
+linklocal6(const uint8_t *address)
+{
+	return address[0] == 0xfe && (address[1] & 0xc0) == 0x80;
+}
+
+/* IPv6 neighbor discovery uses the IPv6 pseudo-header for its checksum. */
+static uint16_t
+icmp6_checksum(const uint8_t *ip, const uint8_t *icmp, size_t length)
+{
+	uint32_t sum = 58u + (uint32_t)length;
+
+	for (size_t i = 8; i < 40; i += 2) {
+		sum += (uint32_t)ip[i] << 8 | ip[i + 1];
+	}
+	for (size_t i = 0; i + 1 < length; i += 2) {
+		sum += (uint32_t)icmp[i] << 8 | icmp[i + 1];
+	}
+	if (length & 1) {
+		sum += (uint32_t)icmp[length - 1] << 8;
+	}
+	while (sum >> 16) {
+		sum = (sum & 0xffff) + (sum >> 16);
+	}
+	return (uint16_t)~sum;
+}
+
+static void
+cell_ipv6_destination(uint8_t *frame, const uint8_t *address)
+{
+	if (address[0] == 0xff) {
+		frame[0] = frame[1] = 0x33;
+		memcpy(frame + 2, address + 12, 4);
+	} else {
+		memcpy(frame, cell_mac, sizeof(cell_mac));
+	}
+}
+
+static void
+cell_icmp6(const uint8_t *source, const uint8_t *dest, const uint8_t *icmp, size_t length)
+{
+	uint8_t frame[14 + 40 + 104] = {0};
+	uint8_t *ip = frame + 14;
+
+	cell_ipv6_destination(frame, dest);
+	memcpy(frame + 6, router_mac, 6);
+	put16(frame + 12, 0x86dd);
+	ip[0] = 0x60;
+	put16(ip + 4, (uint32_t)length);
+	ip[6] = 58;
+	ip[7] = 255;
+	memcpy(ip + 8, source, 16);
+	memcpy(ip + 24, dest, 16);
+	memcpy(ip + 40, icmp, length);
+	put16(ip + 42, icmp6_checksum(ip, icmp, length));
+	hakios_net_input_unit(CELL_UNIT, frame, 54 + length);
+}
+
+/* All addresses in the advertised prefix are routed through the PDN. */
+static void
+cell_send_ra(const uint8_t *dest)
+{
+	static const uint8_t zero[16];
+	uint8_t ra[104] = { [0] = 134, [4] = 64, [16] = 1, [17] = 1, [24] = 5, [25] = 1,
+	    [32] = 3, [33] = 4, [34] = 64, [35] = 0x40 };
+	size_t length = 64;
+
+	put16(ra + 6, 60);
+	memcpy(ra + 18, router_mac, 6);
+	put32(ra + 28, session6.mtu);
+	put32(ra + 36, 3600);
+	put32(ra + 40, 60);
+	memcpy(ra + 48, session6.prefix, sizeof(session6.prefix));
+	for (unsigned i = 0; i < 2; i++) {
+		if (memcmp(session6.dns[i], zero, sizeof(zero)) != 0) {
+			if (length == 64) {
+				ra[64] = 25;
+				put32(ra + 68, 60);
+				length += 8;
+			}
+			memcpy(ra + length, session6.dns[i], 16);
+			length += 16;
+			ra[65] = (uint8_t)((length - 64) / 8);
+		}
+	}
+	cell_icmp6(router6, dest, ra, length);
+}
+
+static bool
+cell_transmit6(const uint8_t *ip, size_t length)
+{
+	static const uint8_t zero[16];
+	if (length < 40 || (ip[0] >> 4) != 6) {
+		return false;
+	}
+	const uint8_t *source = ip + 8, *dest = ip + 24, *icmp = ip + 40;
+	size_t payload = (size_t)(ip[4] << 8 | ip[5]);
+	if (payload > length - 40) {
+		return false;
+	}
+	if (ip[6] == 58 && payload >= 8) {
+		if (icmp[0] == 133 || icmp[0] == 135) {
+			if (ip[7] != 255 || icmp[1] != 0 || icmp6_checksum(ip, icmp, payload) != 0) {
+				return false;
+			}
+			if (icmp[0] == 133) {
+				if (linklocal6(source)) {
+					cell_send_ra(source);
+				} else if (memcmp(source, zero, sizeof(zero)) == 0) {
+					cell_send_ra(nodes6);
+				}
+			} else if (payload >= 24 && memcmp(icmp + 8, router6, sizeof(router6)) == 0 &&
+			    memcmp(source, zero, sizeof(zero)) != 0) {
+				uint8_t na[32] = { [0] = 136, [4] = 0xe0, [24] = 2, [25] = 1 };
+
+				memcpy(na + 8, icmp + 8, 16);
+				memcpy(na + 26, router_mac, 6);
+				cell_icmp6(icmp + 8, source, na, sizeof(na));
+			}
+			return true;
+		}
+		if (icmp[0] >= 134 && icmp[0] <= 137) {
+			return true;
+		}
+	}
+	if (dest[0] == 0xff || linklocal6(dest) || linklocal6(source)) {
+		return true;
+	}
+	return cell_send(CELL_MUX6, ip, 40 + payload);
+}
+
+void
+hakios_cell_announce6(void)
+{
+	lck_mtx_lock(&cell_lock);
+	if (session6.up) {
+		cell_send_ra(nodes6);
+	}
+	lck_mtx_unlock(&cell_lock);
+}
+
+void
+hakios_cell_session6(const uint8_t *address, const uint8_t *dns1, const uint8_t *dns2, uint32_t mtu)
+{
+	lck_mtx_lock(&cell_lock);
+	memset(&session6, 0, sizeof(session6));
+	if (address != NULL) {
+		memcpy(session6.prefix, address, sizeof(session6.prefix));
+		if (dns1 != NULL) {
+			memcpy(session6.dns[0], dns1, 16);
+		}
+		if (dns2 != NULL) {
+			memcpy(session6.dns[1], dns2, 16);
+		}
+		session6.mtu = mtu;
+		session6.up = true;
+	}
+	lck_mtx_unlock(&cell_lock);
+	hakios_net_link_state_unit(CELL_UNIT, address != NULL);
+}
+
 /* ---- the link ----------------------------------------------------------------------------------- */
+
+static bool
+cell_routed(const uint8_t *frame, size_t length)
+{
+	uint32_t to;
+
+	if (length < 14 + 20 || memcmp(frame, router_mac, 6) != 0) {
+		return false;
+	}
+	to = get32(frame + 14 + 16);
+	return (to >> 28) != 0xe && to != UINT32_MAX && to != (session.address | ~session.mask);
+}
 
 /* A frame from the stack: answered here, or its IP packet to the modem. */
 static bool
 cell_transmit(mbuf_t packet, size_t length)
 {
 	uint8_t frame[HAKIOS_NET_FRAME_MAX];
-	const uint8_t *udp;
+	const uint8_t *udp, *end;
 	uint32_t type;
 	bool ok;
 
@@ -239,18 +474,23 @@ cell_transmit(mbuf_t packet, size_t length)
 	type = (uint32_t)frame[12] << 8 | frame[13];
 	lck_mtx_lock(&cell_lock);
 	if (type == 0x0806) {
-		ok = arp_answer(frame, length);
-	} else if (type == 0x0800 && dhcp_request(frame, length, &udp)) {
-		ok = session.up && dhcp_answer(frame, length, udp);
+		ok = !session6.up && arp_answer(frame, length);
+	} else if (type == 0x0800 && dhcp_request(frame, length, &udp, &end)) {
+		ok = session.up && dhcp_answer(udp, end);
+		if (cell_ipv4_guard && !ok) {
+			cell_count.dropped_out++;
+		}
 	} else if (type == 0x0800) {
-		ok = session.up && hakios_ipa_transmit(CELL_MUX, frame + 14, length - 14);
+		ok = session.up && (!cell_ipv4_guard || cell_routed(frame, length)) && cell_send(CELL_MUX, frame + 14, length - 14);
 		if (ok) {
 			cell_count.to_modem++;
 		} else {
 			cell_count.dropped_out++;
 		}
+	} else if (type == 0x86dd && session6.up) {
+		ok = cell_transmit6(frame + 14, length - 14);
 	} else {
-		cell_count.not_ip4++;                   /* IPv6 and the rest: not carried */
+		cell_count.not_ip4++;
 		ok = false;
 	}
 	lck_mtx_unlock(&cell_lock);
@@ -258,20 +498,29 @@ cell_transmit(mbuf_t packet, size_t length)
 }
 
 /* A packet from the modem: an Ethernet frame from the router made around it. */
-static void
-cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
+void
+hakios_cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
 {
 	uint8_t frame[HAKIOS_NET_FRAME_MAX];
 	uint32_t version = length > 0 ? packet[0] >> 4 : 0;
 
-	if (length < 20 || length + 14 > sizeof(frame) || (version != 4 && version != 6)) {
+	if (length < 20 || length > sizeof(frame) - 14 || (version != 4 && version != 6) ||
+	    (version == 6 && mux == CELL_MUX6 && length < 40)) {
 		cell_count.dropped_in++;
 		return;
 	}
 	if (cell_trace) {
 		printf("cell: %zu bytes from the modem on mux %u (IPv%u)\n", length, mux, version);
 	}
-	memcpy(frame, cell_mac, 6);
+	if (version == 6 && mux == CELL_MUX6) {
+		/* The local Ethernet router owns neighbor discovery on this link. */
+		if (packet[6] == 58 && length > 40 && packet[40] >= 133 && packet[40] <= 137) {
+			return;
+		}
+		cell_ipv6_destination(frame, packet + 24);
+	} else {
+		memcpy(frame, cell_mac, 6);
+	}
 	memcpy(frame + 6, router_mac, 6);
 	put16(frame + 12, version == 4 ? 0x0800 : 0x86dd);
 	memcpy(frame + 14, packet, length);
@@ -279,11 +528,12 @@ cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
 	hakios_net_input_unit(CELL_UNIT, frame, 14 + length);
 }
 
+#ifdef HAKIOS_MODEM
 static unsigned
 cell_poll(void)
 {
 	static unsigned ticks;
-	unsigned got = hakios_ipa_poll(cell_receive);
+	unsigned got = hakios_ipa_poll(hakios_cell_receive);
 
 	if (++ticks % 30000 == 0 && (cell_count.to_modem != 0 || cell_count.from_modem != 0 || cell_count.dropped_out != 0)) {
 		char line[256];
@@ -296,6 +546,8 @@ cell_poll(void)
 	return got;
 }
 
+#endif
+
 static struct hakios_net_link cell_link = {
 	.name = "the modem through the IPA",
 	.unit = CELL_UNIT,
@@ -303,19 +555,20 @@ static struct hakios_net_link cell_link = {
 	.wireless = false,
 	.up = false,
 	.transmit = cell_transmit,
-	.poll = cell_poll,
 };
 
 void
 hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, uint32_t dns1, uint32_t dns2, uint32_t mtu)
 {
 	uint32_t router;
+	bool changed;
 
 	lck_mtx_lock(&cell_lock);
+	changed = cell_ipv4_guard && session.up &&
+	    (session.address != address || session.dns1 != dns1 || session.dns2 != dns2 || session.mtu != mtu);
 	session.modem_mask = mask;
 	session.modem_gateway = gateway;
-	/* a /24 around the address, with the router in it (see the top of the file) */
-	mask = 0xffffff00;
+	mask = cell_ipv4_guard ? cell_mask(address) : 0xffffff00u;
 	router = (address & mask) | 1;
 	if (router == address) {
 		router = (address & mask) | 2;
@@ -326,21 +579,44 @@ hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, 
 	session.dns1 = dns1;
 	session.dns2 = dns2;
 	session.mtu = mtu;
-	session.up = up && address != 0;
+	session.up = up && address != 0 && mask != 0;
+	up = session.up;
 	lck_mtx_unlock(&cell_lock);
-	printf("cell: the data session is %s: %u.%u.%u.%u (the modem's mask %u.%u.%u.%u and gateway %u.%u.%u.%u; en1 is told /24 and router "
-	    "%u.%u.%u.%u), DNS %u.%u.%u.%u %u.%u.%u.%u, MTU %u%s\n", session.up ? "UP" : "down",
+	printf("cell: the data session is %s: %u.%u.%u.%u (the modem's mask %u.%u.%u.%u and gateway %u.%u.%u.%u; en1 is told /%u and router "
+	    "%u.%u.%u.%u), DNS %u.%u.%u.%u %u.%u.%u.%u, MTU %u%s\n", up ? "UP" : "down",
 	    address >> 24, (address >> 16) & 0xff, (address >> 8) & 0xff, address & 0xff,
 	    session.modem_mask >> 24, (session.modem_mask >> 16) & 0xff, (session.modem_mask >> 8) & 0xff, session.modem_mask & 0xff,
-	    gateway >> 24, (gateway >> 16) & 0xff, (gateway >> 8) & 0xff, gateway & 0xff,
+	    gateway >> 24, (gateway >> 16) & 0xff, (gateway >> 8) & 0xff, gateway & 0xff, (unsigned)__builtin_popcount(mask),
 	    router >> 24, (router >> 16) & 0xff, (router >> 8) & 0xff, router & 0xff,
 	    dns1 >> 24, (dns1 >> 16) & 0xff, (dns1 >> 8) & 0xff, dns1 & 0xff, dns2 >> 24, (dns2 >> 16) & 0xff, (dns2 >> 8) & 0xff, dns2 & 0xff,
-	    mtu, cell_attached ? "" : " (no en1: the IPA's data path is not up)");
+	    mtu, cell_attached ? "" : " (no en1: the modem transport is not up)");
 	if (cell_attached) {
-		hakios_net_link_state_unit(CELL_UNIT, session.up);
+		if (changed && up) {
+			hakios_net_link_state_unit(CELL_UNIT, false);
+		}
+		hakios_net_link_state_unit(CELL_UNIT, up);
 	}
 }
 
+bool
+hakios_cell_attach_transport(const char *name, bool (*transmit)(uint8_t, const void *, size_t))
+{
+	if (!cell_attached) {
+		uint32_t guard = 0;
+
+		PE_parse_boot_argn("cell_ipv4_guard", &guard, sizeof(guard));
+		cell_ipv4_guard = guard != 0;
+		cell_link.name = name;
+		cell_send = transmit;
+		cell_attached = hakios_net_attach(&cell_link);
+		if (cell_attached && session.up) {
+			hakios_net_link_state_unit(CELL_UNIT, true);
+		}
+	}
+	return cell_attached && cell_send == transmit;
+}
+
+#ifdef HAKIOS_MODEM
 void
 hakios_cell_attach(void)
 {
@@ -351,8 +627,7 @@ hakios_cell_attach(void)
 	}
 	PE_parse_boot_argn("modem_ipa_data_trace", &t, sizeof(t));
 	cell_trace = t != 0;
-	cell_attached = hakios_net_attach(&cell_link);
-	if (cell_attached && session.up) {
-		hakios_net_link_state_unit(CELL_UNIT, true);
-	}
+	cell_link.poll = cell_poll;
+	(void)hakios_cell_attach_transport("the modem through the IPA", hakios_ipa_transmit);
 }
+#endif

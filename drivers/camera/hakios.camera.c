@@ -89,6 +89,7 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
+extern lck_mtx_t hakios_rsc_lock;
 
 static uint32_t level;
 static bool broken, leaving;
@@ -286,7 +287,7 @@ show_pin(unsigned pin, const char *what)
 }
 
 /* The pins written while powered up, as they were found, to be put back: the reset pin, MCLK's, a supply's. */
-static uint32_t found_reset_cfg, found_reset_io, found_mclk_cfg, found_vana_cfg, found_vana_io;
+static uint32_t found_reset_cfg, found_reset_io, found_mclk_cfg;
 static bool pins_found;
 
 /* the sensor's reset and MCLK pins as they are now (to be put back when it is powered down) */
@@ -1205,7 +1206,18 @@ sensor_address(void)
 	return (uint8_t)(ctab->slave >> 1);    /* (the module file's is the 8-bit one) */
 }
 
-static bool chip_enable_switched, powered, reset_driven, vana_gpio_switched;
+static bool chip_enable_switched, powered, reset_driven;
+/* Keep the original GPIO state for each supply, including on partial startup. */
+static struct {
+	uint32_t cfg, io;
+	bool switched;
+} supply_pins[3];
+
+static unsigned
+supply_index(const struct supply *s)
+{
+	return s == &hw->vana ? 0 : s == &hw->vdig ? 1 : 2;
+}
 
 /* A GPIO-switched supply (the wide sensor's VANA, the ultra-wide's VDIG): the pin a high output (GPIO, no pull, 2 mA: cam_sensor_active_*). */
 static bool
@@ -1215,9 +1227,17 @@ supply_on(const struct supply *s)
 		return ldo_on(s->ldo, s->mv);
 	}
 	if (s->kind == SUPPLY_GPIO) {
-		found_vana_cfg = rd(GPIO_CFG(s->gpio));
-		found_vana_io = rd(GPIO_IO(s->gpio));
-		vana_gpio_switched = true;
+		unsigned i = supply_index(s);
+
+		if (s->gpio >= TLMM_SIZE / 0x1000) {
+			give_up("a supply GPIO is outside the TLMM mapping");
+			return false;
+		}
+		if (!supply_pins[i].switched) {
+			supply_pins[i].cfg = rd(GPIO_CFG(s->gpio));
+			supply_pins[i].io = rd(GPIO_IO(s->gpio));
+			supply_pins[i].switched = true;
+		}
 		wr(GPIO_IO(s->gpio), 2);
 		wr(GPIO_CFG(s->gpio), CFG_OUTPUT | CFG_DRIVE_MA(2));
 		if ((rd(GPIO_CFG(s->gpio)) & 0x3ff) != (CFG_OUTPUT | CFG_DRIVE_MA(2)) || !(rd(GPIO_IO(s->gpio)) & 2)) {
@@ -1237,12 +1257,14 @@ supply_off(const struct supply *s)
 {
 	if (s->kind == SUPPLY_LDO) {
 		ldo_off(s->ldo);
-	} else if (s->kind == SUPPLY_GPIO && vana_gpio_switched) {
+	} else if (s->kind == SUPPLY_GPIO && supply_pins[supply_index(s)].switched) {
+		unsigned i = supply_index(s);
+
 		wr(GPIO_IO(s->gpio), 0);
 		spin_us(10);
-		wr(GPIO_IO(s->gpio), found_vana_io & 2);
-		wr(GPIO_CFG(s->gpio), found_vana_cfg);
-		vana_gpio_switched = false;
+		wr(GPIO_IO(s->gpio), supply_pins[i].io & 2);
+		wr(GPIO_CFG(s->gpio), supply_pins[i].cfg);
+		supply_pins[i].switched = false;
 		say("camera: gpio%u back as it was found: the fixed regulator off\n", s->gpio);
 	}
 }
@@ -1309,7 +1331,7 @@ static void
 power_down(void)
 {
 	bool was = powered || mclk_switched || gdsc_switched || reset_driven || chip_enable_switched || pgpio_changed ||
-	    vana_gpio_switched;
+	    supply_pins[0].switched || supply_pins[1].switched || supply_pins[2].switched;
 	uint32_t count = 0;
 	const struct ctab_entry *e = ctab != NULL ? ctab_block(ctab_power, 2, "pwrdn", &count) : NULL;
 
@@ -1811,8 +1833,15 @@ rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values)
 	vm_offset_t tcs = rsc + RSC_TCS(CAMERA_TCS);
 	uint32_t done = 0, all = (1u << n) - 1;
 
+	/* Loader return has already stopped the other processors. */
+	if (!leaving) {
+		lck_mtx_lock(&hakios_rsc_lock);
+	}
 	if (rd(tcs + TCS_STATUS) == 0) {
 		say("camera: TCS %u of the sequencer is busy (control %#x)\n", CAMERA_TCS, rd(tcs + TCS_CONTROL));
+		if (!leaving) {
+			lck_mtx_unlock(&hakios_rsc_lock);
+		}
 		return false;
 	}
 	wr(rsc + RSC_IRQ_CLEAR, 1u << CAMERA_TCS);
@@ -1844,6 +1873,9 @@ rpmh_write(unsigned n, const uint32_t *addresses, const uint32_t *values)
 	wr(rsc + RSC_IRQ_CLEAR, 1u << CAMERA_TCS);
 	wr(tcs + TCS_CONTROL, rd(tcs + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
 	wr(tcs + TCS_ENABLED, 0);
+	if (!leaving) {
+		lck_mtx_unlock(&hakios_rsc_lock);
+	}
 	return done != 0;
 }
 
@@ -2105,11 +2137,13 @@ extern uint64_t kvtophys(vm_offset_t va);
 extern lck_mtx_t hakios_smmu_lock;
 
 static vm_offset_t frames, smmu_second, smmu_context, page_tables;
+/* Like the Munch live path, reuse permanent mappings (dekefake/hackios-op8pro 37384ff). */
+static vm_offset_t smmu_context_maps[256];
 static vm_offset_t keep;                /* memory in one piece, taken at boot (hakios_camera_init()) */
 static uint64_t keep_bytes;
 static uint64_t frames_bytes;
 static uint32_t smmu_match = ~0u, smmu_context_n, smmu_old_smr, smmu_old_s2cr, smmu_pages_size, smmu_pages;
-static bool smmu_on;
+static bool smmu_on, smmu_match_taken;
 
 static bool
 frames_alloc(uint32_t width, uint32_t height, uint32_t stride, uint32_t source)
@@ -2182,8 +2216,17 @@ smmu_find(void)
 		say("camera: the SMMU has no match register or context left\n");
 		return false;
 	}
-	smmu_second = ml_io_map(SMMU_PHYS + smmu_pages_size, 0x1000);
-	smmu_context = ml_io_map(SMMU_PHYS + (uint64_t)(smmu_pages + smmu_context_n) * smmu_pages_size, 0x1000);
+	if (smmu_second == 0) {
+		smmu_second = ml_io_map(SMMU_PHYS + smmu_pages_size, 0x1000);
+	}
+	if (smmu_context_maps[smmu_context_n] == 0) {
+		smmu_context_maps[smmu_context_n] = ml_io_map(SMMU_PHYS +
+		    (uint64_t)(smmu_pages + smmu_context_n) * smmu_pages_size, 0x1000);
+	}
+	smmu_context = smmu_context_maps[smmu_context_n];
+	if (smmu_second == 0 || smmu_context == 0) {
+		return false;
+	}
 	if (rd(smmu_context + SMMU_CB_SCTLR) & 1) {
 		say("camera: SMMU context %u is switched on although no stream uses it: somebody's\n", smmu_context_n);
 		return false;
@@ -2266,6 +2309,7 @@ smmu_up(void)
 		return false;
 	}
 	smmu_on = true;
+	smmu_match_taken = true;
 	if (!smmu_put(smmu, SMMU_S2CR(smmu_match), smmu_context_n, 0x300ff) ||
 	    !smmu_put(smmu, SMMU_SMR(smmu_match), 1u << 31 | (uint32_t)IFE_STREAM_MASK << 16 | IFE_STREAM, ~0u)) {
 		lck_mtx_unlock(&hakios_smmu_lock);
@@ -2297,14 +2341,15 @@ smmu_faults(void)
 static void
 smmu_down(void)
 {
-	if (!smmu_on && smmu_match == ~0u) {
+	if (!smmu_on && !smmu_match_taken) {
+		smmu_match = ~0u;
 		return;
 	}
 	smmu_faults();
 	if (!leaving) {
 		lck_mtx_lock(&hakios_smmu_lock);
 	}
-	if (smmu_match != ~0u) {
+	if (smmu_match_taken) {
 		wr(smmu + SMMU_SMR(smmu_match), smmu_old_smr);
 		wr(smmu + SMMU_S2CR(smmu_match), smmu_old_s2cr);
 	}
@@ -2317,6 +2362,7 @@ smmu_down(void)
 		lck_mtx_unlock(&hakios_smmu_lock);
 	}
 	smmu_on = false;
+	smmu_match_taken = false;
 	smmu_match = ~0u;
 	say("camera: the SMMU's match register and context put back as they were found\n");
 }
@@ -3573,6 +3619,9 @@ darwin_session(void)
 		darwin_stop("it did not start");
 		return;
 	}
+	/* A longer exposure can stretch blanking before its metadata takes effect. */
+	uint32_t longest_lines = darwin_now.frame_lines;
+
 	last_frame = darwin_ms();
 	if (!munch_live) {
 		blk_put(ife, "IFE", IFE_IRQ_CLEAR0, 0xffffffff, false);
@@ -3603,11 +3652,11 @@ darwin_session(void)
 			}
 		}
 		if (!sof && !done) {
-			if (now - last_frame > FRAME_TIMEOUT_MS) {
+			if (now - last_frame > MAX(FRAME_TIMEOUT_MS, 2 * (uint64_t)longest_lines * darwin_line_ns / 1000000)) {
 				if (!munch_live) {
 					show_paths("no frame");
 				}
-				give_up("no frame for 1.5 s");
+				give_up("no frame in its time");
 				break;
 			}
 			if (now - darwin_last_read > IDLE_MS) {
@@ -3629,6 +3678,7 @@ darwin_session(void)
 			if (darwin_frames_done >= darwin_next.from && darwin_next.from != 0) {
 				darwin_now = darwin_next;
 				darwin_next.from = 0;
+				longest_lines = darwin_now.frame_lines;
 			}
 			place[writing].state = warmup > 0 ? PLACE_FREE : PLACE_READY;
 			if (warmup > 0) {
@@ -3697,6 +3747,7 @@ darwin_session(void)
 				darwin_next.gain = gain;
 				darwin_next.frame_lines = frame_lines;
 				darwin_next.from = darwin_frames_done + 2;
+				longest_lines = MAX(longest_lines, frame_lines);
 			}
 		}
 		if (munch_live && done && darwin_frames_done % 30 == 0) {
@@ -4100,6 +4151,10 @@ camdev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			return EINVAL;
 		}
 		lck_mtx_lock(&darwin_lock);
+		if (broken) {
+			lck_mtx_unlock(&darwin_lock);
+			return EIO;
+		}
 		if (c.b == ~0u && c.a == hw_index && darwin_switch_to == 0) {
 			lck_mtx_unlock(&darwin_lock);
 			return 0;
@@ -4213,7 +4268,11 @@ serve_darwin(void)
 		return;
 	}
 	(void)PE_parse_boot_argn("cam_mode", &mode_n, sizeof(mode_n));
-	if (!darwin_select(hw_index, mode_n)) {
+	if (!darwin_select(hw_index, mode_n) && (mode_n == ~0u || !darwin_select(hw_index, ~0u))) {
+		lck_mtx_lock(&darwin_lock);
+		give_up("the sensor's tables or modes cannot be used");
+		wakeup(&darwin_frames_done);
+		lck_mtx_unlock(&darwin_lock);
 		return;
 	}
 	while (!broken) {

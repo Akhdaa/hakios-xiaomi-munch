@@ -6,11 +6,14 @@ driver QMI
 	file    bsd/dev/hakios.qmi.c
 	help    QMI messages over the IPC router: how the Wi-Fi firmware's service and the modem's are spoken to
 
+driver CELL
+	file    bsd/dev/hakios.cell.c
+	help    en1 with IPv4 DHCP and ARP for a raw-IP modem link
+
 driver MODEM
 	file    bsd/dev/hakios.mpss.c
-	file    bsd/dev/hakios.cell.c
 	file    bsd/dev/hakios.nas.c
 	file    bsd/dev/hakios.ipa.c
-	requires QMI UFS
+	requires QMI UFS CELL
 	help    the modem (modem=1): started, its file systems served from the flash, the IPA's data path as en1,
 	help    the SIM and the network registration. Research; needs fw-modem/ from the phone
