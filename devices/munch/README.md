@@ -16,7 +16,7 @@ Status as of 11 November 2026 (Metal updated 18 November). "Works" means seen wo
 | Buttons | works | power and volume |
 | CPU | works | all 8 cores; each group's clock follows its load (`cpugov`, like schedutil with the device tree's frequency tables): idle 883 / 825 / 844 MHz, up to 1804 / 2419 / 2745 MHz; lower caps while the screen is off |
 | GPU | works | Adreno 650 through Mesa (OpenGL ES); the clock follows the load between 305 and 670 MHz (`gpu_dcvs`). The Metal backend passed copy/fill, compute and a sysmem offscreen triangle. Isolated Metal.framework copy/fill, compute and offscreen render passed |
-| Metal desktop | experimental | With `metal=1` (not the default) the CoreAnimation desktop draws through Metal on the A650 in a RAM test (17 November). Shader linkage no longer refuses pipelines and backboardd stays up. Each display surface is drawn into a driver-owned target and copied whole at each commit; by the owner's eyes this removed the duplicated/offset rows and black bands while moving. `metal_blit=0` turns that copy off. On 18 November, with a stage cache seeded on the host (`metal_cache=0` off), a damaged-region copy (`metal_damage=0` off) and `gpu_anim_floor=587`, the owner found it smoother but still a bit choppy. Reachability still shows a wrong (pink) area at the top; being fixed. Stand-ins now keep the same effect (`metal_ca_nearest=old` gives the old rule back). The real cameras (OV64B40, IMX596) and Bluetooth (460800 baud, a headset connected) work alongside Metal. GMEM and UBWC are off (`metal_noubwc=1`) |
+| Metal desktop | experimental | With `metal_driver=hakios metal=1` the CoreAnimation desktop draws through Metal on the A650 in a RAM test (17 November). Shader linkage no longer refuses pipelines and backboardd stays up. Each display surface is drawn into a driver-owned target and copied whole at each commit; by the owner's eyes this removed the duplicated/offset rows and black bands while moving. `metal_blit=0` turns that copy off. On 18 November, with a stage cache seeded on the host (`metal_cache=0` off), a damaged-region copy (`metal_damage=0` off) and `gpu_anim_floor=587`, the owner found it smoother but still a bit choppy. Reachability still shows a wrong (pink) area at the top; being fixed. Stand-ins now keep the same effect (`metal_ca_nearest=old` gives the old rule back). The real cameras (OV64B40, IMX596) and Bluetooth (460800 baud, a headset connected) work alongside Metal. GMEM and UBWC are off (`metal_noubwc=1`) |
 | Wi-Fi | works | QCA6390 on PCIe 0 with the phone's own firmware; joins a network from Settings |
 | Sound | works | both speakers (TFA9874) through the audio DSP |
 | Haptics | works | Awinic AW86927 |
@@ -59,7 +59,37 @@ XL_SECS=1800 ./xl run                  # the kernel's arguments come from the .c
 `tools/mk-winboot.sh` makes a folder with `boot-ios.bat` for starting it from Windows without WSL.
 The general guide is `docs/getting-started/`; every kernel argument is in `docs/boot-args.md`.
 
-## Bluetooth test image
+### CPU composition at 120 Hz
+
+Put `fb_back=1 panel_hz=120 fb_hz=120 fb_direct=1` early in the payload command line, before longer app and driver
+options. With a matching loader, `fb_back=1` reserves a RAM slot in EFI and flips complete CPU-composited frames on
+the panel's TE. Direct scan-out still uses CoreAnimation's surfaces. If no suitable slot is available, the kernel
+logs the fallback to the boot framebuffer. The default `fb_back=0` keeps the existing display path at either rate.
+
+Third-party app notification authorization is denied without a prompt by default.
+Pass `notify_ask=1` to restore the prompt. Pass `at_home=1` to route AssistiveTouch's
+Home through the existing Home button input when its native HID device is unavailable.
+Pass `wifi_off_wait=N` to cap the PCIe Wi-Fi firmware's shutdown reply wait at N
+milliseconds (up to 10,000). Omitting it or passing `0` keeps the normal timeout.
+
+## Idle wakeups
+
+`idle_set=1` enables the measured idle intervals from the reference port.
+An explicit argument overrides the preset, including zero. For example,
+`idle_set=1 bt_idle=0` keeps the Bluetooth bridge on its baseline cadence.
+The preset itself is off by default. Munch's event-driven torch driver
+reports `torch_idle` when selected and already stops monitoring once dark.
+
+## Bluetooth in RAM
+
+For a regular RAM image, build from source with
+`MUNCH_BT_AUDIO=1 bash userland/build.sh`. The build takes the signed Bluetooth
+HAL from the local iOS 16.5 `sysimage/rootfs.dmg`. Boot with
+`wifi=1 munch_bt=4 munch_bt_audio=1` to make it available alongside the speaker HAL.
+With `munch_bt_rfr=1`, the UART receiver uses its FIFO watermark for flow control.
+Test that option separately after pairing and playback work.
+
+### Bluetooth test image
 
 Build the munch kernel and the small userland tree first, then run
 `bash tools/munch-bt-test-image.sh`. The script builds

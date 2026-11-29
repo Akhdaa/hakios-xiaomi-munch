@@ -1,5 +1,5 @@
 #!/bin/bash
-# Make the bootable package for a POCO F4 (munch) out of this kit and what cannot be published,
+# Make the bootable package for a POCO F4 (munch) out of this kit (tools/make-kit.sh) and what cannot be published,
 # made here on your computer:
 #   - the system image, from the iOS 16.5 IPSW for the iPhone X, downloaded from Apple's public servers (or IPSW=FILE);
 #     nothing is decrypted or circumvented;
@@ -18,6 +18,7 @@
 #   JB=1 / JB=0        add Sileo (a rootless jailbreak prefix) to the system, or not (asked when run in a terminal)
 #   PERSIST_IMG=FILE   the sensors' calibration from an offline dump of your persist partition
 #   SYSIMAGE_FROM=DIR  use an IPSW extraction already made (another tree's sysimage/)
+#   PANEL_HZ=60       the panel at 60 Hz instead of 120 Hz
 #
 # The structure follows xiongnemo/hakios-alioth's kit (assemble.sh, kit-v1.4) for the Redmi K40.
 set -euo pipefail
@@ -41,6 +42,21 @@ export PATH=$TOOLS:$PATH
 log() { printf '\n== %s\n' "$*"; }
 die() { echo "assemble: $*" >&2; exit 1; }
 [ -f "$KIT/prebuilt/kernel-munch.bin" ] && [ -f "$KIT/prebuilt/kernel-munch.ver" ] && [ -d "$ROOT/devices/munch" ] || die "this is not an unpacked kit ($KIT)"
+
+# Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/kit/assemble.sh), MIT.
+profile=$(python3 "$ROOT/tools/hakios-config.py" args --defconfig munch --fragment munch-live-camera)
+case "${PANEL_HZ:-}" in
+	60) panel_arg= ;;
+	''|120) panel_arg="panel_hz=120 fb_hz=120 fb_back=1 fb_bl_ramp=1 " ;;
+	*) die "PANEL_HZ must be 60 or 120" ;;
+esac
+kver=$(cat "$KIT/prebuilt/kernel-munch.ver")
+
+# The selected app paths need the matching prebuilt libraries in the kit.
+for dylib in ipainstall IPAInstaller libhakios.ui.dylib libhakios.pb.dylib libhakios.search.dylib libhakios.air.dylib libhakios.metal.dylib libhakios.alioth-app.dylib \
+	libhakios.appgl.dylib libhakios.appgl-inject.dylib libhakios.media.dylib; do
+	[ -s "$KIT/prebuilt/userland/$dylib" ] || die "missing prebuilt userland library: $dylib"
+done
 
 log "what this computer needs"
 missing=
@@ -144,12 +160,17 @@ else
 fi
 rm -rf "$ROOT/prebuilt/userland" && mkdir -p "$ROOT/prebuilt" && cp -r "$KIT/prebuilt/userland" "$ROOT/prebuilt/userland"
 mkdir -p "$ROOT/apps"
-url=$(curl -fsSL https://api.github.com/repos/xiongnemo/ios-system-check/releases/latest | grep -o 'https://[^"]*/SystemCheck-[^"]*\.ipa' | head -1 || true)
+# System Check: the kit's own build (xiongnemo/ios-system-check 580e9ec, MIT: prebuilt/apps), else the latest release
+if [ -d "$KIT/prebuilt/apps/SystemCheck.app" ]; then
+	rm -rf "$ROOT/apps/SystemCheck.app" && cp -R "$KIT/prebuilt/apps/SystemCheck.app" "$ROOT/apps/" && echo "apps: System Check (the kit's build)"
+fi
+url=
+[ -d "$ROOT/apps/SystemCheck.app" ] || url=$(curl -fsSL https://api.github.com/repos/xiongnemo/ios-system-check/releases/latest | grep -o 'https://[^"]*/SystemCheck-[^"]*\.ipa' | head -1 || true)
 if [ -n "$url" ] && [ ! -d "$ROOT/apps/SystemCheck.app" ]; then
 	curl -fsSL -o "$TOOLS/SystemCheck.ipa" "$url" && rm -rf "$TOOLS/ipa" && unzip -q "$TOOLS/SystemCheck.ipa" 'Payload/*' -d "$TOOLS/ipa" &&
 		mv "$TOOLS/ipa/Payload/SystemCheck.app" "$ROOT/apps/" && echo "apps: System Check (xiongnemo/ios-system-check)"
 fi
-(cd "$ROOT/userland" && PREBUILT=1 GL=1 REST=1 bash build.sh) > "$KIT/userland.log" 2>&1 ||
+(cd "$ROOT/userland" && HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 bash build.sh) > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }
 U=$ROOT/userland
 [ -f "$U/root.apfs" ] && [ -f "$U/system.apfs" ] || die "no root.apfs / system.apfs (log: $KIT/userland.log)"
@@ -162,19 +183,22 @@ mkdir -p "$OUT/bin"
 python3 "$ROOT/xnuloader/mkpayload.py" -o "$KIT/usb-payload.bin" loader.efi="$ROOT/xnuloader/loader.efi" --usb > /dev/null
 (cd "$ROOT" && DEVICE=munch python3 mkxnuimg.py -p "$KIT/usb-payload.bin" -o "$OUT/xnu-usb.img" > /dev/null)
 mac=$(head -1 "$ROOT/fw-wifi/mac" | tr -d '\r ')
-args="sb_delay=8 cpus=8 bootcpu=7 cpufreq=1 touchscreen=1 gpu=1 adsp=1 sound=4 wifi=1 haptic=5 socinfo=1 thermal=1 \
-battery_stop=15 pmic=1 battery=1 fb_hole=23 gpu_push_ms=0 munch_torch=3 panel=2 panel_level=300 fb_backlight=1 fb_hz=60 \
-gpu_recover=1 cam=5 munch_bt=4 mic=4 slpi=1 hw=munch munch_charge=1 wifi_mac=$mac"
+# The loader adds hw=munch. The framebuffer follows the panel rate when fb_hz is absent.
+args="loader_return_after=86400 epoch=$(date +%s) fb_backlight=1 gpu_recover=1 munch_bt=4 mic=4 slpi=1 munch_charge=1 wifi_mac=$mac $panel_arg$profile sb_delay=8"
+# Include the loader prefix, kernel version and direct-scanout slot handoff, plus the optional " jb=0".
+prefix=$((160 + ${#kver}))
+(( prefix + ${#args} + 5 <= 1022 )) ||
+	die "the Munch boot arguments exceed the loader's command-line budget"
 # (kernel.ver: the loader hands it to the kernel as hakios_kver, where the drivers find the SoC: without -sm8250- none of
 # the phone's drivers starts -- kit 1.0's crash at the Apple logo)
 python3 "$ROOT/xnuloader/mkpayload.py" -o "$OUT/run-payload.bin" kernel="$KIT/prebuilt/kernel-munch.bin" ramdisk="$U/root.apfs" \
-	--kernel-version "$(cat "$KIT/prebuilt/kernel-munch.ver")" --cmdline "loader_return_after=86400 epoch=$(date +%s) $args" > /dev/null
+	--kernel-version "$kver" --cmdline "$args" > /dev/null
 [ "$(stat -c %s "$OUT/run-payload.bin")" -le $((63 << 20)) ] || die "the payload is more than the loader takes (63 MB)"
 # with Sileo in the system image, a second payload without it (jb=0): start.bat asks at each boot which one
 rm -f "$OUT/run-payload-nojb.bin"
 if [ "${JB:-0}" = 1 ]; then
 	python3 "$ROOT/xnuloader/mkpayload.py" -o "$OUT/run-payload-nojb.bin" kernel="$KIT/prebuilt/kernel-munch.bin" ramdisk="$U/root.apfs" \
-		--kernel-version "$(cat "$KIT/prebuilt/kernel-munch.ver")" --cmdline "loader_return_after=86400 epoch=$(date +%s) $args jb=0" > /dev/null
+		--kernel-version "$kver" --cmdline "$args jb=0" > /dev/null
 fi
 echo "copying the system image ($(( $(stat -c %s "$U/system.apfs") >> 20 )) MB)"
 cp "$U/system.apfs" "$OUT/system.apfs"

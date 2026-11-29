@@ -1,0 +1,22 @@
+# Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/sdx55m-sahara.txt), MIT.
+# Packaged as /fw/sdx55m/sahara.txt beside the listed firmware files.
+# "bhi FILE" selects the boot ROM image. "ID FILE" assigns a Sahara image.
+# "ID zero" supplies an empty EFS image from RAM.
+bhi sbl1.mbn
+21 sbl1.mbn
+37 multi_image.mbn
+38 xbl_cfg.elf
+36 multi_image_qti.mbn
+41 devcfg.mbn
+25 tz.mbn
+23 aop.mbn
+8 qdsp6sw.mbn
+6 apps.mbn
+16 zero
+17 zero
+20 zero
+29 acdb.mbn
+34 mdmddr.mbn
+40 apdp.mbn
+33 hyp.mbn
+42 sec.elf

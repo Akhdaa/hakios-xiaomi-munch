@@ -8,6 +8,7 @@ Modelled on [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth
 |---|---|
 | `prebuilt/kernel-munch.bin` | The XNU kernel with this phone's drivers (no firmware in it) |
 | `prebuilt/userland/` | Our programs and libraries for iOS, Mesa's OSMesa, the Metal plug-in |
+| `prebuilt/apps/` | System Check, built from [xiongnemo/ios-system-check](https://github.com/xiongnemo/ios-system-check) 580e9ec (MIT, its licence beside it) |
 | `prebuilt/silicium/` | Mu-Silicium's UEFI for munch (`SILICIUM_UEFI.fd`), its boot shim and device tree |
 | `prebuilt/BUILD`, `SHA256SUMS` | What it was built from |
 | `source/` | The repository at that commit: the scripts that assemble the package, and the source of everything above |
@@ -39,9 +40,12 @@ number blanked out. The five-finger hold that ended a test run is off (`touch_ex
 
 **Keep `ios-munch/` to yourself**: it holds Apple's files, the vendor's firmware and your Wi-Fi password.
 
+The panel runs at 120 Hz; `PANEL_HZ=60` before `assemble.sh` selects 60 Hz.
+
 ## Known limits
 
 - Only the POCO F4 (`munch`). Another phone is refused before anything is done to it.
 - Tested on HyperOS `OS4.0.24.0` firmware. The memory regions XBL leaves can move between firmware versions; if the
   kernel stops early on another version, say which one in an issue.
+- A boot can reset back to Android in its first seconds. The cause is not known: start it again.
 - iOS runs from RAM: settings and data are gone after a reboot.
