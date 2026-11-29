@@ -50,6 +50,10 @@ struct boot_video {
 };
 
 #define BOOT_LINE_LENGTH 608
+/* Extended boot argument handoff adapted from xiongnemo/hakios-alioth.
+ * Include the NUL in the 1023 bytes that existing userland readers request. */
+#define KERNEL_LINE_LENGTH 1023
+static char kernel_line[KERNEL_LINE_LENGTH];
 
 struct boot_args {
 	uint16_t revision;
@@ -1017,6 +1021,10 @@ static const struct kernel_live *running_live;
 static int run_active;
 static uint64_t running_slide;
 static void usb_poll_command(void);
+static int usb_lend(void);
+static void usb_take_back(void);
+static const char *usb_run_klog;
+static uint64_t usb_run_klog_len;
 
 static uint64_t
 seconds_since(uint64_t then)
@@ -2961,6 +2969,63 @@ choose_window(const struct payload_info *pi)
  */
 static int starts_with(const char *s, const char *prefix);
 
+#define SCAN_SLOTS_LIMIT 0xc0000000ULL
+#define SCAN_SLOT_BYTES  0xc80000ULL
+#define SCAN_SLOT_ALIGN  0x10000ULL
+
+/* Ported from xiongnemo/hakios-alioth 89ed784 (xnuloader/loader.c), MIT. */
+static uint64_t scan_slots_pa;
+static unsigned scan_slots_n;
+
+/* Claim the pages once, after XNU's window, and keep them while this loader is alive. */
+static void
+scan_slots_take(void)
+{
+	static uint8_t map_buf[65536];
+	static int tried;
+	uint64_t map_size = sizeof(map_buf), map_key, desc_size, spare = 0;
+	uint32_t desc_ver;
+
+	if (tried) {
+		return;
+	}
+	tried = 1;
+	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver))) {
+		print("fb_slots: cannot read the EFI memory map\n");
+		return;
+	}
+	for (uint64_t off = 0; off < map_size; off += desc_size) {
+		const efi_memory_descriptor *d = (const efi_memory_descriptor *)(map_buf + off);
+		uint64_t lo = d->phys_start, hi = lo + (d->pages << 12);
+
+		if (d->type == EfiConventionalMemory && lo < SCAN_SLOTS_LIMIT) {
+			spare += (hi < SCAN_SLOTS_LIMIT ? hi : SCAN_SLOTS_LIMIT) - lo;
+		}
+	}
+	for (unsigned count = 2; count != 0; count--) {
+		uint64_t at = SCAN_SLOTS_LIMIT - 1;
+		uint64_t bytes = count * SCAN_SLOT_BYTES + SCAN_SLOT_ALIGN;
+
+		if (spare < bytes + (48ULL << 20) ||
+		    EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, bytes >> 12, &at))) {
+			continue;
+		}
+		uint64_t end = at + bytes;
+		if (end > SCAN_SLOTS_LIMIT || (at < win_base + win_size && end > win_base) ||
+		    (at < 0x9e400000ULL && end > 0x9c000000ULL)) {
+			BS->free_pages(at, bytes >> 12);
+			print("fb_slots: rejected EFI allocation at %x\n", at);
+			continue;
+		}
+		scan_slots_pa = (at + SCAN_SLOT_ALIGN - 1) & ~(SCAN_SLOT_ALIGN - 1);
+		scan_slots_n = count;
+		flush_dcache(scan_slots_pa, scan_slots_pa + count * SCAN_SLOT_BYTES);
+		print("fb_slots: EFI reserved %d extra slots at %x\n", (uint64_t)scan_slots_n, scan_slots_pa);
+		return;
+	}
+	print("fb_slots: no room for extra slots below c0000000, %d MiB free\n", spare >> 20);
+}
+
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
 {
@@ -3138,6 +3203,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int torch_requested = 0;
 	/* "cam=5" there too: the phone's wide camera is Darwin's (drivers/camera/hakios.camera.c) */
 	int camera_requested = 0;
+	/* "baseband=1" there too: the phone has a modem Darwin is to know of (a "baseband" node, below) */
+	int baseband_requested = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -3152,7 +3219,30 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_probe_requested = 0;
 	block_enabled = 0;
 	storage_map = NULL;
+	int direct_requested = 0, two_slots = 0, own_slots = 0, back_requested = -1;
+	/* USB handoff from xiongnemo/hakios-alioth, using Silicium's UEFI protocol. */
+	int usb_mode = -1, usb_storage_args = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
+		if (PLAT == &platform_munch && (c == pi.cmdline || c[-1] == ' ' || c[-1] == '\t')) {
+			if (usb_mode < 0 && starts_with(c, "usb=")) {
+				usb_mode = c[4] >= '1' && c[4] <= '3' &&
+				    (c[5] == 0 || c[5] == ' ' || c[5] == '\t') ? c[4] - '0' : 0;
+			}
+			usb_storage_args |= starts_with(c, "ufs_write=") || starts_with(c, "root_apfs=") ||
+			    starts_with(c, "var_hfs=") || starts_with(c, "var_store=") ||
+			    (starts_with(c, "rd=") && !(starts_with(c, "rd=md0") &&
+			    (c[6] == 0 || c[6] == ' ' || c[6] == '\t')));
+			if (starts_with(c, "fb_slots_pa=") || starts_with(c, "fb_slots_more=")) {
+				own_slots = 1;
+			}
+			if (back_requested < 0 && starts_with(c, "fb_back=")) {
+				back_requested = c[8] == '1' && (c[9] == 0 || c[9] == ' ' || c[9] == '\t');
+			}
+			direct_requested |= starts_with(c, "fb_direct=1") &&
+			    (c[11] == 0 || c[11] == ' ' || c[11] == '\t');
+			two_slots |= starts_with(c, "fb_slots=") && c[9] >= '0' && c[9] <= '2' &&
+			    (c[10] == 0 || c[10] == ' ' || c[10] == '\t');
+		}
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
 		}
@@ -3163,6 +3253,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		/* (the POCO F4's: devices/munch/drivers/camera/hakios.munch_torch.c, from 3 on the light is Darwin's) */
 		torch_requested |= starts_with(c, "munch_torch=") && (c == pi.cmdline || c[-1] == ' ') && c[12] >= '3' && c[12] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
+		baseband_requested |= starts_with(c, "baseband=1") && (c == pi.cmdline || c[-1] == ' ') && (c[10] == 0 || c[10] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
@@ -3173,6 +3264,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (c[11] == 0 || c[11] == ' ');
 		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
 		    c[11] <= '9';
+	}
+	int lend_usb = usb_mode >= 2 && checkpoint != CHECKPOINT_SELFTEST;
+	if (usb_mode > 0 && (usb_storage_args || hc_requested || ufs_requested || pi.filemap != NULL || (lend_usb && rd_size == 0))) {
+		print("usb: these modes require a RAM disk without UFS or persistent data boot arguments\n");
+		return 0;
 	}
 	if (battery_requested) {
 		charger_start();
@@ -3270,14 +3366,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	const char *base_cmdline = (PLAT->uart != 0 && !own_serial) ? "debug=0x8 serial=3 " : "debug=0x8 ";
 	uint32_t n = 0;
-	for (const char *c = base_cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-		ba->commandLine[n++] = *c;
+	for (const char *c = base_cmdline; *c && n < KERNEL_LINE_LENGTH - 1; c++) {
+		kernel_line[n++] = *c;
 	}
 	/* one processor unless the payload asks for more (of two "cpus=" the kernel takes the first) */
 	if (!more_cores) {
-		for (const char *c = "cpus=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = "cpus=1 "; *c && n < KERNEL_LINE_LENGTH - 1; c++) {
+			kernel_line[n++] = *c;
 		}
+	}
+	if (lend_usb) {
+		static const char handoff[] = "usbfree=1 ";
+
+		memcpy(ba->commandLine + n, handoff, sizeof(handoff) - 1);
+		n += sizeof(handoff) - 1;
 	}
 	/* the root is the first RAM disk unless the payload says otherwise */
 	int own_root = 0;
@@ -3285,81 +3387,120 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		own_root |= starts_with(c, "rd=") && (c == pi.cmdline || c[-1] == ' ');
 	}
 	if (rd_size != 0 && !own_root) {
-		for (const char *c = "rd=md0 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = "rd=md0 "; *c && n < KERNEL_LINE_LENGTH - 1; c++) {
+			kernel_line[n++] = *c;
 		}
 	}
 	if (wdt_armed) {
-		for (const char *c = "hv_wdt_pet=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = "hv_wdt_pet=1 "; *c && n < KERNEL_LINE_LENGTH - 1; c++) {
+			kernel_line[n++] = *c;
 		}
 	}
 	/* which device this is: the kernel's drivers of one phone's hardware look (bsd/dev/redwood_input.c) */
-	for (const char *c = "hw="; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-		ba->commandLine[n++] = *c;
+	for (const char *c = "hw="; *c && n < KERNEL_LINE_LENGTH - 1; c++) {
+		kernel_line[n++] = *c;
 	}
-	for (const char *c = PLAT->name; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-		ba->commandLine[n++] = *c;
+	for (const char *c = PLAT->name; *c && n < KERNEL_LINE_LENGTH - 1; c++) {
+		kernel_line[n++] = *c;
 	}
-	if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+	if (n < KERNEL_LINE_LENGTH - 1) kernel_line[n++] = ' ';
 	if (block_enabled) {
 		static const char prefix[] = "ufs_shared_pa=0x";
 		static const char hex[] = "0123456789abcdef";
 		uint64_t address = (uint64_t)(uintptr_t)&block_shared;
 
-		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = prefix; *c && n < KERNEL_LINE_LENGTH - 1; c++) {
+			kernel_line[n++] = *c;
 		}
-		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
-			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+		for (int shift = 60; shift >= 0 && n < KERNEL_LINE_LENGTH - 1; shift -= 4) {
+			kernel_line[n++] = hex[(address >> shift) & 0xf];
 		}
-		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+		if (n < KERNEL_LINE_LENGTH - 1) kernel_line[n++] = ' ';
 	}
 	if (battery_requested) {
 		static const char prefix[] = "battery_shared_pa=0x";
 		static const char hex[] = "0123456789abcdef";
 		uint64_t address = (uint64_t)(uintptr_t)&charger_shared;
 
-		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		for (const char *c = prefix; *c && n < KERNEL_LINE_LENGTH - 1; c++) {
+			kernel_line[n++] = *c;
 		}
-		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
-			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+		for (int shift = 60; shift >= 0 && n < KERNEL_LINE_LENGTH - 1; shift -= 4) {
+			kernel_line[n++] = hex[(address >> shift) & 0xf];
 		}
-		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+		if (n < KERNEL_LINE_LENGTH - 1) kernel_line[n++] = ' ';
 	}
 	/* the version of this kernel, for sysctl kern.hakios.version and the kernel's log (no spaces in it) */
 	if (pi.kernel_version != NULL && pi.kernel_version[0] != 0) {
 		static const char prefix[] = "hakios_kver=";
 		uint32_t before = n, need = (uint32_t)(sizeof(prefix) - 1 + str_len(pi.kernel_version) + 1);
 
-		if (n + need < BOOT_LINE_LENGTH - 1) {
+		if (n + need < KERNEL_LINE_LENGTH - 1) {
 			for (const char *c = prefix; *c; c++) {
-				ba->commandLine[n++] = *c;
+				kernel_line[n++] = *c;
 			}
 			for (const char *c = pi.kernel_version; *c && *c != ' '; c++) {
-				ba->commandLine[n++] = *c;
+				kernel_line[n++] = *c;
 			}
-			ba->commandLine[n++] = ' ';
+			kernel_line[n++] = ' ';
 		} else {
 			print("WARNING: hakios_kver= does not fit in the kernel command line (%d of %d used)\n", (uint64_t)before,
-			    (uint64_t)(BOOT_LINE_LENGTH - 1));
+			    (uint64_t)(KERNEL_LINE_LENGTH - 1));
 		}
 	}
-	/*
-	 * The payload's own command line, last. The kernel's boot_args holds BOOT_LINE_LENGTH characters and the
-	 * copy used to stop at the end without a word: a long line lost its tail (the last argument arrived
-	 * shortened and the kernel took it as that). Now it is said, with how much was lost.
-	 */
+	/* A composition buffer takes priority over extra CoreAnimation slots. Its handoff lives in /chosen. */
+	if (back_requested == 1) {
+		scan_slots_take();
+	} else if (own_slots) {
+		print("fb_slots: the payload names its own slots: the loader reserves none\n");
+	} else if (PLAT == &platform_munch && direct_requested && !two_slots) {
+		static const char args[] = "fb_slots_more=0 fb_slots_pa=0x00000000 ";
+		static const char hex[] = "0123456789abcdef";
+
+		/* The XNU slot readers use the extended /chosen boot arguments. */
+		if (n + sizeof(args) - 1 + str_len(pi.cmdline) < sizeof(kernel_line)) {
+			scan_slots_take();
+			if (scan_slots_n != 0) {
+				memcpy(kernel_line + n, args, sizeof(args) - 1);
+				kernel_line[n + sizeof("fb_slots_more=") - 1] = '0' + scan_slots_n;
+				uint32_t first = n + sizeof("fb_slots_more=0 fb_slots_pa=0x") - 1;
+				for (unsigned i = 0; i < 8; i++) {
+					kernel_line[first + i] = hex[(scan_slots_pa >> (28 - 4 * i)) & 15];
+				}
+				n += sizeof(args) - 1;
+			}
+		} else {
+			print("fb_slots: kernel command line has no room for the slot handoff\n");
+		}
+	}
 	const char *rest = pi.cmdline;
-	for (; *rest && n < BOOT_LINE_LENGTH - 1; rest++) {
-		ba->commandLine[n++] = *rest;
+	for (; *rest && n < sizeof(kernel_line) - 1; rest++) {
+		kernel_line[n++] = *rest;
+	}
+	if (*rest != 0 && lend_usb) {
+		print("usb: boot arguments would be truncated; the controller is still with the loader\n");
+		return 0;
 	}
 	if (*rest != 0) {
-		print("WARNING: the kernel command line is TRUNCATED: %d characters of the payload's cmdline did not fit in the "
-		    "%d the kernel has; the last argument is cut\n", (uint64_t)str_len(rest), (uint64_t)(BOOT_LINE_LENGTH - 1));
+		if (*rest != ' ' && *rest != '\t') {
+			while (n > 0 && kernel_line[n - 1] != ' ' && kernel_line[n - 1] != '\t') {
+				n--;
+			}
+		}
+		print("WARNING: the kernel command line exceeded the extended handoff; kept %d characters\n", (uint64_t)n);
 	}
-	print("cmdline: %d of %d characters\n", (uint64_t)n, (uint64_t)(BOOT_LINE_LENGTH - 1));
+	kernel_line[n] = 0;
+
+	uint32_t kept = n;
+	if (kept >= sizeof(ba->commandLine)) {
+		kept = sizeof(ba->commandLine) - 1;
+		while (kept > 0 && kernel_line[kept] != ' ' && kernel_line[kept] != '\t') {
+			kept--;
+		}
+	}
+	memcpy(ba->commandLine, kernel_line, kept);
+	ba->commandLine[kept] = 0;
+	print("cmdline: %d characters, %d in boot_args\n", (uint64_t)n, (uint64_t)kept);
 
 	/* --- device tree ---------------------------------------------------- */
 	const struct platform *plat = PLAT;
@@ -3391,6 +3532,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_u32(&w, "#size-cells", 2);
 
 	dt_begin(&w, "chosen");
+	if (back_requested == 1 && scan_slots_n != 0) {
+		uint64_t slots[2] = { scan_slots_pa, scan_slots_n };
+
+		dt_prop(&w, "hakios-fb-slots", slots, sizeof(slots));
+	}
+	if (kept != n) {
+		dt_prop_str(&w, "hakios-boot-args", kernel_line);
+	}
+	if (lend_usb) {
+		dt_prop_u32(&w, "hakios-usb-lent", 1);
+	}
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
 	dt_prop_u64(&w, "dram-base", phys_base);
 	dt_prop_u64(&w, "dram-size", win_size);
@@ -3597,8 +3749,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u32(&w, "boot-console", 1);
 		dt_end(&w);
 	}
+	/*
+	 * baseband=1 (the POCO F4's Snapdragon X55, driven by the kernel: hakios.munch_modem.c, hakios.munch_x55.c): a
+	 * "baseband" node, by which launchd starts CommCenter's cellular variant and MobileGestalt answers HasBaseband (Settings'
+	 * Cellular pane). As the OnePlus 8 Pro port does (hackios-op8pro, xnuloader/loader.c): under arm-io and at the root,
+	 * since which place iOS matches is not known.
+	 */
+	if (baseband_requested) {
+		dt_begin(&w, "baseband");
+		dt_prop_str(&w, "device_type", "baseband");
+		dt_prop_str(&w, "compatible", "baseband,sdx55");
+		dt_end(&w);
+	}
 	dt_end(&w);
 
+	if (baseband_requested) {
+		dt_begin(&w, "baseband");
+		dt_prop_str(&w, "device_type", "baseband");
+		dt_prop_str(&w, "compatible", "baseband,sdx55");
+		dt_end(&w);
+	}
 	dt_end(&w);
 
 	/* a tree that did not fit in the room before boot_args was cut short by dt_prop: not handed to the kernel */
@@ -3613,6 +3783,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	print("cmdline: %s\n", ba->commandLine);
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
+	}
+	/* Enter XNU only once firmware has given up USB. All validation is complete. */
+	if (lend_usb && !usb_lend()) {
+		return 0;
 	}
 	print("jumping to %x\n", entry_va + slide);
 	flush_log();
@@ -3663,7 +3837,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				print("THE KERNEL HUNG on core %x: no sign of life for %d seconds; its log follows\n", kernel_mpidr,
 				    (uint64_t)SILENCE_SECONDS);
 				set_result("hung", loader_ctx[CTX_LOG_LEN], 0);
+				if (usb_mode > 0) {
+					usb_run_klog = (const char *)loader_ctx[CTX_LOG_PA];
+					usb_run_klog_len = loader_ctx[CTX_LOG_LEN];
+				}
 				write_logs((const char *)loader_ctx[CTX_LOG_PA], loader_ctx[CTX_LOG_LEN]);
+				if (lend_usb) {
+					screen_quiet = 0;
+					print("usb: kernel core still active; fastboot requires a reset\n");
+					reboot();
+				}
 				return 1;
 			} else if (status != 0) {
 				/* the kernel was told it would be on that core (return path, device tree): no second try */
@@ -3671,6 +3854,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 					print("core %x was started but never arrived\n", kernel_mpidr);
 				} else {
 					print("core %x did not start: PSCI error %d\n", kernel_mpidr, (uint64_t)-status);
+				}
+				if (status < 0) {
+					usb_take_back();
+				} else if (lend_usb) {
+					screen_quiet = 0;
+					print("usb: kernel core start is unresolved; fastboot requires a reset\n");
+					reboot();
 				}
 				set_result("no-such-core", (uint64_t)(status < 0 ? -status : status), 0);
 				write_logs(NULL, 0);
@@ -3684,6 +3874,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* --- the kernel came back ------------------------------------------- */
 	screen_quiet = screen_quiet_before_run;
 	wdt_set_ms(WDT_BITE_MS);
+	usb_take_back();
 	hc_take_back("the kernel came back");   /* before anything here touches the storage */
 	if (hc_known) {
 		flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
@@ -3750,6 +3941,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			set_result("returned", klog_len, 0);
 		}
 	}
+	if (usb_mode > 0) {
+		usb_run_klog = klog;
+		usb_run_klog_len = klog_len;
+	}
 	write_logs(klog, klog_len);
 	return 1;
 }
@@ -3772,7 +3967,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 static usb_device_protocol *USB;
 static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download that follows */
 static uint8_t *usb_rx_buf, *usb_tx_buf;
-static int usb_connected;
+static int usb_connected, usb_lent;
+static int usb_rx_queued; /* one OUT transfer for the next command */
 
 static const uint8_t usb_dev_desc[18] = { 18, 1, 0x10, 0x02, 0, 0, 0, 64, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
 static const uint8_t usb_ss_dev_desc[18] = { 18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
@@ -3837,15 +4033,58 @@ usb_start(void)
 	efi_status s = USB->start_ex(&set);
 	if (EFI_ERROR(s)) {
 		print("usb: start failed %x\n", s);
+		USB = NULL;
 		return 0;
 	}
-	if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf)) ||
-	    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf))) {
+	/* As on alioth, the transfer allocations survive a stop and restart of the link. */
+	if ((usb_rx_buf == NULL && EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf))) ||
+	    (usb_tx_buf == NULL && EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf)))) {
+		if (usb_rx_buf != NULL) {
+			USB->free_transfer_buffer(usb_rx_buf);
+			usb_rx_buf = NULL;
+		}
+		(void)USB->stop();
+		USB = NULL;
 		print("usb: no transfer buffers\n");
 		return 0;
 	}
 	print("usb: started\n");
 	return 1;
+}
+
+/* The run acknowledgement has completed. UEFI owns the transfers until Stop succeeds. */
+static int
+usb_lend(void)
+{
+	if (USB == NULL || usb_lent) {
+		print("usb: no active UEFI fastboot link to lend\n");
+		return 0;
+	}
+	efi_status status = USB->stop();
+	if (EFI_ERROR(status)) {
+		print("usb: UEFI Stop failed (%x); kernel not started\n", status);
+		return 0;
+	}
+	usb_connected = usb_rx_queued = 0;
+	usb_lent = 1;
+	print("usb: lent to XNU (usbfree=1); live fastboot log polling paused\n");
+	return 1;
+}
+
+static void
+usb_take_back(void)
+{
+	if (!usb_lent) {
+		return;
+	}
+	usb_connected = usb_rx_queued = 0;
+	if (!usb_start()) {
+		screen_quiet = 0;
+		print("usb: UEFI fastboot restart failed; fastboot requires a reset\n");
+		reboot();
+	}
+	usb_lent = 0;
+	print("usb: UEFI fastboot restarted after the kernel returned\n");
 }
 
 /*
@@ -3894,8 +4133,6 @@ usb_wait(uint8_t endpoint)
 		}
 	}
 }
-
-static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
 
 static int64_t
 usb_rx(uint8_t *buf, uint64_t len)
@@ -3954,6 +4191,19 @@ starts_with(const char *s, const char *prefix)
 	return 1;
 }
 
+/* oosexgang/hakios-xnu-kernel 36c13e9e: advertise the same limit the next transfer uses. */
+static uint64_t
+download_limit(int to_ramdisk)
+{
+	if (!to_ramdisk) {
+		return PANIC_LOG_BASE - PAYLOAD_BASE;
+	}
+	const uint64_t reserved = RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE;
+	uint64_t room = win_size > reserved ? win_size - reserved : 0;
+
+	return room > UINT32_MAX ? UINT32_MAX : room;
+}
+
 /*
  * One command from the host. While a kernel runs on another core (running_live) only what does
  * not disturb it: questions, the screen, the log so far, and "oem stop".
@@ -3982,7 +4232,13 @@ fb_command(char *cmd)
 			} else if (str_eq(var, "version")) {
 				fb_reply("OKAY", "0.5");
 			} else if (str_eq(var, "max-download-size")) {
-				fb_reply("OKAY", download_to_ramdisk ? "0xffffffff" : "0x03f00000");
+				char size[] = "0x00000000";
+				uint64_t limit = busy ? 0 : download_limit(download_to_ramdisk);
+
+				for (unsigned i = 0; i < 8; i++) {
+					size[2 + i] = "0123456789abcdef"[(limit >> (28 - 4 * i)) & 0xf];
+				}
+				fb_reply("OKAY", size);
 			} else if (str_eq(var, "result")) {
 				fb_reply("OKAY", last_result);
 			} else if (str_eq(var, "screen") && SCREEN.base != 0) {
@@ -4016,17 +4272,12 @@ fb_command(char *cmd)
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "download:")) {
 			uint64_t total = parse_number(cmd + 9, 16), got = 0;
-			uint64_t limit = PAYLOAD_MAX_SIZE - 0x100000;
+			uint64_t limit = download_limit(download_to_ramdisk);
 			uint8_t *dest = (uint8_t *)PAYLOAD_BASE;
 			int to_ramdisk = download_to_ramdisk;
 
 			download_to_ramdisk = 0;
 			if (to_ramdisk) {
-				limit = win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE;
-				/* the answer to "download:" carries the size in 32 bits: a larger one would be answered as another size */
-				if (limit > 0xffffffffULL) {
-					limit = 0xffffffffULL;
-				}
 				dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
 				resident_rd_size = 0;
 			}
@@ -4143,6 +4394,8 @@ fb_command(char *cmd)
 			set_result("running", cp, 0);
 			fb_reply("OKAY", "");
 			log_len = 0;
+			usb_run_klog = NULL;
+			usb_run_klog_len = 0;
 			print("== XNULOADER run (usb) ==\n");
 			if (!run_kernel(have_cp, cp)) {
 				set_result("not-started", 0, 0);
@@ -4160,7 +4413,7 @@ fb_command(char *cmd)
 			if (busy && running_live != NULL) {
 				compose_live_log(running_live, running_slide);
 			} else {
-				compose_logs(NULL, 0);
+				compose_logs(usb_run_klog, usb_run_klog_len);
 			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem reboot-bootloader") || starts_with(cmd, "reboot-bootloader")) {
@@ -4199,8 +4452,8 @@ usb_poll_command(void)
 	usb_device_event_data data;
 	char cmd[128];
 
-	if (USB == NULL) {
-		return;         /* this run was not started over USB */
+	if (USB == NULL || usb_lent) {
+		return;
 	}
 	if (!usb_rx_queued && usb_connected && !EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_rx_buf))) {
 		usb_rx_queued = 1;
@@ -4542,10 +4795,23 @@ efi_main(efi_handle image, efi_system_table *st)
 	install_exception_hook();
 	wdt_arm();
 
-	int have_payload = parse_payload(&pi, 0);
-	if (have_payload && pi.usb_mode && usb_start()) {
+	/* oosexgang/hakios-xnu-kernel 7b791312: allow recovery when no bootable payload arrived. */
+	int have_payload = parse_payload(&pi, 0) && pi.kernel != NULL;
+	if (!have_payload) {
+		print("no bootable XNUP payload; entering USB recovery\n");
+	}
+	if ((!have_payload || pi.usb_mode) && usb_start()) {
 		flush_log();
 		usb_command_loop();
+	}
+
+	if (!have_payload) {
+		print("USB recovery unavailable; holding in loader\n");
+		flush_log();
+		for (;;) {
+			wdt_pet();
+			BS->stall(100000);
+		}
 	}
 
 	/* One-shot mode: run the kernel that came with the image, then reset. */
