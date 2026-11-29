@@ -929,6 +929,20 @@ asker_thread(void *argument)
 	return NULL;
 }
 
+struct waiter {
+	struct qmi_txn *txn;
+	int result;
+};
+
+static void *
+waiter_thread(void *argument)
+{
+	struct waiter *waiter = argument;
+
+	waiter->result = hakios_qmi_txn_wait_ms(waiter->txn, 3000);
+	return NULL;
+}
+
 static void
 test_helpers(void)
 {
@@ -981,6 +995,22 @@ test_helpers(void)
 	result = hakios_qmi_txn_wait_ms(&txn, 1000);
 	check(result == 21 && answer.resp.result == 0 && answer.twice_valid == 1 && answer.twice == 42, "the reply does not arrive (%d, %u)", result,
 	    answer.twice);
+
+	/* The same transaction number can be in use by another message or another peer. */
+	id = qmi_txn_init(&qmi, &txn, answer_ei, &answer);
+	router.peer = NULL;
+	check(id >= 0 && qmi_send_request(&qmi, NULL, &txn, MESSAGE_ASK, 16, ask_ei, &ask) == 0,
+	    "the request is not sent");
+	n = plain_reply(reply, router.last, 1, QMI_ERR_INTERNAL_V01);
+	reply[3] = MESSAGE_NEWS;
+	deliver(reply, n);
+	reply[3] = MESSAGE_ASK;
+	router.receive(router.context, SERVER_NODE, SERVER_PORT + 1, reply, n);
+	check(answer.resp.result == 0, "an unrelated reply changed the pending answer");
+	n = plain_reply(reply, router.last, 0, 0);
+	deliver(reply, n);
+	check(hakios_qmi_txn_wait_ms(&txn, 1000) == 14 && answer.resp.result == 0,
+	    "unrelated replies prevented the matching response from completing");
 
 	/* ... and from the router's own thread, 50 ms later, while the caller waits */
 	router.peer = NULL;
@@ -1122,8 +1152,21 @@ test_helpers(void)
 	seen.answer = 0;
 	router.server(router.context, true, 0x45, 1, 3, SERVER_NODE, SERVER_PORT);      /* (one left behind for release to free) */
 
+	{
+		struct waiter waiter = { .txn = &txn };
+		pthread_t thread;
+
+		check(qmi_txn_init(&qmi, &txn, answer_ei, &answer) >= 0 &&
+		    qmi_send_request(&qmi, NULL, &txn, MESSAGE_ASK, 16, ask_ei, &ask) == 0,
+		    "no request available to cancel on release");
+		pthread_create(&thread, NULL, waiter_thread, &waiter);
+		usleep(30000);
+		qmi_handle_release(&qmi);
+		pthread_join(thread, NULL);
+		check(waiter.result == -ENETRESET, "release returns %d to a pending waiter", waiter.result);
+	}
 	qmi_handle_release(&qmi);
-	check(router.closed == 1 && !router.open && qmi.sock == NULL, "release does not close the port");
+	check(router.closed == 1 && !router.open && qmi.sock == NULL, "release must close the port once");
 	hakios_qmi_set_transport(NULL);
 }
 

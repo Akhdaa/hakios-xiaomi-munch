@@ -84,6 +84,9 @@ int main(void)
     assert(requests == 2);
     received(callback_context, 7, 9, registered, sizeof(registered));
     received(callback_context, 7, 9, lte_signal, sizeof(lte_signal));
+    assert(client.answers == 2);
+    received(callback_context, 7, 9, registered, sizeof(registered));
+    assert(client.answers == 2);  /* the first request has already been answered */
     assert(client.state.registered && client.state.bars == 4 && updates == 2);
     received(callback_context, 8, 9, disconnected, sizeof(disconnected));
     assert(client.state.registered && updates == 2);

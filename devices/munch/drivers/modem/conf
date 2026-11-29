@@ -2,4 +2,6 @@
 
 driver MUNCH_MODEM
 	file    bsd/dev/hakios.munch_modem.c
+	file    bsd/dev/hakios.munch_x55.c
+	requires CELL
 	help    the POCO F4's Snapdragon X55 on PCIe 2 over MHI (munch_modem=1: a look at its GPIOs, power and link)
