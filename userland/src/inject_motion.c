@@ -11,6 +11,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <math.h>
@@ -656,11 +657,11 @@ msg_retain(id o)
  * last reading, and whether it is a new one since `*sequence`.
  */
 static struct stream_state {
-	const char *name, *lease;
+	const char *name, *sample, *lease;
 	uint64_t leased;
-} stream_rotv = { "kern.hakios.rotv", "kern.hakios.rotv_lease", 0 },
-  stream_accel = { "kern.hakios.accel", "kern.hakios.accel_lease", 0 },
-  stream_gyro = { "kern.hakios.gyro", "kern.hakios.gyro_lease", 0 };
+} stream_rotv = { "kern.hakios.rotv", "kern.hakios.rotv_sample", "kern.hakios.rotv_lease", 0 },
+  stream_accel = { "kern.hakios.accel", "kern.hakios.accel_sample", "kern.hakios.accel_lease", 0 },
+  stream_gyro = { "kern.hakios.gyro", "kern.hakios.gyro_sample", "kern.hakios.gyro_lease", 0 };
 
 static bool
 read_stream(struct stream_state *s, struct hakios_rotv *r, uint32_t *sequence)
@@ -674,7 +675,17 @@ read_stream(struct stream_state *s, struct hakios_rotv *r, uint32_t *sequence)
 		sysctlbyname(s->lease, NULL, NULL, &one, sizeof(one));
 		s->leased = now;
 	}
-	if (sysctlbyname(s->name, r, &length, NULL, 0) != 0 || r->count < 3) {
+	if (sysctlbyname(s->sample, r, &length, NULL, 0) != 0) {
+		if (errno != ENOENT) {
+			return false;
+		}
+		length = sizeof(*r);
+		if (sysctlbyname(s->name, r, &length, NULL, 0) != 0) {
+			return false;
+		}
+		r->timestamp = 0; /* The legacy field does not carry AP receipt time. */
+	}
+	if (length != sizeof(*r) || r->count < 3) {
 		return false;
 	}
 	if (sequence != NULL) {
@@ -684,6 +695,17 @@ read_stream(struct stream_state *s, struct hakios_rotv *r, uint32_t *sequence)
 		*sequence = r->sequence;
 	}
 	return true;
+}
+
+static double
+motion_sample_seconds(const struct hakios_rotv *r)
+{
+	mach_timebase_info_data_t base;
+
+	if (r->timestamp != 0 && mach_timebase_info(&base) == 0 && base.denom != 0) {
+		return (double)r->timestamp * base.numer / base.denom / 1e9;
+	}
+	return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
 }
 
 /* the first three floats of a reading, as doubles */
@@ -721,7 +743,7 @@ make_motion(const struct hakios_rotv *r)
 	}
 	d[D_ACCURACY] = r->status >= 3 ? 2 : r->status == 2 ? 1 : r->status == 1 ? 0 : -1;
 	d[D_HEADING] = isnan(heading) ? -1 : heading;
-	d[D_TIME] = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+	d[D_TIME] = motion_sample_seconds(r);
 	/* the rotation rate is the gyroscope's; the user's acceleration what the accelerometer has beyond gravity (in g:
 	 * iOS's is minus Android's over g, touchHLE's reading of it) */
 	if (read_stream(&stream_gyro, &gyr, NULL)) {
@@ -758,7 +780,7 @@ make_vector_data(int kind, const struct hakios_rotv *r)
 	if (kind == FEED_ACCEL) {
 		v[0] /= -STANDARD_GRAVITY, v[1] /= -STANDARD_GRAVITY, v[2] /= -STANDARD_GRAVITY;
 	}
-	v[3] = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+	v[3] = motion_sample_seconds(r);
 	if (shown[kind]++ < 3) {
 		say("motion: %s (%.3f %.3f %.3f)\n", feed_name[kind], v[0], v[1], v[2]);
 	}

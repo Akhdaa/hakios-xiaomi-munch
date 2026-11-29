@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/com.hakios.apps.plist), MIT. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Register apps supplied under /redwood/apps, then serve requests from the IPA Installer spool.
+	     LaunchServices discovers IPA Installer itself under /Applications. -->
+	<key>Label</key>
+	<string>com.hakios.apps</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/ipainstall</string>
+		<string>-d</string>
+		<string>/redwood/apps</string>
+		<string>/private/var/mobile/Library/HakiosInstall</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

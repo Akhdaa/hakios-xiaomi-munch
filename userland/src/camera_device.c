@@ -1,4 +1,7 @@
 /*
+ * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/camera_device.c), MIT.
+ * Copyright (c) 2025-2026 the HakiOS authors
+ *
  * The phone's cameras as Darwin's capture stack wants them: a FigCaptureDevice with two FigCaptureStreams,
  * the wide camera as the back camera and the front one as the front camera, made for mediaserverd's
  * BWFigCaptureDeviceVendor in place of the device Apple's H10ISP.mediacapture makes of the iPhone's ISP
@@ -45,6 +48,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include "camera_isp.h"
 
@@ -828,6 +834,71 @@ torch_set(struct stream *s, CFTypeRef value)
 
 /* ---- the frames ------------------------------------------------------------------------------------- */
 
+/* cam_pieces=N splits a frame into 1..64 jobs (8 by default), from xiongnemo/hakios-alioth. */
+static uint32_t render_pieces = 8;
+/* cam_stats=N samples every Nth Bayer cell along each axis (1..32, default 4). */
+static uint32_t stats_step = 4;
+/* cam_gather=1 processes only preview cells selected for output. Mode 2 also handles narrower previews. */
+static uint32_t preview_gather;
+/* cam_rgb=1  Enable the RGB run renderer and the live preview and QoS comparisons. */
+static bool preview_rgb_runs;
+/* cam_af_sample=1  Measure settled focus every third frame and skip locked focus. */
+static bool af_sample;
+/* cam_profile=1  Report per-stage timing for camera frames. */
+static bool camera_profile;
+static char camera_args[4096];
+static pthread_once_t render_options_once = PTHREAD_ONCE_INIT;
+
+static unsigned long
+boot_arg(const char *name)
+{
+	size_t length = strlen(name);
+
+	for (char *p = strstr(camera_args, name); p != NULL; p = strstr(p + 1, name)) {
+		if ((p == camera_args || p[-1] == ' ') && p[length] == '=') {
+			char *end;
+			unsigned long count = strtoul(p + length + 1, &end, 10);
+
+			return (*end == '\0' || *end == ' ') ? count : 0;
+		}
+	}
+	return 0;
+}
+
+static void
+render_options(void)
+{
+	size_t len = sizeof(camera_args) - 1;
+
+	if (sysctlbyname("kern.bootargs", camera_args, &len, NULL, 0) != 0) {
+		return;
+	}
+	unsigned long pieces = boot_arg("cam_pieces"), step = boot_arg("cam_stats");
+	unsigned long gather = boot_arg("cam_gather");
+
+	if (pieces >= 1 && pieces <= 64) {
+		render_pieces = (uint32_t)pieces;
+	}
+	if (step >= 1 && step <= 32) {
+		stats_step = (uint32_t)step;
+	}
+	if (gather <= 2) {
+		preview_gather = (uint32_t)gather;
+	}
+	preview_rgb_runs = boot_arg("cam_rgb") == 1;
+	af_sample = boot_arg("cam_af_sample") == 1;
+	camera_profile = boot_arg("cam_profile") == 1;
+	if (stats_step != 4) {
+		say("camera statistics sample every %u cells on each axis", stats_step);
+	}
+	if (preview_gather != 0) {
+		say("camera preview gathers selected cells%s", preview_gather == 2 ? " down to one quarter of crop width" : "");
+	}
+	if (render_pieces != 8) {
+		say("camera renders each frame in %u pieces", render_pieces);
+	}
+}
+
 struct render_job {
 	const struct isp *isp;
 	const struct hakios_camera_frame *f;
@@ -841,10 +912,13 @@ static void
 render_piece(void *context, size_t i)
 {
 	struct render_job *j = context;
-	uint32_t rows = (j->height + j->pieces - 1) / j->pieces, first = (uint32_t)i * rows, end = first + rows;
+	uint64_t pairs = j->height / 2;
+	uint32_t first = (uint32_t)(2 * (pairs * i / j->pieces));
+	uint32_t end = i + 1 == j->pieces ? j->height : (uint32_t)(2 * (pairs * (i + 1) / j->pieces));
 
-	first &= ~1u;
-	end = i + 1 == j->pieces ? j->height : end & ~1u;
+	if (first == end) {
+		return;
+	}
 	if (j->format == PF_BGRA) {
 		isp_render_bgra(j->isp, j->f, j->raw, CVPixelBufferGetBaseAddress(j->pb), CVPixelBufferGetBytesPerRow(j->pb), j->width,
 		    j->height, first, end);
@@ -977,7 +1051,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 
 static void
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata)
+    CFDictionaryRef metadata, qos_class_t render_qos)
 {
 	CVPixelBufferRef pb = output_buffer(out);
 	uint32_t pf, width, height;
@@ -1000,10 +1074,11 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	}
 	CVPixelBufferLockBaseAddress(pb, 0);
 
-	struct render_job job = { isp, f, raw, pb, pf, width, height, 8, strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
+	struct render_job job = { isp, f, raw, pb, pf, width, height, render_pieces,
+		strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
 	uint64_t began = mach_absolute_time();
 
-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job, render_piece);
+	dispatch_apply_f(job.pieces, dispatch_get_global_queue(render_qos, 0), &job, render_piece);
 	if (job.still) {
 		static mach_timebase_info_data_t tb;
 
@@ -1134,6 +1209,9 @@ struct af {
 	bool            sweep;          /* ... and the whole travel measured */
 	float           sum_sharpness, sum_level;
 	unsigned        measured;
+	unsigned        watch_skip;     /* in focus: frames since the last look */
+	bool            first;          /* the first focus after the camera opened */
+	bool            retried;        /* a flat lock was swept again */
 };
 
 static void
@@ -1180,6 +1258,23 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af_go(device, af, af->target);          /* (the next step of a longer way) */
 		return;
 	}
+	/*
+	 * Once focused, measure every third frame. Ten changed measurements replace thirty
+	 * so the refocus threshold is unchanged. A locked lens does not need measurements.
+	 */
+	if (af_sample && af->state == AF_WATCH && af->sharpness > 0) {
+		if (locked) {
+			af->unlike = 0;
+			af->watch_skip = 0;
+			af->sum_sharpness = af->sum_level = 0;
+			af->measured = 0;
+			return;
+		}
+		if (++af->watch_skip % 3 != 0) {
+			return;
+		}
+		af->watch_skip = 0;
+	}
 	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
 	af->sum_sharpness += sharpness;
 	af->sum_level += level;
@@ -1197,7 +1292,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->unlike = 0;
 			return;
 		}
-		if (af->sharpness > 0 && ++af->unlike < 30) {
+		if (af->sharpness > 0 && ++af->unlike < (af_sample ? 10u : 30u)) {
 			return;
 		}
 		af->state = AF_STEADY;
@@ -1213,9 +1308,11 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		}
 		af->last_sharpness = sharpness;
 		af->last_level = level;
-		if (af->steady < 10 && !af->now) {
+		/* (the first focus starts once the exposure has settled for three looks, not ten: it was ~10 s after opening) */
+		if (af->steady < (af->first ? 3u : 10u) && !af->now) {
 			return;
 		}
+		af->first = false;
 		af->now = false;
 		if (af->sweep) {
 			af->sweep = false;
@@ -1223,7 +1320,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->best_sharpness = -1;
 			af->worse = 0;
 			af->steps = 0;
-			af->way = af->at - af->minimum < af->maximum - af->at ? 1 : -1;
+			af->way = (int)af->at - af->minimum < af->maximum - (int)af->at ? 1 : -1;
 			af_go(device, af, af->way > 0 ? af->minimum : af->maximum);     /* (walked there a step at a time) */
 			return;
 		}
@@ -1295,7 +1392,22 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af_go(device, af, af->best);
 		return;
 	case AF_SETTLE:
+		/*
+		 * A climb that ends on a nearly flat picture (sharpness under 0.02; a good lock is 0.2-1.4) stopped on a
+		 * false peak: sweep the whole travel once instead. A plain wall stays flat, so only one retry per lock.
+		 */
+		if (sharpness < 0.02f && !af->retried) {
+			af->retried = true;
+			af->state = AF_STEADY;
+			af->steady = 0;
+			af->now = true;
+			af->sweep = true;
+			say("focus: %.3f at %u is too flat, sweeping", sharpness, af->at);
+			return;
+		}
+		af->retried = false;
 		af->state = AF_WATCH;
+		af->watch_skip = 0;
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
@@ -1325,6 +1437,43 @@ load_tuning(struct isp *isp, uint32_t sensor)
 	}
 }
 
+struct camera_timing {
+	uint64_t read, stats, focus, give, began, ended;
+	uint32_t frames, graph_frames;
+};
+
+static void
+report_timing(struct camera_timing *took, double ms, int log, const char *camera, const struct isp *isp, qos_class_t qos)
+{
+	if (took->frames >= 30) {
+		double wall = (double)(took->ended - took->began) * ms, frames = took->frames;
+		char line[512];
+		int n = snprintf(line, sizeof(line),
+		    "%s, %s preview, %s: last %u frames, %.1f fps, %u with the graph running, "
+		    "read %.2f ms, statistics %.2f ms, focus %.2f ms, pictures %.2f ms",
+		    camera, isp->plain_preview ? "scalar" : isp->rgb_runs ? "runs enabled" : "default",
+		    qos == QOS_CLASS_USER_INTERACTIVE ? "USER_INTERACTIVE" : "USER_INITIATED",
+		    took->frames, wall > 0 ? frames * 1000 / wall : 0, took->graph_frames,
+		    took->read * ms / frames, took->stats * ms / frames, took->focus * ms / frames, took->give * ms / frames);
+
+		if (n > 0 && (size_t)n < sizeof(line)) {
+			say("%s", line);
+			struct stat st;
+
+			if (log >= 0 && fstat(log, &st) == 0 &&
+			    (st.st_size < 1024 * 1024 || ftruncate(log, 0) == 0)) {
+				char entry[576];
+				int length = snprintf(entry, sizeof(entry), "[%.3f] %s\n", (double)took->ended * ms / 1000, line);
+
+				if (length > 0 && (size_t)length < sizeof(entry)) {
+					(void)write(log, entry, (size_t)length);
+				}
+			}
+		}
+	}
+	memset(took, 0, sizeof(*took));
+}
+
 static void *
 worker(void *context)
 {
@@ -1338,8 +1487,17 @@ worker(void *context)
 	uint32_t tuned_for = ~0u;
 	bool switched = false;
 	float lux = -1, cct = -1;
-	struct af af = { 0 };
+	/*
+	 * The first focus sweeps the whole travel once the picture keeps still (exposure settled): a climb from where
+	 * the kernel left the lens stopped on a false peak (sharpness near 0) and the right focus came only 20-30 s later.
+	 */
+	struct af af = { .state = AF_STEADY, .sweep = true, .first = true };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
+	struct camera_timing took = { 0 };
+	double tick_ms = 0;
+	int tmp = -1, timing_log = -1;
+	qos_class_t render_qos = QOS_CLASS_USER_INITIATED;
+	unsigned check_controls = 0;
 
 	pthread_setname_np("hakios-camera");
 	if (device < 0) {
@@ -1349,9 +1507,39 @@ worker(void *context)
 	uint64_t opened_at = mach_absolute_time();
 	struct hakios_camera_command select = { .command = HAKIOS_CAMERA_SENSOR, .a = s->camera->sensor, .b = ~0u };
 
+	pthread_once(&render_options_once, render_options);
 	/* Request the lens before the first read can start the previously selected sensor. */
 	(void)write(device, &select, sizeof(select));
 	isp_init(&isp);
+	isp.stats_step = stats_step;
+	isp.gather = preview_gather;
+	isp.rgb_runs = preview_rgb_runs;
+	if (preview_rgb_runs || camera_profile) {
+		struct statfs fs;
+
+		tmp = open("/var/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (tmp >= 0 && (fstatfs(tmp, &fs) != 0 || strcmp(fs.f_fstypename, "ramfs") != 0)) {
+			close(tmp);
+			tmp = -1;
+		}
+	}
+	if (camera_profile) {
+		mach_timebase_info_data_t tb;
+
+		mach_timebase_info(&tb);
+		tick_ms = (double)tb.numer / tb.denom / 1e6;
+		if (tmp >= 0) {
+			struct stat st;
+
+			timing_log = openat(tmp, "hakios-camera.log",
+			    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+			if (timing_log >= 0 && (fstat(timing_log, &st) != 0 || !S_ISREG(st.st_mode) ||
+			    st.st_uid != geteuid() || st.st_nlink != 1)) {
+				close(timing_log);
+				timing_log = -1;
+			}
+		}
+	}
 	while (s->running && failures < 5) {
 		ssize_t n;
 
@@ -1389,7 +1577,9 @@ worker(void *context)
 			    head.width, head.height, s->camera->name, first_ms);
 			continue;
 		}
+		uint64_t t_read = camera_profile ? mach_absolute_time() : 0;
 		n = read(device, buffer, bytes);
+		uint64_t read_ended = camera_profile ? mach_absolute_time() : 0;
 		if (n != (ssize_t)bytes) {
 			if (n < 0 && errno == EIO) {
 				say("the kernel's camera has had a fault: no more frames");
@@ -1404,6 +1594,31 @@ worker(void *context)
 		const uint8_t *raw = buffer + f->header_bytes;
 		struct hakios_camera_command c;
 
+		if (preview_rgb_runs && tmp >= 0 && check_controls++ % 30 == 0) {
+			bool plain = faccessat(tmp, "hakios-isp-old", F_OK, AT_SYMLINK_NOFOLLOW) == 0;
+			bool urgent = faccessat(tmp, "hakios-isp-urgent", F_OK, AT_SYMLINK_NOFOLLOW) == 0;
+			qos_class_t qos = urgent ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
+			bool changed = plain != isp.plain_preview || qos != render_qos;
+
+			if (changed) {
+				if (camera_profile) {
+					report_timing(&took, tick_ms, timing_log, s->camera->name, &isp, render_qos);
+				}
+				isp.plain_preview = plain;
+				render_qos = qos;
+			}
+			if (check_controls == 1 || changed) {
+				say("preview: %s, workers %s", plain ? "scalar" : "RGB runs enabled",
+				    urgent ? "USER_INTERACTIVE" : "USER_INITIATED");
+			}
+		}
+		uint64_t t_stats = camera_profile ? mach_absolute_time() : 0;
+		if (camera_profile) {
+			if (took.frames == 0) {
+				took.began = t_read;
+			}
+			took.read += read_ended - t_read;
+		}
 		isp_measure(&isp, f, raw, &st);
 		isp_awb(&isp, &st);
 		if (f->sensor != tuned_for) {
@@ -1434,7 +1649,9 @@ worker(void *context)
 			af.now = true;
 			af.sweep = true;
 		}
+		uint64_t t_focus = camera_profile ? mach_absolute_time() : 0;
 		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
+		uint64_t t_give = camera_profile ? mach_absolute_time() : 0;
 		s->frames++;
 
 		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port);
@@ -1471,21 +1688,42 @@ worker(void *context)
 			if (still && s->stills_wanted == 0) {
 				continue;
 			}
-			deliver(s, out, &isp, f, raw, metadata);
+			deliver(s, out, &isp, f, raw, metadata, render_qos);
 			if (still) {
 				s->stills_wanted--;
 				say("the photograph is given (%llu so far)", (unsigned long long)++s->stills_given);
 			}
 		}
+		if (camera_profile && s->graph_running) {
+			took.graph_frames++;
+		}
 		pthread_mutex_unlock(&s->lock);
 		if (metadata != NULL) {
 			CFRelease(metadata);
+		}
+		if (camera_profile) {
+			took.ended = mach_absolute_time();
+			took.stats += t_focus - t_stats;
+			took.focus += t_give - t_focus;
+			took.give += took.ended - t_give;
+			if (++took.frames == 300) {
+				report_timing(&took, tick_ms, timing_log, s->camera->name, &isp, render_qos);
+			}
 		}
 		if (s->frames == 1 || s->frames % 300 == 0) {
 			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; white balance R %.2f "
 			    "B %.2f, lux index %.0f, about %.0f K", f->sequence, f->exposure_lines * (double)f->line_ns / 1e6,
 			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
 		}
+	}
+	if (camera_profile) {
+		report_timing(&took, tick_ms, timing_log, s->camera->name, &isp, render_qos);
+	}
+	if (timing_log >= 0) {
+		close(timing_log);
+	}
+	if (tmp >= 0) {
+		close(tmp);
 	}
 	free(buffer);
 	close(device);

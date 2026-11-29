@@ -1,4 +1,7 @@
 /*
+ * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/camera_isp.h), MIT.
+ * Copyright (c) 2025-2026 the HakiOS authors
+ *
  * What the phone's ISP would do with the cameras' RAW10 frames, done by the processor instead
  * (src/camera_isp.c): the levels of a frame, the exposure for the next ones (AE), the white balance
  * (AWB), and a picture: each 2x2 Bayer cell one pixel of colour, scaled to the size asked for, or
@@ -81,6 +84,10 @@ struct isp {
 	bool            asked;
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
+	uint32_t        stats_step;             /* cell stride for cam_stats (0: default 4) */
+	bool            rgb_runs;               /* use runs for the nearest-cell RGB fallback */
+	bool            plain_preview;          /* force scalar preview for comparison */
+	uint32_t        gather;                 /* cam_gather: full crop (0), selected cells (1), or also narrower outputs (2) */
 };
 
 void isp_init(struct isp *isp);
@@ -90,7 +97,7 @@ void isp_init(struct isp *isp);
  * the same scene at any exposure the same; and green's mean level there (level, may be NULL).
  */
 float isp_sharpness(const struct hakios_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level);
-/* the levels, from every 4th cell of every 4th pair of lines (with the processor's lens shading and white balance, if isp) */
+/* The levels, from every stats_step-th cell along each axis (with the ISP's lens shading and white balance). */
 void isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
 /* the exposure for the frames to come: true, and the command filled in, when it should change */
 bool isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c);

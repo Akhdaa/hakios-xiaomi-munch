@@ -772,6 +772,26 @@ battery_post_notifications(void)
 
 #define HAKIOS_GL "/redwood/lib/libhakios.gl.dylib"
 
+/* The Alioth app driver leaves the window server on OpenGL ES. */
+static bool
+accelerator_names_hakios(void)
+{
+	io_service_t accelerator = IOServiceGetMatchingService(0, IOServiceMatching("IOAcceleratorES"));
+	CFTypeRef name;
+	bool matches;
+
+	if (accelerator == IO_OBJECT_NULL) {
+		return false;
+	}
+	name = IORegistryEntryCreateCFProperty(accelerator, CFSTR("MetalPluginName"), kCFAllocatorDefault, 0);
+	IOObjectRelease(accelerator);
+	matches = name != NULL && CFEqual(name, CFSTR("HakiosMetal"));
+	if (name != NULL) {
+		CFRelease(name);
+	}
+	return matches;
+}
+
 /* Does the window server draw with OpenGL ES? The same question, asked the same way, as opengl_es() in inject.c. */
 static bool
 gpu_draws(void)
@@ -783,7 +803,7 @@ gpu_draws(void)
 
 	/* ... or through Metal (boot-arg metal=1 with the GPU kept: HakiosMetal.bundle, an image built with METAL_PLUGIN) */
 	if (access("/redwood/lib/HakiosMetal.bundle/HakiosMetal", R_OK) == 0 &&
-	    sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+	    accelerator_names_hakios() && sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 		for (argument = arguments; (argument = strstr(argument, "metal=")) != NULL; argument += 6) {
 			if ((argument == arguments || argument[-1] == ' ') && argument[6] != '0') {
 				gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));

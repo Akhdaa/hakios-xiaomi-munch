@@ -77,6 +77,8 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include "eagl_drawn_seed.h"
+#include "gnss_bootargs.h"
 #include "hakios.gl.h"
 
 /* ---- OpenGL ES: the types, the few names used here, the library's functions --------------------- */
@@ -352,6 +354,7 @@ static int share_surfaces = 1;          /* boot-arg glcopy=1: 0 */
  * Boot-arg glblit=0: the surface's memory, as before.
  */
 static int blit_targets = 1;
+static bool drawn_seed;
 /*
  * A frame that is handed to the display must have been drawn. The display's driver waits for
  * the GPU itself before it puts a surface on the panel, on a thread of its own, and says so in
@@ -895,16 +898,12 @@ target_to_surface(struct eagl *e, struct image *image)
 		    image->invert ? 0 : image->height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
-		if (IOSurfaceLock(surface, 0, NULL) == 0) {
-			IOSurfaceUnlock(surface, 0, NULL);
-		}
+		eagl_seed_drawn(surface, drawn_seed, 0);
 		return;
 	}
 	if (image->shared) {
 		/* whoever looks at the surface's seed is to see that it has changed */
-		if (IOSurfaceLock(surface, 0, NULL) == 0) {
-			IOSurfaceUnlock(surface, 0, NULL);
-		}
+		eagl_seed_drawn(surface, drawn_seed, 0);
 		return;
 	}
 	if (e->reader == 0) {
@@ -4308,6 +4307,8 @@ display_waits(void)
 	return waits;
 }
 
+void ca_probe_start(const char *arguments, void (*printer)(const char *format, ...));
+
 __attribute__((constructor)) static void
 install(void)
 {
@@ -4332,6 +4333,7 @@ install(void)
 
 	/* the kernel's boot-args are where a run is told things */
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		drawn_seed = boot_arg_number(arguments, "gl_drawn_seed=") == 1;
 		if ((argument = strstr(arguments, "gltrace=")) != NULL) {
 			trace_last = trace_first = (unsigned)strtoul(argument + 8, (char **)&argument, 10);
 			if (*argument == '-') {
@@ -4415,6 +4417,7 @@ install(void)
 				shown_zoom = shown_zoom < 1 ? 1 : shown_zoom;
 			}
 		}
+		ca_probe_start(arguments, say);
 		share_surfaces = strstr(arguments, "glcopy=1") == NULL;
 		blit_targets = strstr(arguments, "glblit=0") == NULL;
 		sync_frames = strstr(arguments, "glsync=0") == NULL;

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) 2025-2026 the HakiOS authors
+# Ported from xiongnemo/hakios-alioth bcd1819 (devices/redmi-k40/overlays/userland/mkjobs.py), MIT.
+# Ported from xiongnemo/hakios-alioth 695def7 (devices/redmi-k40/overlays/userland/mkjobs.py), MIT.
 """Copy stock Darwin launchd job definitions into the small image, adjusted for the bring-up.
 
 usage: mkjobs.py [--rest] [--root-volume LISTING] DARWIN_ROOTFS DEST_DIR label...
@@ -222,7 +225,9 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
         # these start, crash and are asked for again, over and over. (aggregated, which was among them, is where
         # Darwin userland 16 keeps its power log -- com.apple.powerlog.plxpclogger.xpc and the rest -- that Settings > Battery
         # waits for; it now runs through a session.)
-        'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd', 'avconferenced')
+        'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd', 'avconferenced',
+        # The engagement daemon retries unavailable services during idle.
+        'com.apple.amsengagementd')
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
@@ -273,9 +278,20 @@ for label in labels:
     job.pop('_LimitLoadToDeviceTree', None)
     if 'all' in oslog or label in oslog:
         job.setdefault('EnvironmentVariables', {})['OS_ACTIVITY_DT_MODE'] = 'YES'
+    program = job.get('Program') or job['ProgramArguments'][0]
+    if os.environ.get('USB_IPHONE') == '1' and label == 'com.apple.mobile.lockdown':
+        # Launch the original daemon only for usb=3, retaining launchd's socket check-in.
+        job.pop('Program', None)
+        job['ProgramArguments'] = ['/redwood/bin/usbmux', '--lockdownd']
+        sockets = job['Sockets']
+        sockets.pop('MyIPv6Socket', None)
+        sockets['MyIPv4Socket']['SockNodeName'] = '127.0.0.1'
+        job.pop('StandardErrorPath', None)  # Keep Apple's detailed pairing messages out of the loader log.
+        job.get('EnvironmentVariables', {}).pop('OS_ACTIVITY_DT_MODE', None)
     with open(f'{dest}/{label}.plist', 'wb') as f:
         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
-    program = job.get('Program') or job['ProgramArguments'][0]
+    # launchd refuses job files with group or world write permission.
+    os.chmod(f'{dest}/{label}.plist', 0o644)
     missing = '' if present(program) else ('   (NOT on the Darwin volume!)' if root_volume
                                            else '   (NOT in the system image!)')
     print(f'  job {label}: {program}{missing}')
@@ -302,5 +318,6 @@ if rest:
             job.setdefault('EnvironmentVariables', {})['OS_ACTIVITY_DT_MODE'] = 'YES'
         with open(f'{dest}/{name}', 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+        os.chmod(f'{dest}/{name}', 0o644)
         count += 1
     print(f'  ... and {count} more jobs, started on demand only')

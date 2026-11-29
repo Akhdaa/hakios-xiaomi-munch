@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/com.hakios.gnss.plist), MIT.
+	     Copyright (c) 2025-2026 the HakiOS authors. -->
+	<key>Label</key>
+	<string>com.hakios.gnss</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/redwood/bin/gnss_feed</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

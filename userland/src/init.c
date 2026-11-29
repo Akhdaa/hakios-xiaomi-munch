@@ -102,6 +102,22 @@ bind_dir(const char *from, const char *to)
 	return ok;
 }
 
+static void
+mount_ram_bt_audio(void)
+{
+	const char *system_hal = "/System/Library/Audio/Plug-Ins/HAL";
+	/* munch_bt_audio=1  Exposes the staged Bluetooth HAL to CoreAudio on RAM boots. */
+	const char *enabled = boot_arg("munch_bt_audio");
+	struct stat bundle;
+
+	if (enabled != NULL && strcmp(enabled, "1") == 0) {
+		check(stat(in_image("/munch-bt-hal/BTAudioHALPlugin.driver/Info.plist"), &bundle) == 0 &&
+		    bind_dir(in_image("/munch-bt-hal"), system_hal), "the speaker and Bluetooth audio plug-ins");
+	} else if (stat(in_image("/hal/BTAudioHALPlugin.driver/Info.plist"), &bundle) == 0) {
+		check(bind_dir(in_image("/hal"), system_hal), "the speaker and Bluetooth audio plug-ins");
+	}
+}
+
 /* An empty directory that is not on the volume, for a mount point (sysctl kern.apfs_synthetic). */
 static int
 synthetic_dir(const char *path)
@@ -1477,8 +1493,22 @@ configure_inject(void)
 		return;
 	}
 	conf[n] = 0;
+	static const char injector[] = "/redwood/lib/libhakios.appgl-inject.dylib";
+	static const char bridge[] = "/redwood/lib/libhakios.appgl-bridge.dylib";
+	const size_t length = sizeof(injector) - 1;
+	/* appgl_media=1  Enable the Core Image and Core Video bridges for eligible apps. */
+	const char *appgl_media = boot_arg("appgl_media");
+	struct stat st;
+	int use_bridge = appgl_media != NULL && strcmp(appgl_media, "1") == 0 &&
+	    stat(in_image("/lib/libhakios.appgl-bridge.dylib"), &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG;
+
+	_Static_assert(sizeof(injector) == sizeof(bridge), "inject.conf substitutions must fit in place");
 	/* one "LIBRARY NAME..." per line in the file; the kernel wants them separated by ";" */
 	for (long i = 0; i < n; i++) {
+		if (use_bridge && (i == 0 || conf[i - 1] == ';') && (size_t)(n - i) > length &&
+		    conf[i + length] == ' ' && memcmp(conf + i, injector, length) == 0) {
+			memcpy(conf + i, bridge, length);
+		}
 		if (conf[i] == '\n') {
 			conf[i] = ';';
 		}
@@ -1544,13 +1574,11 @@ main(int argc, char **argv, char **envp)
 	printf("\n=== init: process %d, started as %s ===\n", getpid(), argc > 0 ? argv[0] : "?");
 	{
 		const char *dev = boot_arg("root_apfs");
-		struct stat bt_audio;
 
 		if (dev != NULL) {
 			flash_root(dev);
-		} else if (stat(in_image("/hal/BTAudioHALPlugin.driver/Info.plist"), &bt_audio) == 0) {
-			check(bind_dir(in_image("/hal"), "/System/Library/Audio/Plug-Ins/HAL"),
-			    "the speaker and Bluetooth audio plug-ins");
+		} else {
+			mount_ram_bt_audio();
 		}
 	}
 

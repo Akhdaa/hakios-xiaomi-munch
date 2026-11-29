@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/loc_enable.entitlements), MIT.
+	     Copyright (c) 2025-2026 the HakiOS authors. -->
+	<key>com.apple.locationd.authorizeapplications</key>
+	<true/>
+	<key>com.apple.locationd.bigswitch</key>
+	<true/>
+	<key>com.apple.locationd.status</key>
+	<true/>
+</dict>
+</plist>

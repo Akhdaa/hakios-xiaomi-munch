@@ -8,6 +8,13 @@
 #                    on /redwood. Rebuilt every time.
 #                      RC=<file>    etc/rc: rc.launchd (default) hands process 1 to the Darwin launchd
 #                                   after init's checks; rc.darwin runs a few Darwin programs and halts
+#                      GNSS=1        stage the X55 GNSS feeder, Location Services helper and locationd job
+#                      WIFI_AUTOJOIN=1 build the opt-in saved-network association helper
+#                      WEATHER=1    build the opt-in local WeatherDaemon adapter
+#                      MUNCH_VOICE=1 stage the CallKit telephony provider (requires TELEPHONY=1)
+#                      MUNCH_SMS=1   stage the imagent SMS bridge (requires TELEPHONY=1)
+#                      MUNCH_TEL_OLD=1 register the legacy service for tel_old=1 on RAM boots
+#                      TELEPHONY=1   build the X55 CoreTelephony replacement and stage its launch job
 #                      JOBS="..."   labels of the stock Darwin launchd jobs to load (default: DARWIN_JOBS)
 #                      REST=1       ... and the rest of them, started only when asked for (see mkjobs.py)
 #                      WIFID=0      without wifid, Darwin's Wi-Fi daemon, which is in by default (see below)
@@ -45,6 +52,7 @@
 #                                   OpenGL ES renderer, by that GPU (boot-arg gpu=1); anywhere else -- QEMU,
 #                                   no boot-arg, no firmware in ../fw-gpu -- the library is not even loaded
 #                                   and nothing changes (src/inject.c, opengl_es()).
+#                                   GL=1 also includes Mesa EAGL for installed apps (appgl, appgl_lazy).
 #                                   GL=test: only the library and bin/gl_test (a triangle, src/gl_test.c;
 #                                   RC_JOBS=rc.jobs.gltest runs it); the window server stays as it is.
 #                      TURNIP=1     with Turnip, Mesa's Vulkan driver for the Adreno (tools/mk-turnip.sh), as
@@ -57,6 +65,8 @@
 #                                   kernel's adsp_step=N, drivers/audio/hakios.adsp.c, which runs before the root is
 #                                   mounted). Not beside GL=1: the two do not fit the 64 MB the loader takes with
 #                                   the kernel. adsp=1 needs none of it: the system image has the firmware in /fw.
+#                      USB_IPHONE=1 build USB serial and iPhone pairing support for RAM boots.
+#                      MUNCH_BT_AUDIO=1  stage the stock Bluetooth HAL for munch_bt_audio=1 in RAM boots.
 #                      MODEM=1      stage checked local MPSS firmware from ../fw-modem in system.apfs /fw.
 #                                   This does not start the modem; the XNU MPSS driver is still required.
 #   system.apfs      the system image, the root filesystem (the resident RAM disk, /dev/md0), an
@@ -77,6 +87,7 @@
 #   PREBUILT=1       do not compile anything: take our programs from ../prebuilt/userland (this is also
 #                    what happens when the cross toolchain is not set up, see ../xnu-deps/setup.sh);
 #                    the images are then made of them and of the Darwin files alone (python3)
+#   METAL_SEED=1   include a host-generated AIR translation seed in a Munch METAL=1 RAM build.
 #   CHECK=1          check every image (every container) as it is made: apfsck has to find it clean and
 #                    the kernel's apfs_lib has to read every volume back as the directory it was made of
 #                    (../tools/apfs/check-image.sh; the system image takes a few minutes more)
@@ -124,6 +135,9 @@ DARWIN_JOBS=${JOBS-"
 # (Count a QEMU run log with its duplicate lines removed: run-darwin.sh prints launchd's log twice.)
 # WIFID=0 leaves it out.
 [ "${WIFID-1}" != 0 ] && DARWIN_JOBS="$DARWIN_JOBS com.apple.wifid"
+if [ "${GNSS:-0}" = 1 ] && [[ " $DARWIN_JOBS " != *[[:space:]]com.apple.locationd[[:space:]]* ]]; then
+	DARWIN_JOBS="$DARWIN_JOBS com.apple.locationd"
+fi
 # The POCO F4's Bluetooth (the kernel's munch_bt=4: the QCA6390 over UART, an H4 transport for iOS): Darwin's own
 # bluetoothd and BlueTool, with libhakios.bt (src/munch_bluetooth.c) inside them, as tools/munch-bt-test-image.sh made it
 # for its test images. In when the firmware is there (../fw-bluetooth); BT=0 leaves it out.
@@ -141,15 +155,52 @@ SILEO_BIN="chmod cp mkdir mv rm"
 # (libhakios.tweaks is the tweak loader of the package manager's prefix, src/inject_tweaks.c: in
 # SpringBoard the library above opens it, here it is named for the programs that have no library of
 # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
+# The device the image is for: the configuration's, or HAKIOS_DEVICE (a kit has no .config).
+is_munch() { [ "${HAKIOS_DEVICE:-}" = munch ] || grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; }
+INJECT_SET=${INJECT+x}
 INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libhakios.sb.dylib SpringBoard
 /redwood/lib/libhakios.media.dylib mediaserverd
 /redwood/lib/libhakios.app.dylib Sileo
 /redwood/lib/libhakios.tweaks.dylib Preferences
-/redwood/lib/libhakios.motion.dylib SystemCheck Compass${BT_INJECT:-}"}
+/redwood/lib/libhakios.motion.dylib SystemCheck Compass
+/redwood/lib/libhakios.at.dylib assistivetouchd${BT_INJECT:-}"}
+if [ -z "$INJECT_SET" ] && is_munch; then
+	INJECT="$INJECT
+/redwood/lib/libhakios.notify.dylib *.app *.appex"
+fi
+if [ -z "$INJECT_SET" ] && [ -z "$FLASHBOOT" ]; then
+	INJECT="$INJECT
+/redwood/lib/libhakios.pb.dylib PosterBoard
+/redwood/lib/libhakios.search.dylib searchd"
+fi
 mkdir -p obj
 
+USB_IPHONE=${USB_IPHONE:-0}
+if [ "$USB_IPHONE" = 1 ]; then
+	if [ -n "$FLASHBOOT" ] || [ ! -d "$DARWIN/rootfs/usr/lib" ] ||
+	    [ ! -x "$DARWIN/rootfs/usr/libexec/lockdownd" ] ||
+	    [ ! -x "$DARWIN/rootfs/usr/libexec/remotepairingdeviced" ] ||
+	    [ ! -x "$DARWIN/rootfs/usr/libexec/afcd" ]; then
+		echo "build.sh: USB_IPHONE=1 requires the Darwin RAM system with lockdownd, remotepairingdeviced and afcd" >&2
+		exit 1
+	fi
+	DARWIN_JOBS="$DARWIN_JOBS com.apple.mobile.lockdown com.apple.dt.remotepairingdeviced com.apple.afcd"
+fi
+
 if [ -z "$PREBUILT" ] && ! command -v ld64 >/dev/null; then PREBUILT=1; fi
+if [ -z "${METAL+x}" ] && [ -z "$PREBUILT" ] && [ "$GL" = 1 ] && [ "$REST" = 1 ] &&
+	grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; then
+	METAL=1
+fi
+if [ "${METAL:-0}" = 1 ] && [ -z "$INJECT_SET" ]; then
+	INJECT="$INJECT
+/redwood/lib/libhakios.alioth-app.dylib *.app"
+fi
+if [ "$GL" = 1 ] && [ -z "$INJECT_SET" ]; then
+	INJECT="$INJECT
+/redwood/lib/libhakios.appgl-inject.dylib *.app *.appex"
+fi
 if [ -n "$PREBUILT" ]; then
 	echo "build.sh: not compiling, using the programs in prebuilt/userland"
 	for f in ../prebuilt/userland/*; do
@@ -168,16 +219,74 @@ else
 	done
 fi
 
+if [ -z "$INJECT_SET" ] && is_munch; then
+	INJECT="$INJECT
+/redwood/lib/libhakios.ui.dylib *.app *.appex"
+fi
+
+if [ "${WEATHER:-0}" = 1 ] && [ -z "$INJECT_SET" ]; then
+	INJECT="$INJECT
+/redwood/lib/libhakios.weather.dylib Weather WeatherWidget"
+fi
+
+if [ "${MUNCH_SMS:-0}" = 1 ]; then
+	if [ "${TELEPHONY:-0}" != 1 ] || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
+	    [ ! -x "$DARWIN/rootfs/System/Library/PrivateFrameworks/IMCore.framework/imagent.app/imagent" ]; then
+		echo "build.sh: MUNCH_SMS=1 requires TELEPHONY=1, the SDK and imagent in the RAM system extraction" >&2
+		exit 1
+	fi
+	if [[ " $DARWIN_JOBS " != *[[:space:]]com.apple.imagent[[:space:]]* ]]; then
+		DARWIN_JOBS="$DARWIN_JOBS com.apple.imagent"
+	fi
+	if [ -z "$INJECT_SET" ]; then
+		INJECT="$INJECT
+/redwood/lib/libhakios.sms.dylib imagent"
+	fi
+fi
+
+if [ "${MUNCH_TEL_OLD:-0}" = 1 ] &&
+    { [ "${TELEPHONY:-0}" != 1 ] || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ]; }; then
+	echo "build.sh: MUNCH_TEL_OLD=1 requires TELEPHONY=1 and a RAM build from source" >&2
+	exit 1
+fi
+if [ "${MUNCH_VOICE:-0}" = 1 ]; then
+	if [ "${TELEPHONY:-0}" != 1 ] || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
+	    [ ! -f "$DARWIN/rootfs/System/Library/LaunchDaemons/com.apple.telephonyutilities.callservicesd.plist" ] ||
+	    [ ! -s "$DARWIN/rootfs.dmg" ]; then
+		echo "build.sh: MUNCH_VOICE=1 requires TELEPHONY=1, the SDK and callservicesd in the RAM system extraction" >&2
+		exit 1
+	fi
+	if [[ " $DARWIN_JOBS " != *[[:space:]]com.apple.telephonyutilities.callservicesd[[:space:]]* ]]; then
+		DARWIN_JOBS="$DARWIN_JOBS com.apple.telephonyutilities.callservicesd"
+	fi
+fi
+
 # --- the small image ------------------------------------------------------------------------------
 rm -rf root
 mkdir -p root/sbin root/bin root/etc root/share root/LaunchDaemons
+if [ "${MUNCH_SMS:-0}" = 1 ]; then
+	mkdir -p root/lib
+	$DYN -dynamiclib -fobjc-arc -framework Foundation -framework CoreTelephony \
+	    -install_name /redwood/lib/libhakios.sms.dylib -o root/lib/libhakios.sms.dylib src/inject_sms.m
+fi
+if [ "$USB_IPHONE" = 1 ]; then
+	$DYN -o obj/usbmux src/usbmux.c
+	$DYN -o obj/usbsh src/usbsh.c
+	$DYN -dynamiclib -framework CoreFoundation -lMobileGestalt -install_name /redwood/lib/libhakios.usbid.dylib \
+	    -o obj/libhakios.usbid.dylib src/usb_lockdown_id.c
+	mkdir -p root/lib
+	cp obj/usbmux obj/usbsh root/bin/
+	cp obj/libhakios.usbid.dylib root/lib/
+	install -m 0644 com.hakios.usbmux.plist com.hakios.usbsh.plist root/LaunchDaemons/
+	python3 mkusb-udid.py ../fw-usb/udid root/fw/usb-udid
+fi
 cp obj/init root/sbin/init
 cp obj/child root/bin/child
 # The data volume into the flash and back (src/var_store.c), and the job that saves it when a run
 # ends: the program and its job together, away from the Darwin job list below, which several working
 # copies are editing at once.
 [ -f obj/var_store ] && cp obj/var_store root/bin/
-cp com.hakios.varstore.plist root/LaunchDaemons/
+install -m 0644 com.hakios.varstore.plist root/LaunchDaemons/
 echo "Darwin on hakios: image built $(date '+%Y-%m-%d %H:%M')" > root/etc/motd
 # 300000 bytes, byte i = (i*31 + (i>>8)) & 0xff; init verifies it through read() and mmap()
 python3 -c "import sys; sys.stdout.buffer.write(bytes((i*31 + (i>>8)) & 0xff for i in range(300000)))" > root/share/pattern.bin
@@ -219,8 +328,21 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		$DYN -o obj/cpu_test src/cpu_test.c
 		# which processes take the processors, every few seconds (src/cputop.c; rc.jobs.cputop)
 		$DYN -o obj/cputop src/cputop.c
+		$DYN -Wall -o obj/psample src/psample.c
 		$DYN -framework CoreFoundation -framework IOSurface -o obj/cow_test src/cow_test.c
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework IOSurface -o obj/cg_test src/cg_test.c
+		if grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; then
+			# The host payload tool still uses the standalone LaunchServices installer.
+			$DYN -fobjc-arc -framework Foundation -o obj/munch_ipa_install src/munch_ipa_install.m
+			$DYN -fobjc-arc -framework Foundation -framework MobileCoreServices -lz \
+				-sectcreate __TEXT __info_plist src/ipainstall-Info.plist \
+				-o obj/ipainstall src/ipainstall.m src/adhoc_sign.c
+			"${LDID:-ldid}" -Ssrc/ipainstall.entitlements obj/ipainstall
+			$DYN -fobjc-arc -framework Foundation -framework UIKit -framework UniformTypeIdentifiers \
+				-o obj/IPAInstaller src/installer/main.m
+			install -m 0755 obj/ipainstall root/bin/
+			install -m 0644 com.hakios.apps.plist root/LaunchDaemons/
+		fi
 		# what Darwin here believes about Metal, and what CoreImage does without it (src/metal_test.m);
 		# OpenGLES for the CIContext made over an EAGLContext, which is deprecated and the point
 		$DYN -fobjc-arc -Wno-deprecated-declarations -framework Foundation -framework CoreGraphics \
@@ -255,6 +377,22 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# program either as the one library the kernel inserts or opened by a library of ours
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.tweaks.dylib -framework CoreFoundation -lobjc \
 			-o obj/libhakios.tweaks.dylib src/inject_tweaks.c
+		if [ "${METAL:-0}" = 1 ]; then
+			MM=../xnu-deps/build/mesa-metal/out
+			[ -s "$MM/libhakios.air.dylib" ] &&
+				[ "$(cat "$MM/built-from" 2>/dev/null)" = "$(bash ../tools/mk-mesa-metal.sh --stamp)" ] ||
+				bash ../tools/mk-mesa-metal.sh
+			cp "$MM/libhakios.air.dylib" obj/
+			$DYN -dynamiclib -install_name /redwood/lib/libhakios.metal.dylib -framework Foundation \
+				-framework IOKit -framework Metal -lobjc -Wno-deprecated-declarations -o obj/libhakios.metal.dylib \
+				src/alioth_metal.m src/alioth_drawable.m src/alioth_mps.m
+			$DYN -dynamiclib -install_name /redwood/lib/libhakios.alioth-app.dylib -lobjc \
+				-o obj/libhakios.alioth-app.dylib src/inject_alioth_metal.c
+		fi
+		if grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; then
+			$DYN -dynamiclib -install_name /redwood/lib/libhakios.ui.dylib -framework CoreFoundation \
+				-framework IOSurface -lobjc -o obj/libhakios.ui.dylib src/inject_ui.c
+		fi
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
 			-o obj/libhakios.app.dylib src/inject_app.c
@@ -262,6 +400,19 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# from xiongnemo/hakios-alioth's inject_ui.c)
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.motion.dylib -lobjc \
 			-o obj/libhakios.motion.dylib src/inject_motion.c
+		# The notification hooks from Alioth's UI injector and AssistiveTouch's Home fallback.
+		$DYN -fblocks -dynamiclib -install_name /redwood/lib/libhakios.notify.dylib -lobjc \
+			-o obj/libhakios.notify.dylib src/inject_notify.c
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.at.dylib -lobjc \
+			-o obj/libhakios.at.dylib src/inject_at.c
+		if [ -z "$FLASHBOOT" ]; then
+			$DYN -dynamiclib -fobjc-arc -framework Foundation -install_name /redwood/lib/libhakios.pb.dylib \
+				-o obj/libhakios.pb.dylib src/inject_pb.m
+			# Ported from xiongnemo/hakios-alioth 367a1f6 (devices/redmi-k40/overlays/userland/build.sh), MIT.
+			# The Spotlight init hook releases its receiver on failure, so build it without ARC.
+			$DYN -dynamiclib -framework Foundation -install_name /redwood/lib/libhakios.search.dylib \
+				-o obj/libhakios.search.dylib src/inject_search.m
+		fi
 		# ... and Bluetooth inside bluetoothd and BlueTool (src/munch_bluetooth.c)
 		$DYN -fblocks -dynamiclib -install_name /redwood/lib/libhakios.bt.dylib -framework CoreFoundation -framework IOKit \
 			-o obj/libhakios.bt.dylib src/munch_bluetooth.c
@@ -270,7 +421,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
 		# the output device of the audio server: a plug-in for CoreAudio's HAL
 		$DYN -bundle -framework CoreFoundation -o obj/HakiosAudio src/audio_plugin.c
-		# the plug-in Metal loads when the kernel names it (boot-arg metal=1): a device, its buffers and the libraries it reads
+		# the plug-in Metal loads when the kernel names it (metal_driver=hakios with nonzero metal)
 		# (src/HakiosMetal.m, src/hakios_metallib.c; tools/metal-plugin-test.sh tries the same objects on a Mac)
 		# With hakios-metal (hakios-metal/ in this tree, `make ios` in it; or one beside this tree, or at HAKIOS_METAL=): buffers in
 		# the GPU's memory, command buffers, and blits done by the GPU when the kernel has one (gpu=1). Without it, the plug-in as before.
@@ -329,12 +480,25 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			# the OpenGL ES library, and the table of functions that hands CoreAnimation's calls to it
 			# (Mesa says beside the library what it was built from: one from other patches is built again)
 			M=../xnu-deps/build/mesa/out
-			[ "$(cat $M/built-from 2>/dev/null)" = "$(cat ../tools/mesa/*.patch ../tools/mesa/hakios-drm/* | sha256sum)" ] ||
+			[ -s "$M/libOSMesa.8.dylib" ] && [ -s "$M/gl.xml" ] && [ -s "$M/exported-gl.txt" ] &&
+				[ -s "$M/built-from" ] && [ "$(cat "$M/built-from")" = "$(bash ../tools/mk-mesa.sh --stamp)" ] ||
 				../tools/mk-mesa.sh
 			./mkeagl.py src/eagl_slots.txt $M/gl.xml $M/exported-gl.txt src/eagl.c > obj/eagl_gen.h
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.gl.dylib -Iobj -framework CoreFoundation \
 				-framework IOKit -framework IOSurface -lobjc $M/libOSMesa.8.dylib -o obj/libhakios.gl.dylib \
-				src/eagl.c src/gl_osmesa.c
+				src/eagl.c src/gl_osmesa.c src/ca_probe.c
+			if [ "$GL" = 1 ]; then
+				./mkeagl.py src/eagl_slots.txt $M/gl.xml $M/exported-gl.txt src/eagl_app.c --app-table > obj/eagl_app_gen.h
+				$DYN -dynamiclib -install_name /redwood/lib/libhakios.appgl.dylib -Iobj -framework CoreFoundation \
+					-framework IOKit -framework IOSurface -lobjc $M/libOSMesa.8.dylib -o obj/libhakios.appgl.dylib \
+					src/eagl_app.c src/gl_osmesa_app.c src/ca_probe.c
+				$DYN -dynamiclib -install_name /redwood/lib/libhakios.appgl-inject.dylib -lobjc \
+					-o obj/libhakios.appgl-inject.dylib src/inject_appgl.c
+				# Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/build.sh), MIT.
+				# Init selects this injector for appgl_media=1 so only that boot loads CoreVideo early.
+				$DYN -dynamiclib -install_name /redwood/lib/libhakios.appgl-bridge.dylib -lobjc -weak_framework CoreVideo \
+					-DAPPGL_CORE_VIDEO -o obj/libhakios.appgl-bridge.dylib src/inject_appgl.c
+			fi
 			$DYN -framework CoreFoundation -framework IOKit $M/libOSMesa.8.dylib -o obj/gl_test src/gl_test.c
 			# ... and what this GPU makes of an unsigned integer turned into a float (src/u2f_test.c)
 			$DYN $M/libOSMesa.8.dylib -o obj/u2f_test src/u2f_test.c
@@ -360,9 +524,58 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			fi
 		fi
 	fi
+	if [ "${TELEPHONY:-0}" = 1 ]; then
+		if [ -n "$PREBUILT" ]; then
+			echo "build.sh: TELEPHONY=1 requires the iOS 16.5 SDK build" >&2
+			exit 1
+		fi
+		if [ "${MUNCH_VOICE:-0}" = 1 ]; then
+			$DYN -DHAKIOS_MUNCH_VOICE=1 -fobjc-arc -framework Foundation -framework CoreTelephony -framework CallKit \
+			    -Wl,-sectcreate,__TEXT,__info_plist,src/hk_telephony.voice-info.plist -o obj/hk_telephony src/hk_telephony.m
+			"${LDID:-ldid}" -Icom.apple.coretelephony -Ssrc/hk_telephony.voice-entitlements obj/hk_telephony
+		else
+			$DYN -fobjc-arc -framework Foundation -framework CoreTelephony -o obj/hk_telephony src/hk_telephony.m
+			"${LDID:-ldid}" -Ssrc/hk_telephony.entitlements obj/hk_telephony
+		fi
+		install -m 0755 obj/hk_telephony root/bin/
+	fi
+	if [ "${GNSS:-0}" = 1 ]; then
+		if [ -z "$FLASHBOOT" ] && [ ! -x "$DARWIN/rootfs/usr/libexec/locationd" ]; then
+			echo "build.sh: locationd is missing. Refresh the system extraction with KEEP=1 sysimage/unpack.sh" >&2
+			exit 1
+		fi
+		if [ -n "$PREBUILT" ]; then
+			echo "build.sh: GNSS=1 requires the iOS 16.5 SDK build" >&2
+			exit 1
+		fi
+		for tool in gnss_feed loc_enable; do
+			$DYN -fobjc-arc -framework Foundation -framework CoreLocation -o "obj/$tool" "src/$tool.m"
+			"${LDID:-ldid}" "-Ssrc/$tool.entitlements" "obj/$tool"
+			install -m 0755 "obj/$tool" root/bin/
+		done
+	fi
+	if [ "${WIFI_AUTOJOIN:-0}" = 1 ]; then
+		if [ -n "$PREBUILT" ] || [ "${WIFID-1}" = 0 ]; then
+			echo "build.sh: WIFI_AUTOJOIN=1 requires the iOS 16.5 SDK build and wifid" >&2
+			exit 1
+		fi
+		$DYN -framework CoreFoundation -F "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks" 		    -framework MobileWiFi -o obj/hk_wifijoin src/hk_wifijoin.c
+		"${LDID:-ldid}" -Ssrc/hk_wifijoin.entitlements obj/hk_wifijoin
+		install -m 0755 obj/hk_wifijoin root/bin/
+		install -m 0644 com.hakios.wifijoin.plist root/LaunchDaemons/
+	fi
+	if [ "${WEATHER:-0}" = 1 ]; then
+		if [ -n "$PREBUILT" ]; then
+			echo "build.sh: WEATHER=1 requires the iOS 16.5 SDK build" >&2
+			exit 1
+		fi
+		mkdir -p root/lib
+		$DYN -dynamiclib -fobjc-arc -framework Foundation -install_name /redwood/lib/libhakios.weather.dylib 		    -o root/lib/libhakios.weather.dylib src/weather_standin.m
+	fi
 	cp obj/hello_dyn obj/svc_test obj/surf_test obj/rwtouch obj/mg_test root/bin/
 	[ -f obj/cpu_test ] && cp obj/cpu_test root/bin/        # (a prebuilt/ from before this program has none)
 	[ -f obj/cputop ] && cp obj/cputop root/bin/
+	[ -f obj/psample ] && cp obj/psample root/bin/
 	[ -f obj/cow_test ] && cp obj/cow_test root/bin/
 	[ -f obj/cg_test ] && cp obj/cg_test root/bin/
 	[ -f obj/shm_test ] && cp obj/shm_test root/bin/
@@ -381,6 +594,14 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/camera_test ] && cp obj/camera_test root/bin/
 	[ -f obj/camera_avtest ] && cp obj/camera_avtest root/bin/
 	[ -f obj/record_test ] && cp obj/record_test root/bin/
+	if is_munch && [ -f obj/munch_ipa_install ]; then
+		cp obj/munch_ipa_install root/bin/
+	fi
+	# (from source these are put there above; a prebuilt/ from before the installer has neither)
+	if [ -n "$PREBUILT" ] && is_munch && [ -f obj/ipainstall ] && [ -f obj/IPAInstaller ]; then
+		install -m 0755 obj/ipainstall root/bin/
+		install -m 0644 com.hakios.apps.plist root/LaunchDaemons/
+	fi
 	for f in $EXTRA; do cp "$f" root/bin/; done
 	# /dev and /private/var exist so that this image can also be the root on its own:
 	# devfs is mounted on /dev, and init puts a ramfs on /private/var
@@ -390,12 +611,22 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.media.dylib ] && cp obj/libhakios.media.dylib root/lib/     # (as with cpu_test)
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
 	[ -f obj/libhakios.motion.dylib ] && cp obj/libhakios.motion.dylib root/lib/
+	[ -f obj/libhakios.notify.dylib ] && cp obj/libhakios.notify.dylib root/lib/
+	[ -f obj/libhakios.at.dylib ] && cp obj/libhakios.at.dylib root/lib/
+	if [ -z "$FLASHBOOT" ]; then
+		for dylib in libhakios.pb.dylib libhakios.search.dylib; do
+			if [ -f obj/$dylib ]; then cp obj/$dylib root/lib/; fi
+		done
+	fi
 	[ -f obj/libhakios.bt.dylib ] && [ -n "${BT_INJECT:-}" ] && cp obj/libhakios.bt.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
 	if [ -f obj/HakiosAudio ]; then
 		mkdir -p root/lib/HakiosAudio.driver
 		cp obj/HakiosAudio root/lib/HakiosAudio.driver/
 		cp src/audio_plugin.plist root/lib/HakiosAudio.driver/Info.plist
+	fi
+	if is_munch && [ -f obj/libhakios.ui.dylib ]; then
+		cp obj/libhakios.ui.dylib root/lib/
 	fi
 	if [ -f obj/HakiosMetal ]; then
 		mkdir -p root/lib/HakiosMetal.bundle
@@ -413,6 +644,19 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		if [ -f obj/u2f_test ]; then cp obj/u2f_test root/bin/; fi   # an "if": see the inject.conf loop below
 		[ -f obj/air_run ] && cp obj/air_run root/bin/
 		[ "$GL" = test ] || cp obj/libhakios.gl.dylib root/lib/
+		if [ "$GL" = 1 ] && [ -f obj/libhakios.appgl.dylib ] && [ -f obj/libhakios.appgl-inject.dylib ]; then
+			cp obj/libhakios.appgl.dylib obj/libhakios.appgl-inject.dylib root/lib/
+			if [ -f obj/libhakios.appgl-bridge.dylib ]; then cp obj/libhakios.appgl-bridge.dylib root/lib/; fi
+		fi
+	fi
+	if [ "${METAL:-0}" = 1 ]; then
+		for dylib in libhakios.air.dylib libhakios.metal.dylib libhakios.alioth-app.dylib; do
+			source="obj/$dylib"
+			[ -z "$PREBUILT" ] || source="../prebuilt/userland/$dylib"
+			cp "$source" root/lib/
+		done
+		mkdir -p root/share/alioth-metal
+		cp ../tools/mesa/metal/LICENSE.* root/share/alioth-metal/
 	fi
 	# a program is not started with a library that is not there: it would not start at all
 	echo "$INJECT" | while read -r library names; do
@@ -427,6 +671,13 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		*) echo "$library $names" ;;
 		esac
 	done > root/etc/inject.conf
+	# Ported from xiongnemo/hakios-alioth 226b0f0 (devices/redmi-k40/overlays/userland/build.sh), MIT.
+	# Both init and the kernel reserve one byte of the 4096-byte buffer for NUL.
+	inject_bytes=$(wc -c < root/etc/inject.conf)
+	if [ "$inject_bytes" -ge 4096 ]; then
+		echo "build.sh: inject.conf is $inject_bytes bytes; kern.exec_inject takes 4095 at most" >&2
+		exit 1
+	fi
 	cp $DARWIN/var.skel root/etc/var.skel              # the directories init creates in /private/var
 	# time zones: the template's links go in a circle until the time zone daemon has run (/usr/share/zoneinfo
 	# points back into /var); point them at the data that ships with the system, and use this machine's zone
@@ -434,6 +685,12 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	sed -i.bak -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|' \
 		-e "s|^l\t/var/db/timezone/zoneinfo/[^\t]*\t/private/var/db/timezone/localtime\$|l\t/var/db/timezone/zoneinfo/$zone\t/private/var/db/timezone/localtime|" root/etc/var.skel
 	rm -f root/etc/var.skel.bak
+	if [ "$USB_IPHONE" = 1 ]; then
+		grep -q '	/private/var/root/Library/Lockdown$' root/etc/var.skel ||
+		    printf 'd\t700\t0\t0\t/private/var/root/Library/Lockdown\n' >> root/etc/var.skel
+		grep -q '	/private/var/db/lockdown$' root/etc/var.skel ||
+		    printf 'd\t700\t213\t213\t/private/var/db/lockdown\n' >> root/etc/var.skel
+	fi
 	# ... and the files of ours it puts there (var/): those under mobile/ belong to the user mobile
 	cp -r var root/var
 	(cd var && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
@@ -468,7 +725,12 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			printf 'f\t600\t0\t0\t/private/var/root/.ssh/%s\t/var/root/.ssh/%s\n' $k $k >> root/etc/var.skel
 		done
 	fi
-	cp ${RC:-rc.launchd} root/etc/rc
+	if [ "$USB_IPHONE" = 1 ]; then
+		# The loopback address must exist before launchd creates its listening socket.
+		{ echo '/redwood/bin/usbmux --prepare-loopback'; cat "${RC:-rc.launchd}"; } > root/etc/rc
+	else
+		cp ${RC:-rc.launchd} root/etc/rc
+	fi
 	cp ${RC_JOBS:-rc.jobs} root/etc/rc.jobs
 	# QUIET=1: launchd's own standard error goes nowhere (src/init.c). It says a few thousand
 	# lines about its own business in the first minutes and pushes everything else out of the
@@ -480,10 +742,57 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	# the system image, so mkjobs.py judges "is this daemon's program there" by the listing of the volume
 	# and not by what select-system.py extracted here (--root-volume; seven jobs turn on the difference,
 	# fairplayd among them).
-	cp com.hakios.demo.plist com.hakios.wifi.plist root/LaunchDaemons/
+	install -m 0644 com.hakios.demo.plist com.hakios.wifi.plist root/LaunchDaemons/
+	if [ -z "$PREBUILT" ] || is_munch; then
+		install -m 0644 com.hakios.cellular-data.plist root/LaunchDaemons/
+	fi
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $DARWIN/rootfs.slt ] && VOLUME="--root-volume $DARWIN/rootfs.slt"
-	[ -n "$DARWIN_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
+	[ -n "$DARWIN_JOBS" ] && USB_IPHONE="$USB_IPHONE" OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
+	if [ "${GNSS:-0}" = 1 ]; then
+		install -m 0644 com.hakios.gnss.plist com.hakios.location.plist root/LaunchDaemons/
+		mkdir -p root/LocationBundles/HakiosGNSS.bundle
+		cp HakiosGNSS.Info.plist root/LocationBundles/HakiosGNSS.bundle/Info.plist
+	fi
+	if [ "${TELEPHONY:-0}" = 1 ]; then
+		rm -f root/LaunchDaemons/com.apple.CommCenter.plist root/LaunchDaemons/com.apple.CommCenter-noncellular.plist \
+		    root/LaunchDaemons/com.apple.CellularPlanDaemon.plist
+		install -m 0644 com.hakios.telephony.plist root/LaunchDaemons/
+		if [ "${MUNCH_TEL_OLD:-0}" = 1 ]; then
+			python3 - root/LaunchDaemons/com.hakios.telephony.plist <<'PYTHON'
+import plistlib
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+job = plistlib.loads(path.read_bytes())
+job["MachServices"]["com.apple.commcenter.xpc"] = True
+path.write_bytes(plistlib.dumps(job))
+PYTHON
+		fi
+	fi
+	if [ "${MUNCH_SMS:-0}" = 1 ] || [ "${MUNCH_VOICE:-0}" = 1 ]; then
+		python3 - "${MUNCH_SMS:-0}" "${MUNCH_VOICE:-0}" <<'PYTHON'
+import plistlib
+import sys
+from pathlib import Path
+
+sms, voice = sys.argv[1:]
+labels = []
+if sms == "1":
+    labels.append("com.apple.imagent")
+if voice == "1":
+    labels.extend(("com.hakios.telephony", "com.apple.telephonyutilities.callservicesd"))
+for label in labels:
+    path = Path("root/LaunchDaemons") / f"{label}.plist"
+    job = plistlib.loads(path.read_bytes())
+    job.pop("StandardErrorPath", None)
+    job.get("EnvironmentVariables", {}).pop("OS_ACTIVITY_DT_MODE", None)
+    if label == "com.hakios.telephony":
+        job["RunAtLoad"] = True
+    path.write_bytes(plistlib.dumps(job))
+PYTHON
+	fi
 fi
 # firmware of the phone's own hardware, where somebody has pulled it from the phone's Android into ../fw-gpu
 # (it is the vendor's and never in the repository): the kernel's GPU bring-up, drivers/gpu/hakios.adreno.c, finds it in fw/
@@ -601,10 +910,40 @@ for f in extensions.plist extensions.plist.sig; do
 	[ -f $DARWIN/rootfs/System/Library/xpc/$f ] && cp $DARWIN/rootfs/System/Library/xpc/$f root/xpc/
 done
 [ -d root/lib/HakiosAudio.driver ] && ln -s /redwood/lib/HakiosAudio.driver root/hal/HakiosAudio.driver
+if [ "${MUNCH_BT_AUDIO:-0}" = 1 ]; then
+	# The stock HAL is required by bluetoothd for A2DP (dekefake/hackios-op8pro 37f3812).
+	# Stage it alongside the speaker HAL for the RAM-only bind mount in init.
+	if [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] || [ -z "${BT_INJECT:-}" ] || [ ! -s ../fw-bluetooth/htnv20.bin ] ||
+	    [ ! -s "$DARWIN/rootfs.dmg" ] || [ ! -L root/hal/HakiosAudio.driver ] ||
+	    [ ! -s root/lib/libhakios.bt.dylib ]; then
+		echo "build.sh: MUNCH_BT_AUDIO=1 needs a RAM build from source with Bluetooth firmware, userland, the speaker HAL and sysimage/rootfs.dmg" >&2
+		exit 1
+	fi
+	(
+		plugin=System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver
+		staging=$(mktemp -d .munch-bt-hal.XXXXXX)
+		trap 'rm -rf -- "$staging"' EXIT
+		7z x -y -o"$staging" "$DARWIN/rootfs.dmg" "$plugin/*" >/dev/null
+		if [ ! -s "$staging/$plugin/Info.plist" ] || [ ! -s "$staging/$plugin/BTAudioHALPlugin" ] ||
+		    [ ! -s "$staging/$plugin/_CodeSignature/CodeResources" ]; then
+			echo "build.sh: the stock Bluetooth HAL bundle is incomplete" >&2
+			exit 1
+		fi
+		mkdir -p root/munch-bt-hal
+		mv "$staging/$plugin" root/munch-bt-hal/
+		cp -P root/hal/HakiosAudio.driver root/munch-bt-hal/
+	)
+fi
 # Programs and libraries of more than 4 MB (Turnip, UniXNU's Metal on Vulkan: TURNIP=1, M2V=1) live in the system
 # image, in /usr/local/redwood, with a link in their place here: the small image is loaded with the kernel, in the
 # 64 MB the loader takes for both (with them it grew from 6.6 to 26 MB).
 rm -rf big
+if [ "${METAL_SEED:-0}" = 1 ] && [ "${METAL:-0}" = 1 ] && [ -z "$FLASHBOOT" ] &&
+    [ -f root/lib/libhakios.air.dylib ] && [ -z "$PREBUILT" ] &&
+    grep -qx 'CONFIG_DEVICE="munch"' ../.config; then
+	bash ../tools/mk-metal-seed.sh "$DARWIN/rootfs" big/share/hakios-metal-seed
+	ln -s /usr/local/redwood/share/hakios-metal-seed root/share/hakios-metal-seed
+fi
 for f in $(cd root && find lib bin -type f -size +4M 2>/dev/null); do
 	mkdir -p big/$(dirname $f)
 	mv root/$f big/$f
@@ -697,7 +1036,11 @@ fi
 # --- the system image -----------------------------------------------------------------------------
 if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	{ [ ! -f system.apfs ] || [ obj/stage0 -nt system.apfs ] || [ $DARWIN/system.manifest -nt system.apfs ] ||
-	  [ $DARWIN/cryptex -nt system.apfs ] || [ $DARWIN/cryptex-app -nt system.apfs ] || [ -n "$SYSTEM" ]; }; then
+	  [ $DARWIN/cryptex -nt system.apfs ] || [ $DARWIN/cryptex-app -nt system.apfs ] ||
+	  { [ -x root/bin/ipainstall ] && [ obj/IPAInstaller -nt system.apfs ]; } ||
+	  { [ -d ../fw-modem/sdx55m ] && { [ ../fw-modem/sdx55m -nt system.apfs ] ||
+	    [ ../devices/munch/sdx55m-sahara.txt -nt system.apfs ] || [ ../devices/munch/stage-x55.py -nt system.apfs ]; }; } ||
+	  [ -n "$SYSTEM" ] || [ "${MUNCH_VOICE:-0}" = 1 ]; }; then
 	# what sysimage/select-system.py has chosen since sysimage/rootfs was extracted is not in it, and would not be
 	# in the image either (so it was once with the audio plug-ins and the system's sounds: Darwin found no
 	# speaker and played nothing, though our device was there and the kernel's side worked)
@@ -707,6 +1050,15 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	fi
 	rm -rf sysroot
 	linkcopy $DARWIN/rootfs sysroot                   # hard links or clones: no copies of the 0.5 GB
+	if [ "${MUNCH_VOICE:-0}" = 1 ]; then
+		# The system extraction's generic framework size limit skips this program.
+		callservicesd=System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd
+		mkdir -p "sysroot/${callservicesd%/*}"
+		rm -f "sysroot/$callservicesd"
+		7z x -so "$DARWIN/rootfs.dmg" "$callservicesd" > "sysroot/$callservicesd"
+		test -s "sysroot/$callservicesd"
+		chmod 0755 "sysroot/$callservicesd"
+	fi
 	# launchd must load our choice of jobs, not all 500 that Darwin has
 	rm -rf sysroot/System/Library/LaunchDaemons sysroot/System/Library/NanoLaunchDaemons \
 		sysroot/System/Library/LaunchAngels sysroot/System/Library/xpc/launchd.plist
@@ -732,6 +1084,14 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	for app in ../apps/*.app; do
 		[ -d "$app" ] && rm -rf "sysroot/Applications/${app##*/}" && cp -R "$app" sysroot/Applications/
 	done
+	if [ -x root/bin/ipainstall ]; then
+		installer=sysroot/Applications/IPAInstaller.app
+		rm -rf "$installer"
+		mkdir -p "$installer"
+		cp obj/IPAInstaller src/installer/Info.plist "$installer/"
+		cp -R src/installer/en.lproj src/installer/zh-Hans.lproj "$installer/"
+		printf 'APPL????' > "$installer/PkgInfo"
+	fi
 	# the audio DSP's firmware, the phone's own from ../fw-audio (never in the repository), where the kernel reads
 	# it once the root is mounted (drivers/audio/hakios.adsp.c, adsp=1): 20 MB that do not fit beside GL=1 in the small image
 	if [ -f ../fw-audio/adsp.mdt ]; then
@@ -762,8 +1122,13 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# the POCO F4's external modem, a Snapdragon X55 (devices/munch/drivers/modem/hakios.munch_modem.c): the images its boot
 	# loader asks for over MHI, the ROM's own from ../fw-modem/sdx55m (devices/munch/pull-firmware.sh; never in the repository)
 	if [ -d ../fw-modem/sdx55m ]; then
-		mkdir -p sysroot/fw/sdx55m
-		cp ../fw-modem/sdx55m/* sysroot/fw/sdx55m/
+		# Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/build.sh), MIT.
+		python3 ../devices/munch/stage-x55.py ../devices/munch/sdx55m-sahara.txt ../fw-modem/sdx55m sysroot/fw/sdx55m
+		# ... and the firmware partition's image/ (its modem_pr/mcfg carrier configurations), which the X55 reads over TFTP
+		# (hakios.munch_x55.c; fw-modem/image, pulled read only from the phone's /vendor/firmware_mnt/image)
+		if [ -d ../fw-modem/image ] && [ -z "$MODEM" ]; then
+			rm -rf sysroot/fw/image && cp -R ../fw-modem/image sysroot/fw/image
+		fi
 	fi
 	# ... and the speaker amplifiers' configuration, the phone's /vendor/etc/aw882xx_acf.bin (drivers/audio/hakios.speaker.c,
 	# for sound=3): Android's own register values, which are not in the repository either
@@ -799,7 +1164,7 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# our audio device, where the audio server looks for such plug-ins (and for no others: Apple's are left out)
 	mkdir -p sysroot/System/Library/Audio/Plug-Ins/HAL
 	ln -s /redwood/lib/HakiosAudio.driver sysroot/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver
-	# the plug-in Metal opens when the accelerator names it (boot-arg metal=1; without it nothing names this bundle)
+	# the plug-in Metal opens when the accelerator names it (metal_driver=hakios with nonzero metal)
 	rm -rf sysroot/usr/local/redwood
 	[ -d big ] && mkdir -p sysroot/usr/local && cp -a big sysroot/usr/local/redwood
 	mkdir -p sysroot/System/Library/Extensions

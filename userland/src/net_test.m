@@ -62,6 +62,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include "gnss_bootargs.h"
 
 /* not in the Darwin SDK's headers, in the libraries all the same */
 extern mach_port_t bootstrap_port;
@@ -188,12 +189,16 @@ struct set_reply {
 };
 #pragma pack(pop)
 
-static void
-dhcp(const char *interface)
+static bool
+set_service(const char *interface, bool ipv6)
 {
 	static const char *const statuses[] = { "done", "permission denied", "no such interface", "invalid parameter",
 		                                "invalid operation", "allocation failed", "internal error", "not supported" };
-	NSData *method = [NSPropertyListSerialization dataWithPropertyList:@{ @"ConfigMethod": @"DHCP" }
+	/* dekefake/hackios-op8pro befec8d (APSL 2.0, LICENSE.APSL): IPv6 on en1.
+	 * The IPConfiguration request uses Apple's IPv6 entity.
+	 */
+	NSDictionary *configuration = ipv6 ? @{ @"IPv6": @{ @"ConfigMethod": @"Automatic" } } : @{ @"ConfigMethod": @"DHCP" };
+	NSData *method = [NSPropertyListSerialization dataWithPropertyList:configuration
 	    format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
 	mach_port_t server = MACH_PORT_NULL, reply_port = mig_get_reply_port();
 	union {
@@ -205,7 +210,7 @@ dhcp(const char *interface)
 	result = bootstrap_look_up(bootstrap_port, "com.apple.network.IPConfiguration", &server);
 	if (result != KERN_SUCCESS) {
 		printf("net_test: dhcp: configd's IPConfiguration is not there: %#x\n", result);
-		return;
+		return false;
 	}
 	memset(&message, 0, sizeof(message));
 	message.request.head.msgh_bits = MACH_MSGH_BITS_COMPLEX | MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
@@ -222,9 +227,11 @@ dhcp(const char *interface)
 	message.request.ndr = NDR_record;
 	strlcpy(message.request.name, interface, sizeof(message.request.name));
 	message.request.method_length = (mach_msg_type_number_t)method.length;
-	result = mach_msg(&message.request.head, MACH_SEND_MSG | MACH_RCV_MSG, sizeof(message.request), sizeof(message), reply_port,
-	    MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+	result = mach_msg(&message.request.head, MACH_SEND_MSG | MACH_RCV_MSG | MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT,
+	    sizeof(message.request), sizeof(message), reply_port, 2000, MACH_PORT_NULL);
+	mach_port_deallocate(mach_task_self(), server);
 	if (result != KERN_SUCCESS) {
+		mig_dealloc_reply_port(reply_port);
 		printf("net_test: dhcp: the message did not go through: %#x\n", result);
 	} else if (message.reply.result != KERN_SUCCESS) {
 		printf("net_test: dhcp: IPConfiguration does not take the message: %d\n", message.reply.result);
@@ -232,9 +239,12 @@ dhcp(const char *interface)
 		int status = message.reply.status;
 
 		message.reply.service[sizeof(message.reply.service) - 1] = 0;
-		printf("net_test: dhcp: IPConfiguration says of \"setservice %s DHCP\": %d (%s), service %s\n", interface, status,
+		printf("net_test: IPConfiguration setservice %s %s: %d (%s), service %s\n", interface,
+		    ipv6 ? "AUTOMATIC-V6" : "DHCP", status,
 		    status >= 0 && status < 8 ? statuses[status] : "?", message.reply.service);
+		return status == 0;
 	}
+	return false;
 }
 
 /* ---- resolve, tcp ---------------------------------------------------------------------------------- */
@@ -426,7 +436,28 @@ wifi(void)
 		usleep(500000);
 	}
 	printf("net_test: wifi: configd has no network service for en0 (a kernel without its IOKit objects): DHCP asked for\n");
-	dhcp("en0");
+	set_service("en0", false);
+}
+
+/* dekefake/hackios-op8pro befec8d: install a transient configd DHCP service on en1. */
+static void
+cellular(void)
+{
+	char args[4096] = "";
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
+	    boot_arg_number(args, "munch_modem=") < 7 || boot_arg_number(args, "munch_modem_data=") == 0) {
+		return;
+	}
+	bool ipv6 = boot_arg_number(args, "munch_modem_ipv6=") != 0;
+	double until = seconds() + 3600;
+
+	for (; seconds() < until; sleep(1)) {
+		if (if_nametoindex("en1") != 0 && set_service("en1", ipv6)) {
+			return;
+		}
+	}
 }
 
 /* ---- watch ------------------------------------------------------------------------------------------ */
@@ -558,7 +589,7 @@ main(int argc, char **argv)
 			} else if (strcmp(step, "store") == 0) {
 				store(i + 1 < argc && strchr(argv[i + 1], ':') != NULL ? argv[++i] : NULL);
 			} else if (strcmp(step, "dhcp") == 0 && i + 1 < argc) {
-				dhcp(argv[++i]);
+				set_service(argv[++i], false);
 			} else if (strcmp(step, "waitaddr") == 0 && i + 2 < argc) {
 				const char *interface = argv[++i];
 				double start = seconds(), limit = atof(argv[++i]);
@@ -582,6 +613,8 @@ main(int argc, char **argv)
 				usleep((useconds_t)(atof(argv[++i]) * 1e6));
 			} else if (strcmp(step, "wifi") == 0) {
 				wifi();
+			} else if (strcmp(step, "cellular") == 0) {
+				cellular();
 			} else if (strcmp(step, "watch") == 0 && i + 1 < argc) {
 				watch(atof(argv[++i]));
 			} else if (strcmp(step, "wrongjoin") == 0) {

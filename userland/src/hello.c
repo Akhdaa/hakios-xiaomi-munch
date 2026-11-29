@@ -110,7 +110,7 @@ show_int(int fd, const char *name)
 static long
 wait_seconds(void)
 {
-	char args[700];
+	char args[1024];
 	u64 size = sizeof(args);
 	long n = 0;
 
