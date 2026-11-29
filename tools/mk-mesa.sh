@@ -38,10 +38,26 @@
 # (tools/mesa/ir3-round-default.patch) produced a library of exactly the same 14 855 048 bytes as
 # the build without it. To tell whether a patch is in a build, read the source in
 # xnu-deps/build/mesa/mesa-$VERSION, which is where this script unpacks and patches it.
-set -e
+# Ported from xiongnemo/hakios-alioth 89ed784 (tools/mk-mesa.sh and tools/mesa/ir3-disk-cache-darwin.patch), MIT.
+# Copyright (c) 2025-2026 the HakiOS authors
+set -eo pipefail
 VERSION=25.0.7
 SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+DRIVERS=${DRIVERS:-softpipe,freedreno}
+PATCH_FILES=("$ROOT"/tools/mesa/*.patch "$ROOT"/tools/mesa/alioth-base/ir3-disk-cache-darwin.patch)
+built_from() {
+	{
+		printf '%s\n' "$SHA256" "$DRIVERS"
+		cat "$ROOT/tools/mk-mesa.sh" "${PATCH_FILES[@]}" "$ROOT"/tools/mesa/hakios-drm/* "$ROOT"/tools/mesa/air/*
+	} | sha256sum
+}
+STAMP=$(built_from)
+if [ "${1:-}" = --stamp ]; then
+	printf '%s\n' "$STAMP"
+	exit
+fi
+
 source "$ROOT/xnu-env.sh"
 B=$ROOT/xnu-deps/build/mesa
 SDK=$THEOS/sdks/iPhoneOS16.5.sdk
@@ -52,13 +68,13 @@ cd "$B"
 # The sources are the archive's with tools/mesa/*.patch on top. When the patches change, a tree that was
 # patched with the earlier ones is of no use (and builds without a word into a library that does not match
 # the rest): the sources are taken from the archive again and everything is built anew, about a minute.
-PATCHES=$(cat "$ROOT"/tools/mesa/*.patch | sha256sum | cut -d' ' -f1)
+PATCHES=$(cat "${PATCH_FILES[@]}" | sha256sum | cut -d' ' -f1)
 if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.hakios-patches 2>/dev/null)" != "$PATCHES" ]; then
 	[ -f mesa-$VERSION.tar.xz ] || curl -sL --fail -o mesa-$VERSION.tar.xz https://archive.mesa3d.org/mesa-$VERSION.tar.xz
 	echo "$SHA256  mesa-$VERSION.tar.xz" | sha256sum -c --quiet
 	rm -rf mesa-$VERSION build-*
 	tar xJf mesa-$VERSION.tar.xz
-	for p in "$ROOT"/tools/mesa/*.patch; do patch -s --no-backup-if-mismatch -d mesa-$VERSION -p1 < "$p"; done
+	for p in "${PATCH_FILES[@]}"; do patch -s --no-backup-if-mismatch -d mesa-$VERSION -p1 < "$p"; done
 	echo "$PATCHES" > mesa-$VERSION/.hakios-patches
 fi
 # ours, kept in the repository: always the current ones
@@ -96,16 +112,28 @@ endian = 'little'
 [properties]
 needs_exe_wrapper = true
 INI
-DRIVERS=${DRIVERS:-softpipe,freedreno}
 BUILD=build-${DRIVERS//,/-}
-[ -f $BUILD/build.ninja ] || meson setup $BUILD mesa-$VERSION --cross-file cross.ini --wrap-mode=nofallback \
-	--prefix=/redwood --libdir=lib --buildtype=release -Db_ndebug=true \
-	-Dplatforms= -Dgallium-drivers="$DRIVERS" -Dfreedreno-kmds=msm -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
-	-Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
-	-Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled -Dvalgrind=disabled \
-	-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled \
-	-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup.log
+if [ ! -f "$BUILD/build.ninja" ] || [ "$(cat "$BUILD/.hakios-config" 2>/dev/null)" != "$STAMP" ]; then
+	reconfigure=()
+	if [ -f "$BUILD/build.ninja" ]; then
+		reconfigure=(--reconfigure)
+	fi
+	# The library is shared with the window server. Only opt-in apps enable the cache at runtime.
+	meson setup "${reconfigure[@]}" "$BUILD" mesa-$VERSION --cross-file cross.ini --wrap-mode=nofallback \
+		--prefix=/redwood --libdir=lib --buildtype=release -Db_ndebug=true \
+		-Dplatforms= -Dgallium-drivers="$DRIVERS" -Dfreedreno-kmds=msm -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+		-Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=enabled -Dgles2=enabled -Dopengl=true \
+		-Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled -Dshader-cache-default=false -Dvalgrind=disabled \
+		-Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled -Dgallium-va=disabled \
+		-Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false > meson-setup.log
+	printf '%s\n' "$STAMP" > "$BUILD/.hakios-config"
+fi
 ninja -C $BUILD > ninja.log
+# The archives HakiosMetal links (userland/build.sh); Mesa's default target does not make the first of them.
+ninja -C $BUILD src/compiler/air/libair.a src/freedreno/ir3/libfreedreno_ir3.a src/freedreno/isa/libir3encode.a \
+	src/freedreno/isa/libir3decode.a src/compiler/isaspec/libisaspec.a src/compiler/nir/libnir.a src/compiler/libcompiler.a \
+	src/freedreno/fdl/libfreedreno_layout.a src/freedreno/common/libfreedreno_common.a src/util/libmesa_util.a \
+	src/util/libmesa_util_sse41.a src/util/blake3/libblake3.a src/c11/impl/libmesa_util_c11.a >> ninja.log
 # air_run draws with a translated Metal shader and reads the pixels back; it is
 # the only way to find out whether the Adreno takes work that did not come from
 # the window server. Built only when asked, since it is a test program.
@@ -120,6 +148,6 @@ install_name_tool -id /redwood/lib/libOSMesa.8.dylib out/libOSMesa.8.dylib
 nm -gU out/libOSMesa.8.dylib | awk '$3 ~ /^_gl/ { print substr($3, 2) }' > out/exported-gl.txt
 cp mesa-$VERSION/src/mapi/glapi/registry/gl.xml out/gl.xml
 # (userland/build.sh comes here again when this no longer matches)
-cat "$ROOT"/tools/mesa/*.patch "$ROOT"/tools/mesa/hakios-drm/* | sha256sum > out/built-from
+printf '%s\n' "$STAMP" > out/built-from
 echo "mk-mesa.sh: Mesa $VERSION ($DRIVERS): $B/out/libOSMesa.8.dylib, $(stat -c %s out/libOSMesa.8.dylib) bytes," \
 	"$(wc -l < out/exported-gl.txt) gl* functions"
