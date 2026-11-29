@@ -59,7 +59,7 @@ TESTS     = $(wildcard tests/*_test.cpp) tests/main.cpp
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
 $(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) tests/test.hpp tools/hm_seed.hpp \
-		$(wildcard ../userland/src/hm_ca_cover.h ../userland/src/hm_ca_label.h ../userland/src/hm_ca_diag.h ../userland/src/hm_ca_tint_bc.h) $(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
+		$(wildcard ../userland/src/hm_ca_cover.h ../userland/src/hm_ca_label.h ../userland/src/hm_ca_diag.h ../userland/src/hm_ca_tint_bc.h ../userland/src/hm_ca_uber.h) $(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -pthread -o $@ $(HOST) $(TESTS) $(HOSTLIBS)
 

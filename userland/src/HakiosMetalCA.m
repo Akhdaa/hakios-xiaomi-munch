@@ -1,3 +1,4 @@
+/* Deferred completion and buffer-to-texture copy checks from oosexgang/hakios-xnu-kernel d7170b7f. */
 /*
  * (hakios) This is vcvkk's plug-in (github.com/vcvkk/darwin-redwood, branch hakios-workspace, userland/src/HakiosMetal.m
  * at eb9fdf5), the one that serves CoreAnimation's window server, with what this tree adds for it: CoreAnimation's
@@ -111,6 +112,7 @@
 #include "hakios-metal/hakios_metal.h"
 #include "hm_ca_cover.h"           /* the vertex coverage guard's candidate order (spec metal-ca-render-glitch) */
 #include "hm_ca_label.h"           /* fragment labels, their stand-ins and the D2 fallback (spec metal-ca-reachability-pink) */
+#include "hm_ca_uber.h"            /* CoreAnimation's uber shader and its 52-byte configuration (spec metal-ca-uber-variants) */
 #include "hm_ca_diag.h"            /* run B's diagnostics of the same spec: metal_ca_tint, raw planar surfaces, target kinds */
 #include "hm_ca_tint_bc.h"         /* metal_ca_tint's two one-colour fragment functions (hm-ca-tint-bc.sh) */
 
@@ -1232,6 +1234,10 @@ HM_REFUSES_OUT_LOUD
 	int _specBinding;
 	unsigned _specLength;
 	NSMutableDictionary *_specialised;
+	unsigned _specKeyLength;    /* _specLength, or 49 for CoreAnimation's uber configuration (U2) */
+	uint8_t _specFold[256];
+	BOOL _specReady, _specMasked;   /* published under @synchronized(self), then immutable */
+	hakios_metal_buffer *_uberConfig;   /* D2 (a): the configuration, bound at buffer 0 of every draw; NULL: none */
 	NSString *_hakiosLeftOut;   /* D2 (hm_ca_left_out_for): the fragment label whose draws are left out; nil: drawn */
 	NSString *_hakiosAsked, *_hakiosGiven;   /* metal_fps (hm_ca_drawn_note): the fragment label the library lacks and its
 						  * stand-in (nil: left out); nil, nil for every other pipeline */
@@ -1250,6 +1256,11 @@ HM_REFUSES_OUT_LOUD
 - (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
 				     fresh:(NSData **)fresh;
 - (BOOL)hakiosSpecialises;   /* hakiosKeepFragment: kept the fragment: an uber shader's pipeline */
+- (NSData *)hakiosSpecialiseKeyForBytes:(const uint8_t *)bytes;
+- (void)hakiosPrewarmSpecialisations;
+- (BOOL)hakiosSpecialiseKey:(NSData *)key;
+- (void)hakiosUberConfig:(const uint8_t *)config device:(hakios_metal_device *)device;
+- (hakios_metal_buffer *)hakiosUberConfigBuffer;
 - (int)hakiosSpecBinding;
 - (void)hakiosTintWith:(hakios_metal_program *)tint;   /* metal_ca_tint: the state takes TINT (NULL: none) */
 - (hakios_metal_program *)hakiosTint;
@@ -1276,6 +1287,7 @@ HM_REFUSES_OUT_LOUD
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
 	NSError *_error;
 	BOOL _committed;
+	BOOL _completedTaken;                    /* (under @synchronized) hakiosCompletedNow has taken _completed: a handler now is run at once */
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
 	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
@@ -1926,6 +1938,76 @@ hm_ca_left_out_for(id function, NSString *pipeline, NSString *chosen, enum hm_ca
 }
 
 /*
+ * Spec metal-ca-uber-variants on the A650: boot-arg metal_ca_uber=0 brings back the behaviour before it (a missing label
+ * left out, an uber draw without its specialisation drawn with the general program, specialisations keyed on all 52
+ * bytes). Read once.
+ */
+static BOOL
+hm_ca_uber_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+
+		on = !(sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_ca_uber=0") != NULL);
+	}
+	return on != 0;
+}
+
+/*
+ * D2 (a): the uber shader for a fragment label the library lacks, when hm_ca_uber_config() decodes it: the library's
+ * A2Xghfc (or A3Xghfc) module, or nil with *WHY. *CONFIG gets the label's 52 bytes.
+ */
+static NSData *
+hm_ca_uber_for(NSString *label, uint8_t config[HM_CA_UBER_CONFIG_SIZE], const char **why)
+{
+	const char *spec = [label UTF8String];
+	const int module = hm_ca_uber_module(spec);
+
+	*why = NULL;
+	if (!hm_ca_uber_on()) {
+		*why = "metal_ca_uber=0";
+		return nil;
+	}
+	if (!hm_ca_uber_config(spec, config, why)) return nil;
+	NSData *air = module == 3 ? hm_ca_variants[@HM_CA_LABEL_PREFIX "A3Xghfc"] : hm_ca_variants[@HM_CA_LABEL_PREFIX "A2Xghfc"];
+	if (air == nil) *why = "the library's uber module is not here";
+	return air;
+}
+
+
+/* once per label: the line that says a missing label is drawn by the uber shader (CONFIG), or why it is not */
+static void
+hm_ca_uber_line(NSString *label, const uint8_t *config, const char *why)
+{
+	static NSMutableSet *told;
+	static dispatch_once_t once;
+	const size_t plen = sizeof(HM_CA_LABEL_PREFIX) - 1;
+	const char *spec = [label UTF8String];
+	char hex[2 * HM_CA_UBER_CONFIG_SIZE + 1], clock[16];
+	BOOL first;
+
+	dispatch_once(&once, ^{
+		told = [[NSMutableSet alloc] init];
+	});
+	@synchronized (told) {
+		first = ![told containsObject:label];
+		if (first) [told addObject:label];
+	}
+	if (!first || spec == NULL) return;
+	if (strncmp(spec, HM_CA_LABEL_PREFIX, plen) == 0) spec += plen;
+	hm_device_clock(clock, sizeof(clock));
+	if (config != NULL) {
+		for (unsigned i = 0; i < HM_CA_UBER_CONFIG_SIZE; i++) snprintf(hex + 2 * i, 3, "%02x", config[i]);
+		hm_print("uber: %s CoreAnimation's %s is drawn by the uber shader for configuration %s\n", clock, spec, hex);
+	} else {
+		hm_print("uber: %s CoreAnimation's %s stays left out: %s\n", clock, spec, why != NULL ? why : "?");
+	}
+}
+
+/*
  * metal_fps (spec metal-ca-reachability-pink, task 5.3): the draws of pipelines whose fragment label the library lacks,
  * by asked label, given label (none: left out by D2) and target, over the 2 s of the fps lines: how many, the union of
  * their scissor rectangles (or viewports, or the whole target when neither is set), the target's pixel format and size.
@@ -1994,7 +2076,11 @@ hm_ca_drawn_report(void)
 	for (unsigned k = 0; k < hm_ca_drawn.count; k++) {
 		const unsigned w = hm_ca_drawn.e[k].x1 - hm_ca_drawn.e[k].x0, h = hm_ca_drawn.e[k].y1 - hm_ca_drawn.e[k].y0;
 
-		if (hm_ca_drawn.e[k].given[0] != '\0') {
+		if (strcmp(hm_ca_drawn.e[k].given, "(uber)") == 0) {
+			hm_print("fps: ... uber drawn: CoreAnimation's %s by the uber shader: %u draws over %ux%u at (%u,%u) of a %ux%u target of "
+				 "pixel format %u; device time %s\n", hm_ca_drawn.e[k].asked, hm_ca_drawn.e[k].draws, w, h, hm_ca_drawn.e[k].x0,
+				 hm_ca_drawn.e[k].y0, hm_ca_drawn.e[k].width, hm_ca_drawn.e[k].height, hm_ca_drawn.e[k].format, clock);
+		} else if (hm_ca_drawn.e[k].given[0] != '\0') {
 			char differs[256];
 
 			hm_ca_label_difference(hm_ca_drawn.e[k].asked, hm_ca_drawn.e[k].given, differs, sizeof(differs));
@@ -3884,6 +3970,11 @@ hm_describe_function(id f)
 	/* D2: a run-time fragment label with no same-effect variant gets a fragment stage that writes nothing (NULL bitcode:
 	 * hakios-metal's null_fs), and the state leaves its draws out (below, and hakiosDrawOnce) */
 	NSString *leftOut = hm_ca_left_out_for(fs, [descriptor label], fsChosen, hm_ca_nearest_mode());
+	/* D2 (a), spec metal-ca-uber-variants: before leaving it out, the uber shader with the label's configuration */
+	uint8_t uberConfig[HM_CA_UBER_CONFIG_SIZE];
+	const char *uberWhy = NULL;
+	NSData *uberAir = leftOut != nil ? hm_ca_uber_for(leftOut, uberConfig, &uberWhy) : nil;
+	BOOL uberUsed = NO;
 	if (leftOut != nil) {
 		fsAir = nil;
 	}
@@ -3906,9 +3997,27 @@ hm_describe_function(id f)
 		if ([cached isKindOfClass:[NSString class]] && hm_ca_variants[cached] != nil) {
 			vsDrawn = hm_ca_variants[cached];
 		}
-		program = hakios_metal_program_new_bitcode_constants([vsDrawn bytes], [vsDrawn length], vsConstants, vsCount, fsAir != nil ? [fsAir bytes] : NULL,
-								     fsAir != nil ? [fsAir length] : 0,
-								     fsConstants, fsCount, format);
+		program = NULL;
+		if (uberAir != nil) {
+			/* the label's own vertex stage and the uber fragment stage compiled for the configuration from the start (cached
+			 * and seedable as any stage): no general program, no draw waiting */
+			program = hakios_metal_program_new_bitcode_known([vsAir bytes], [vsAir length], vsConstants, vsCount, [uberAir bytes], [uberAir length], NULL, 0,
+									 format, 0, uberConfig, sizeof(uberConfig));
+			if (program == NULL) uberWhy = hakios_metal_error();
+			hm_ca_uber_line(leftOut, program != NULL ? uberConfig : NULL, uberWhy);
+			if (program != NULL) {
+				leftOut = nil;          /* (drawn: the state does not leave its draws out) */
+				fsAir = uberAir;
+				uberUsed = YES;
+			}
+		} else if (leftOut != nil && uberWhy != NULL) {
+			hm_ca_uber_line(leftOut, NULL, uberWhy);
+		}
+		if (program == NULL) {
+			program = hakios_metal_program_new_bitcode_constants([vsDrawn bytes], [vsDrawn length], vsConstants, vsCount, fsAir != nil ? [fsAir bytes] : NULL,
+									     fsAir != nil ? [fsAir length] : 0,
+									     fsConstants, fsCount, format);
+		}
 		if (vsDrawn != vsAir && (program == NULL || hakios_metal_program_link_note(program)[0] != '\0')) {
 			/* (the cached label does not cover this pipeline -- its fragment constants differ: the selected one, and the
 			 * guard, as for a first pipeline) */
@@ -4087,7 +4196,10 @@ hm_describe_function(id f)
 
 		if (state != nil && fsAir != nil) [state hakiosKeepFragment:fsAir constants:fc count:count];
 		if (state != nil && leftOut != nil) [state hakiosLeaveOut:leftOut];
-		if (state != nil && standInFor != nil) [state hakiosStandInFor:standInFor given:leftOut != nil ? nil : fsChosen];
+		if (state != nil && uberUsed) [state hakiosUberConfig:uberConfig device:_gpu];
+		/* (a label drawn by the uber shader is not "left out": its given program is named "(uber)"; before 19 November the fps
+		 * lines said "left out (D2)" for it, standInFor being taken from leftOut before the uber substitution cleared it) */
+		if (state != nil && standInFor != nil) [state hakiosStandInFor:standInFor given:uberUsed ? @"(uber)" : leftOut != nil ? nil : fsChosen];
 		if (state != nil && hm_ca_tint() != 0 && hakios_metal_gpu_id(_gpu) == HM_CA_DIAG_A650 &&
 		    (leftOut != nil || (hm_ca_tint() >= 2 && [state hakiosSpecialises]))) {
 			/* metal_ca_tint (run B's diagnostic): a left-out pipeline's draws in green, an uber shader's own ones in cyan */
@@ -6190,10 +6302,12 @@ HM_REFUSES_OUT_LOUD
 
 - (NSError *)error
 {
-	@synchronized (self) {
-		if (_error == nil && hakios_metal_cb_status(_cb) == HAKIOS_METAL_ERROR) {
-			NSString *why = [NSString stringWithUTF8String:hakios_metal_cb_error(_cb)];
+	/* A deferred commit can complete on the recording thread and enter this method. */
+	BOOL failed = hakios_metal_cb_status(_cb) == HAKIOS_METAL_ERROR;
+	NSString *why = failed ? [NSString stringWithUTF8String:hakios_metal_cb_error(_cb)] : nil;
 
+	@synchronized (self) {
+		if (_error == nil && failed) {
 			_error = [[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
 						  userInfo:@{ NSLocalizedDescriptionKey: why != nil ? why : @"(no reason recorded)" }] retain];
 		}
@@ -6281,6 +6395,73 @@ hm_store_of(MTLRenderPassColorAttachmentDescriptor *c, NSUInteger i, unsigned *s
 	return YES;
 }
 
+/* metal_fps (Reachability pink, 19 November): the M1 replay of CoreAnimation's own uber shader showed that Tbds draws
+ * attachment 1 wherever its mask is 0, so the flat (89,20,89) top is attachment 1's content. Once per kind of attachment 1
+ * of a pass whose attachment 0 is at least 1000x1000: its format, size, storage, usage, label, load/store action and clear
+ * colour; and which of these a Tbds draw finds (hm_ca_att1_tbds). */
+static NSMutableDictionary *hm_ca_att1_seen;   /* NSValue of the hakios texture -> its description */
+
+static void
+hm_ca_att1_note(id t0, id t, MTLRenderPassColorAttachmentDescriptor *c, const void *hakios)
+{
+	static NSMutableSet *kinds;
+	static unsigned told;
+	MTLClearColor cc;
+	NSString *label, *kind, *desc;
+
+	if (!hm_fps_on() || t0 == nil || [t0 width] < 1000 || [t0 height] < 1000) {
+		return;
+	}
+	/* (cheap for a texture already noted -- once per pass otherwise: no strings made, 20 November) */
+	@synchronized ([HakiosMetalTexture class]) {
+		if (hm_ca_att1_seen != nil && ([hm_ca_att1_seen objectForKey:[NSValue valueWithPointer:hakios]] != nil ||
+		    [hm_ca_att1_seen count] >= 256)) {
+			return;
+		}
+	}
+	cc = [c clearColor];
+	label = [t label];
+	kind = [NSString stringWithFormat:@"format %lu %lux%lu storage %lu usage %#lx label \"%@\" load %lu store %lu clear (%.3f %.3f %.3f %.3f)",
+		(unsigned long)[t pixelFormat], (unsigned long)[t width], (unsigned long)[t height], (unsigned long)[t storageMode],
+		(unsigned long)[t usage], label != nil ? label : @"", (unsigned long)[c loadAction], (unsigned long)[c storeAction],
+		cc.red, cc.green, cc.blue, cc.alpha];
+	desc = [NSString stringWithFormat:@"%@ (attachment 0: format %lu %lux%lu label \"%@\")", kind, (unsigned long)[t0 pixelFormat],
+		(unsigned long)[t0 width], (unsigned long)[t0 height], [t0 label] != nil ? [t0 label] : @""];
+	@synchronized ([HakiosMetalTexture class]) {
+		if (kinds == nil) kinds = [[NSMutableSet alloc] init];
+		if (hm_ca_att1_seen == nil) hm_ca_att1_seen = [[NSMutableDictionary alloc] init];
+		if ([hm_ca_att1_seen count] < 256) [hm_ca_att1_seen setObject:desc forKey:[NSValue valueWithPointer:hakios]];
+		if ([kinds containsObject:kind] || told >= 48) return;
+		[kinds addObject:kind];
+		told++;
+	}
+	hm_print("att1: a pass's attachment 1 (%p): %s\n", hakios, [desc UTF8String]);
+}
+
+/* metal_fps: once per attachment 1 texture a Tbds draw meets (at most 24), what hm_ca_att1_note saw of it and the load
+ * action the pass still has for it (a Clear not yet spent, or Load) */
+static void
+hm_ca_att1_tbds(NSString *asked, const struct hakios_metal_render_pass *pass)
+{
+	static NSMutableSet *met;
+	NSString *desc = nil;
+	const void *t = pass->more[0].texture;
+
+	if (asked == nil || ![asked hasPrefix:@"Tbds"]) {
+		return;
+	}
+	@synchronized ([HakiosMetalTexture class]) {
+		NSValue *key = [NSValue valueWithPointer:t];
+
+		if (met == nil) met = [[NSMutableSet alloc] init];
+		if ([met containsObject:key] || [met count] >= 24) return;
+		[met addObject:key];
+		if (t != NULL) desc = [hm_ca_att1_seen objectForKey:key];
+	}
+	hm_print("att1: %s draws with attachment 1 %p (load action now %u): %s\n", [asked UTF8String], t, pass->more[0].load_action,
+		 t == NULL ? "no attachment 1 in this pass" : desc != nil ? [desc UTF8String] : "not seen by att1 (attachment 0 under 1000x1000)");
+}
+
 static BOOL
 hm_read_render_pass(MTLRenderPassDescriptor *d, struct hakios_metal_render_pass *pass, HakiosMetalTexture **texture, char *why, size_t size)
 {
@@ -6329,6 +6510,7 @@ hm_read_render_pass(MTLRenderPassDescriptor *d, struct hakios_metal_render_pass 
 			m->clear_color[1] = cc.green;
 			m->clear_color[2] = cc.blue;
 			m->clear_color[3] = cc.alpha;
+			if (i == 1) hm_ca_att1_note(t0, t, c, m->texture);
 		}
 	}
 	if (t0 != nil && ![t0 isKindOfClass:[HakiosMetalTexture class]]) {
@@ -6711,7 +6893,8 @@ hm_perf_stage(const hakios_metal_stage_event *e, void *context)
 	else if (e->source == 2) hm_perf.fromSeed++;
 	else hm_perf.compiled++;
 	hm_perf.compileTime += e->microseconds / 1e6;
-	miss = e->compiled && e->source == 0 && hm_perf.misses < HM_PERF_MISSES ? ++hm_perf.misses : 0;
+	/* The host replay log describes whole-buffer specializations. Masked stages still count above. */
+	miss = e->compiled && e->source == 0 && e->known_fold == NULL && hm_perf.misses < HM_PERF_MISSES ? ++hm_perf.misses : 0;
 	pthread_mutex_unlock(&hm_perf.lock);
 	if (miss == 0) return;
 	CC_SHA256(e->bitcode, (CC_LONG)e->size, sha);
@@ -7757,6 +7940,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	@synchronized (self) {
 		completed = _completed;
 		_completed = nil;
+		_completedTaken = YES;
 	}
 	for (id handler in completed) {
 		[self hakiosDeliver:(MTLCommandBufferHandler)handler];
@@ -7790,7 +7974,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		return;
 	}
 	@synchronized (self) {
-		if (hakios_metal_cb_status(_cb) < HAKIOS_METAL_COMPLETED) {
+		if (!_completedTaken) {
 			if (_completed == nil) {
 				_completed = [[NSMutableArray alloc] init];
 			}
@@ -8117,6 +8301,12 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	if (to == NULL) {
 		return;
 	}
+	if (sourceSize.width > UINT32_MAX || sourceSize.height > UINT32_MAX || sourceSize.depth > UINT32_MAX ||
+	    destinationOrigin.x > UINT32_MAX || destinationOrigin.y > UINT32_MAX || destinationOrigin.z > UINT32_MAX ||
+	    destinationLevel > UINT32_MAX || destinationSlice > UINT32_MAX) {
+		hakios_metal_cb_refuse(cb, "a buffer-to-texture copy exceeds the supported coordinate range");
+		return;
+	}
 	[_commandBuffer hakiosKeepTarget:destinationTexture];
 	/* a layer of an array or cube, or planes of a 3D texture: the processor copies them out of the buffer's shared memory
 	 * when the copy is encoded, as for block formats below -- the 2D copy writes one 2D image, and Resident Evil 4 fills
@@ -8128,6 +8318,8 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 		const BOOL planes = hakios_metal_texture_type(to) == MTLTextureType3D;
 
 		if (base == NULL || (!planes && sourceSize.depth != 1) ||
+		    hakios_metal_buffer_holds_region(from, sourceOffset, to, (unsigned)sourceSize.width, (unsigned)sourceSize.height,
+						     (unsigned)sourceSize.depth, sourceBytesPerRow, sourceBytesPerImage) != 0 ||
 		    hakios_metal_texture_replace_3d(to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x, (unsigned)destinationOrigin.y,
 						    (unsigned)(planes ? destinationOrigin.z : destinationSlice), (unsigned)sourceSize.width,
 						    (unsigned)sourceSize.height, (unsigned)sourceSize.depth, base + sourceOffset, sourceBytesPerRow,
@@ -8164,7 +8356,9 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 		if (format >= 130 && format <= 236) {
 			const uint8_t *base = hakios_metal_buffer_contents(from);
 
-			if (base == NULL || hakios_metal_texture_replace_level(to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
+			if (base == NULL || hakios_metal_buffer_holds_region(from, sourceOffset, to, (unsigned)sourceSize.width,
+									     (unsigned)sourceSize.height, 0, sourceBytesPerRow, 0) != 0 ||
+			    hakios_metal_texture_replace_level(to, (unsigned)destinationLevel, (unsigned)destinationOrigin.x,
 									       (unsigned)destinationOrigin.y, (unsigned)sourceSize.width,
 									       (unsigned)sourceSize.height, base + sourceOffset, sourceBytesPerRow) != 0) {
 				hm_print("refused: a buffer-to-texture copy of %lux%lu at (%lu, %lu) into block format %u: %s\n", (unsigned long)sourceSize.width,
@@ -8731,6 +8925,7 @@ HM_REFUSES_OUT_LOUD
 	[_specialised release];
 	[_fsAir release];
 	[_hakiosLeftOut release];
+	if (_uberConfig != NULL) hakios_metal_buffer_free(_uberConfig);
 	[_hakiosAsked release];
 	[_hakiosGiven release];
 	if (_tint != NULL) {
@@ -8752,6 +8947,20 @@ HM_REFUSES_OUT_LOUD
 }
 
 - (NSString *)hakiosLeftOut { return _hakiosLeftOut; }
+
+/* D2 (a), spec metal-ca-uber-variants: the 52 bytes of the configuration the uber stage was compiled for, in a buffer of
+ * the state's own that every draw binds at fragment buffer 0 (the uber shader's), so that whatever the fold left reading
+ * it reads the right bytes, whatever CoreAnimation bound there for the label it asked for */
+- (void)hakiosUberConfig:(const uint8_t *)config device:(hakios_metal_device *)device
+{
+	if (_uberConfig != NULL) hakios_metal_buffer_free(_uberConfig);
+	_uberConfig = hakios_metal_buffer_new(device, HM_CA_UBER_CONFIG_SIZE);
+	if (_uberConfig != NULL && hakios_metal_buffer_contents(_uberConfig) != NULL) {
+		memcpy(hakios_metal_buffer_contents(_uberConfig), config, HM_CA_UBER_CONFIG_SIZE);
+	}
+}
+
+- (hakios_metal_buffer *)hakiosUberConfigBuffer { return _uberConfig; }
 
 - (void)hakiosStandInFor:(NSString *)asked given:(NSString *)given
 {
@@ -8790,6 +8999,31 @@ hm_spec_off(void)
 	return off != 0;
 }
 
+static dispatch_queue_t
+hm_specialise_queue(void)
+{
+	static dispatch_queue_t queue;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		queue = dispatch_queue_create("hakios.metal.specialise", DISPATCH_QUEUE_SERIAL);
+	});
+	return queue;
+}
+
+/* metal_spec_control=1: analyze the shader to specialize only on its control bytes. */
+static BOOL
+hm_spec_control(void)
+{
+	static BOOL enabled;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		enabled = hm_boot_arg_set("metal_spec_control=1");
+	});
+	return enabled;
+}
+
 /* An uber shader -- a fragment stage of thousands of instructions that reads a small constant buffer -- takes its path
  * through them by that buffer's bytes in every fragment: CoreAnimation's fixed_frag_lph_cpf is 15 000 instructions and
  * one of its draws took 9.6 ms over 1.2 million pixels with its textures' reads gone or not, when the path its
@@ -8813,66 +9047,172 @@ hm_spec_off(void)
 	_fsConstantCount = count < 64 ? count : 64;
 	memcpy(_fsConstants, constants, _fsConstantCount * sizeof(*constants));
 	_specialised = [[NSMutableDictionary alloc] init];
+	/*
+	 * Spec metal-ca-uber-variants (U2): CoreAnimation's uber shader (a 52-byte configuration) keyed on its bytes 0-48, and
+	 * the configurations known to be drawn specialised now, so that their draws find them ready (with the seed: at once)
+	 */
+	_specKeyLength = _specLength;
+	if (_specLength == HM_CA_UBER_CONFIG_SIZE && hm_ca_uber_on()) {
+		_specKeyLength = hm_ca_uber_key_length(_specLength);
+	}
+	if (!hm_spec_control()) {
+		_specReady = YES;
+		[self hakiosPrewarmSpecialisations];
+		return;
+	}
+
+	[self retain];
+	dispatch_async(hm_specialise_queue(), ^{
+		uint8_t fold[256];
+		unsigned control = 0;
+		const int result = hakios_metal_function_control_bytes([_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount,
+								      (unsigned)_specBinding, _specKeyLength, fold);
+		if (result == 0) {
+			for (unsigned i = 0; i < _specKeyLength; i++) control += fold[i] != 0;
+		}
+		const BOOL masked = control != 0 && control < _specKeyLength;
+		@synchronized(self) {
+			if (masked) memcpy(_specFold, fold, _specKeyLength);
+			_specMasked = masked;
+			_specReady = YES;
+		}
+		if (hm_fps_on()) {
+			hm_print("specialise: %s buffer %d: %u of %u control bytes%s\n", hakios_metal_program_name(_program), _specBinding,
+				 control, _specKeyLength, masked ? "" : " (using the existing key)");
+		}
+		[self hakiosPrewarmSpecialisations];
+		[self release];
+	});
+}
+
+- (NSData *)hakiosSpecialiseKeyForBytes:(const uint8_t *)bytes
+{
+	if (!_specMasked) return [NSData dataWithBytes:bytes length:_specKeyLength];
+	uint8_t key[256];
+
+	for (unsigned i = 0; i < _specKeyLength; i++) key[i] = _specFold[i] != 0 ? bytes[i] : 0;
+	return [NSData dataWithBytes:key length:_specKeyLength];
+}
+
+- (void)hakiosPrewarmSpecialisations
+{
+	if (_specLength == HM_CA_UBER_CONFIG_SIZE && hm_ca_uber_on()) {
+		for (unsigned i = 0; i < hm_ca_uber_known_count(); i++) {
+			[self hakiosSpecialiseKey:[self hakiosSpecialiseKeyForBytes:hm_ca_uber_known(i)]];
+		}
+	}
 }
 
 /* the program for a draw whose fragment buffers are BUFFERS: the one compiled for what the deciding buffer holds, or
  * the pipeline's own while that one compiles (on a queue of its own: a compilation is 0.4 s on the host, and a frame
  * must not wait for it). 64 contents at most a pipeline; past them the pipeline's own. */
+/* KEY's specialisation started on the specialise queue unless it is there, compiling, failed, or the pipeline has its 128
+ * (64 before spec metal-ca-uber-variants); YES when started */
+- (BOOL)hakiosSpecialiseKey:(NSData *)key
+{
+	BOOL start = NO;
+
+	@synchronized(self) {
+		if ([_specialised objectForKey:key] == nil && [_specialised count] < 128) {
+			[_specialised setObject:[NSNull null] forKey:key];
+			start = YES;
+		}
+	}
+	if (!start) return NO;
+	/*
+	 * Each configuration once per process, as hex: what a later run is seeded or prewarmed with (spec metal-ca-uber-variants
+	 * task 1a/1b; run C's log had the sizes only, so its 49-byte specialisations could not be compiled on the host). Only
+	 * CoreAnimation's configuration bytes: no shader code.
+	 */
+	if (!_specMasked) {
+		static NSMutableSet *said;
+		static dispatch_once_t said_once;
+		BOOL fresh = NO;
+
+		dispatch_once(&said_once, ^{
+			said = [[NSMutableSet alloc] init];
+		});
+		@synchronized(said) {
+			if ([said count] < 512 && ![said containsObject:key]) {
+				[said addObject:key];
+				fresh = YES;
+			}
+		}
+		if (fresh) {
+			char hex[2 * 64 + 1];
+			const uint8_t *k = [key bytes];
+			NSUInteger n = [key length] < 64 ? [key length] : 64;
+
+			for (NSUInteger i = 0; i < n; i++) {
+				snprintf(hex + 2 * i, 3, "%02x", k[i]);
+			}
+			hex[2 * n] = 0;
+			hm_print("specialise key: %s buffer %d, %u bytes: %s\n", hakios_metal_program_name(_program), _specBinding,
+				 (unsigned)[key length], hex);
+		}
+	}
+	[self retain];
+	dispatch_async(hm_specialise_queue(), ^{
+		struct timespec t0, t1;
+
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		hakios_metal_program *p = hakios_metal_program_specialize_part(_program, [_fsAir bytes], [_fsAir length], _fsConstants,
+								      _fsConstantCount, (unsigned)_specBinding, [key bytes],
+								      _specMasked ? _specFold : NULL, [key length]);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		hm_perf_specialised(p, (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+		if (p == NULL) {
+			hm_print("specialise: %s for its buffer %d: %s; its own program goes on\n", hakios_metal_program_name(_program), _specBinding,
+				 hakios_metal_error());
+		} else if (hm_fps_on()) {
+			hm_print("specialise: %s for %u bytes of its buffer %d: %u instruction words, not %u, in %.0f ms\n", hakios_metal_program_name(_program),
+				 (unsigned)[key length], _specBinding, hakios_metal_program_stage_words(p, 1), hakios_metal_program_stage_words(_program, 1),
+				 (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
+		}
+		@synchronized(self) {
+			/* (a failed one is marked so: its draws go on with the pipeline's own program) */
+			[_specialised setObject:p != NULL ? (id)[NSValue valueWithPointer:p] : (id)@"failed" forKey:key];
+		}
+		[self release];
+	});
+	return YES;
+}
+
+/* the program for a draw whose fragment buffers are BUFFERS: the one compiled for what the deciding buffer holds. While
+ * that one compiles (on a queue of its own: a frame must not wait for it), the pipeline's own; for CoreAnimation's uber
+ * shader on the A650 (U2 (b), spec metal-ca-uber-variants) NULL instead: the draw is left out until it is ready, since
+ * the general program's colours on the phone are not proven (metal_ca_uber=0: the pipeline's own). 128 contents at most
+ * a pipeline; past them, and for a failed one, the pipeline's own. */
 - (hakios_metal_program *)hakiosProgramFor:(hakios_metal_buffer *const *)buffers offsets:(const uint64_t *)offsets count:(unsigned)count
 				     fresh:(NSData **)fresh   /* (non-NULL: set to the content when it is new to this pipeline) */
 {
-	static dispatch_queue_t compiling;
-	static dispatch_once_t once;
-
 	if (fresh != NULL) *fresh = nil;
 	if (_specBinding < 0 || (unsigned)_specBinding >= count || buffers[_specBinding] == NULL) return _program;
 	const uint8_t *bytes = (const uint8_t *)hakios_metal_buffer_contents(buffers[_specBinding]);
 	const uint64_t length = hakios_metal_buffer_length(buffers[_specBinding]), at = offsets[_specBinding];
 	if (bytes == NULL || at > length || length - at < _specLength) return _program;
-	NSData *key = [NSData dataWithBytes:bytes + at length:_specLength];
-	hakios_metal_program *found = _program;
-	BOOL start = NO;
+	const BOOL leaveWaiting = _specLength == HM_CA_UBER_CONFIG_SIZE && hm_ca_uber_on();
+	NSData *key = nil;
+	id have = nil;
 
 	@synchronized(self) {
-		id have = [_specialised objectForKey:key];
-
-		if ([have isKindOfClass:[NSValue class]]) {
-			found = (hakios_metal_program *)[have pointerValue];
-		} else if (have == nil && [_specialised count] < 64) {
-			[_specialised setObject:[NSNull null] forKey:key];
-			start = YES;
+		if (_specReady) {
+			key = [self hakiosSpecialiseKeyForBytes:bytes + at];
+			have = [_specialised objectForKey:key];
 		}
-		if (start || have == [NSNull null]) hm_perf_uber_wait();   /* (drawn with the uber program while this compiles) */
-		if (fresh != NULL && (start || (have == nil && [_specialised count] >= 64))) *fresh = key;
 	}
-	if (start) {
-		dispatch_once(&once, ^{
-			compiling = dispatch_queue_create("hakios.metal.specialise", DISPATCH_QUEUE_SERIAL);
-		});
-		[self retain];
-		dispatch_async(compiling, ^{
-			struct timespec t0, t1;
-
-			clock_gettime(CLOCK_MONOTONIC, &t0);
-			hakios_metal_program *p = hakios_metal_program_specialize(_program, [_fsAir bytes], [_fsAir length], _fsConstants, _fsConstantCount,
-										 (unsigned)_specBinding, [key bytes], [key length]);
-			clock_gettime(CLOCK_MONOTONIC, &t1);
-			hm_perf_specialised(p, (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
-			if (p == NULL) {
-				hm_print("specialise: %s for its buffer %d: %s; its own program goes on\n", hakios_metal_program_name(_program), _specBinding,
-					 hakios_metal_error());
-			} else if (hm_fps_on()) {
-				hm_print("specialise: %s for %u bytes of its buffer %d: %u instruction words, not %u, in %.0f ms\n", hakios_metal_program_name(_program),
-					 _specLength, _specBinding, hakios_metal_program_stage_words(p, 1), hakios_metal_program_stage_words(_program, 1),
-					 (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
-			}
-			@synchronized(self) {
-				if (p != NULL) [_specialised setObject:[NSValue valueWithPointer:p] forKey:key];
-			}
-			[self release];
-		});
+	if (key == nil) {
+		hm_perf_uber_wait();
+		return leaveWaiting ? NULL : _program;
 	}
-	return found;
+	if ([have isKindOfClass:[NSValue class]]) return (hakios_metal_program *)[have pointerValue];
+	if ([have isKindOfClass:[NSString class]]) return _program;    /* (its specialisation failed) */
+	BOOL waiting = have != nil;
+	if (have == nil) waiting = [self hakiosSpecialiseKey:key];     /* (NO: past the 128) */
+	if (fresh != NULL && have == nil && !_specMasked) *fresh = key;
+	if (!waiting) return _program;
+	hm_perf_uber_wait();   /* (left out, or drawn with the uber program, while this compiles) */
+	return leaveWaiting ? NULL : _program;
 }
 
 /* The base's uniqueIdentifier is a nil-stub and its gpuResourceID is the resourceIndex ivar (0): a pipeline would be
@@ -9712,6 +10052,7 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		[self hakiosDrawArea:&x y:&y width:&w height:&h targetWidth:&tw targetHeight:&th];
 		hm_ca_drawn_note([_pipeline hakiosAsked], [_pipeline hakiosGiven], x, y, w, h,
 				 _colorTexture != nil ? (unsigned)[_colorTexture pixelFormat] : 0, tw, th);
+		hm_ca_att1_tbds([_pipeline hakiosAsked], &_pass);
 	}
 	if ([_pipeline hakiosLeftOut] != nil && [_pipeline hakiosTint] == NULL) {
 		/* D2 (hm_ca_left_out_for): no program of the asked effect, so nothing is drawn; the pass's clears stay for its
@@ -9769,8 +10110,22 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		hm_ca_uber_note(hakios_metal_program_name([_pipeline hakiosProgram]), freshConfig, [_pipeline hakiosSpecBinding], x, y, w, h,
 				_colorTexture != nil ? (unsigned)[_colorTexture pixelFormat] : 0, tw, th);
 	}
-	if ([_pipeline hakiosLeftOut] == nil && [_pipeline hakiosTint] != NULL && program == [_pipeline hakiosProgram]) {
-		program = [_pipeline hakiosTint];   /* (metal_ca_tint=2: an uber shader drawn with its own program, in cyan) */
+	if ([_pipeline hakiosLeftOut] == nil && [_pipeline hakiosTint] != NULL && (program == [_pipeline hakiosProgram] || program == NULL) &&
+	    [_pipeline hakiosSpecialises]) {
+		program = [_pipeline hakiosTint];   /* (metal_ca_tint=2: an uber draw without its specialisation, in cyan) */
+	}
+	if (program == NULL) {
+		/* U2 (b), spec metal-ca-uber-variants: its specialisation compiles; this draw is left out (one to a few frames) */
+		return;
+	}
+	/* D2 (a): the uber pipeline of a missing label reads its configuration at fragment buffer 0, from the state */
+	uint64_t fsOffsets[HM_MAX_BUFFERS];
+	unsigned fsHighest = _fsHighest;
+	memcpy(fsOffsets, _fsOffsets, sizeof(fsOffsets));
+	if ([_pipeline hakiosUberConfigBuffer] != NULL && program != [_pipeline hakiosTint]) {
+		fs[0] = [_pipeline hakiosUberConfigBuffer];
+		fsOffsets[0] = 0;
+		if (fsHighest == 0) fsHighest = 1;
 	}
 
 	hm_dump_config(hakios_metal_program_name(program), fs, _fsOffsets, _fsHighest);
@@ -9804,11 +10159,11 @@ hm_trace_draw(const void *which, const char *program, const struct hakios_metal_
 		drawn = hakios_metal_cb_draw_indexed(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
 						     (unsigned)primitive, (unsigned)count, (unsigned)indexType, [(HakiosMetalBuffer *)indexBuffer hakiosBuffer],
 						     (uint64_t)indexOffset, (unsigned)instances, (int)baseVertex, (unsigned)baseInstance, vs, _vsOffsets, _vsHighest, fs,
-						     _fsOffsets, _fsHighest, fsTex, _fsHighestTexture, fsSamp, _fsHighestSampler);
+						     fsOffsets, fsHighest, fsTex, _fsHighestTexture, fsSamp, _fsHighestSampler);
 	} else {
 		drawn = hakios_metal_cb_draw3(cb, program, &_pass, _hasViewport ? &_viewport : NULL, _hasScissor ? &_scissor : NULL,
 					      (unsigned)primitive, (unsigned)start, (unsigned)count, (unsigned)instances, (unsigned)baseInstance,
-					      vs, _vsOffsets, _vsHighest, fs, _fsOffsets, _fsHighest, fsTex, _fsHighestTexture, fsSamp, _fsHighestSampler);
+					      vs, _vsOffsets, _vsHighest, fs, fsOffsets, fsHighest, fsTex, _fsHighestTexture, fsSamp, _fsHighestSampler);
 	}
 	if (coreBegan != 0) hm_fps_core(hm_now() - coreBegan);
 	if (drawn == 0 && _pass.visibility_mode != 0) {

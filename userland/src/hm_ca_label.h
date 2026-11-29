@@ -40,7 +40,11 @@
  * condition the rule checks itself: ±c only when neither label reads buffer 4 colorP (flag g or an input modifier
  * N<digit>), ±S1 only when neither label reads a destination attachment (a B part, T Tbds/Taup/Tvcm, flag g, an input
  * Idst or an input modifier M<digit>). +n and ±g are not harmless. */
-#define HM_CA_LABEL_HARMLESS "+c -c +x -x +u -u -n +S1 -S1"
+/* (spec metal-ca-uber-variants, 19 November: S1 is the destination attachment, byte 37 of the uber configuration, not a
+ * second sampler: a stand-in without it writes into attachment 0 what the label writes into attachment 1, proven on the
+ * host reference (logs/munch-metal/coreanimation/uber/s1-check.md). So ±S1 is no longer harmless; an S1 label the library
+ * lacks goes through the uber shader with byte 37 = 1, hm_ca_uber.h.) */
+#define HM_CA_LABEL_HARMLESS "+c -c +x -x +u -u -n"
 
 enum hm_ca_label_mode { HM_CA_LABEL_OLD, HM_CA_LABEL_NEW };
 

@@ -1,3 +1,4 @@
+/* Shared deferred-job completion counters and ordered refusals from oosexgang/hakios-xnu-kernel b38d5c99, d7170b7f. */
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -57,6 +58,7 @@ void noteStage(unsigned stage, const CompiledStage* s, const void* bitcode, size
         e.known_binding = known->binding;
         e.known = known->bytes.data();
         e.known_length = known->bytes.size();
+        e.known_fold = known->fold.empty() ? nullptr : known->fold.data();
     }
     e.cache_name = "";
     if (s != nullptr) {
@@ -88,29 +90,45 @@ public:
         more_.notify_all();
         thread_.join();
     }
-    void post(std::atomic<int>* pending, std::function<void()> f) {
+    void post(std::shared_ptr<std::atomic<int>> pending, std::function<void()> f) {
+        reapRetired();
         pending->fetch_add(1);
         {
             std::lock_guard<std::mutex> g(m_);
-            q_.push_back(Job{pending, std::move(f)});
+            q_.push_back(Job{std::move(pending), std::move(f)});
         }
         more_.notify_one();
     }
     // until the jobs posted for one command buffer are done
-    void drain(std::atomic<int>* pending) {
+    void drain(std::shared_ptr<std::atomic<int>> pending) {
         if (pending->load() == 0 || inWorker()) return;
+        reapRetired();
         std::unique_lock<std::mutex> g(m_);
         done_.wait(g, [&] { return pending->load() == 0; });
     }
     // until every job is done (before the caller records something itself)
     void drainAll() {
         if (inWorker()) return;
+        reapRetired();
         std::unique_lock<std::mutex> g(m_);
         done_.wait(g, [&] { return q_.empty() && !busy_; });
     }
     static bool inWorker() { return worker_; }
+    // hand a Deferrer reference that would otherwise be dropped on its own worker thread to a graveyard, let go later
+    // from a non-worker thread (reapRetired); joining a thread to itself would terminate the process
+    static void retire(std::shared_ptr<Deferrer> d) {
+        std::lock_guard<std::mutex> g(retireLock());
+        retired().push_back(std::move(d));
+    }
 private:
-    struct Job { std::atomic<int>* pending; std::function<void()> f; };
+    static std::mutex& retireLock() { static std::mutex m; return m; }
+    static std::vector<std::shared_ptr<Deferrer>>& retired() { static std::vector<std::shared_ptr<Deferrer>> v; return v; }
+    static void reapRetired() {
+        std::vector<std::shared_ptr<Deferrer>> dead;
+        { std::lock_guard<std::mutex> g(retireLock()); dead.swap(retired()); }
+        // (cleared here, off any worker thread: each Deferrer's own thread is joined by this one, never by itself)
+    }
+    struct Job { std::shared_ptr<std::atomic<int>> pending; std::function<void()> f; };
     void run() {
         worker_ = true;
         std::unique_lock<std::mutex> g(m_);
@@ -156,9 +174,9 @@ struct HmSurfaceTargets {
 };
 
 struct hakios_metal_device {
-    std::unique_ptr<Gpu> gpu;
+    std::shared_ptr<Gpu> gpu;
     std::shared_ptr<HmSurfaceTargets> targets = std::make_shared<HmSurfaceTargets>();
-    std::unique_ptr<CommandQueue> fillQueue;   // the device's own queue for the targets' first fill (destroyed before gpu)
+    std::shared_ptr<CommandQueue> fillQueue;   // the device's own queue for the targets' first fill (destroyed before gpu)
 };
 struct hakios_metal_buffer {
     std::shared_ptr<Buffer> buffer;
@@ -171,7 +189,7 @@ struct hakios_metal_kernel {
     std::shared_ptr<CompiledKernel> kernel;   // shared with every command buffer that dispatched it and has not completed
 };
 struct hakios_metal_queue {
-    std::unique_ptr<CommandQueue> queue;
+    std::shared_ptr<CommandQueue> queue;
     std::shared_ptr<Deferrer> deferrer;   // hakios_metal_queue_set_deferred's; destroyed first (its thread drains)
     std::shared_ptr<HmSurfaceTargets> targets;   // its device's
     ~hakios_metal_queue() { deferrer.reset(); }
@@ -187,7 +205,7 @@ struct hakios_metal_cb {
     std::vector<CommandBuffer::DrawTime> drawTimes;   // hakios_metal_cb_draw_time's, read at its first call (I 0)
     uint64_t indirectOffset = 0;
     std::shared_ptr<Deferrer> deferrer;   // the queue's, when it records deferred
-    std::atomic<int> pending{0};          // jobs posted for this buffer and not yet done
+    std::shared_ptr<std::atomic<int>> pending = std::make_shared<std::atomic<int>>(0);
     std::shared_ptr<HmSurfaceTargets> targets;   // its queue's device's surface targets
     size_t resolvedUses = 0;              // CommandBuffer::uses() already looked at by hakios_metal_cb_resolve_surface_targets
     // metal-ca-perf's measurement (hakios_metal_cb_damage_stats): what the last resolve found written into the targets
@@ -235,7 +253,7 @@ namespace {
 // the caller's (the handles are a shared_ptr each: a copy keeps the object alive whatever the caller frees meanwhile)
 bool deferring(hakios_metal_cb* cb) { return cb->deferrer != nullptr && !Deferrer::inWorker(); }
 void syncAll(hakios_metal_cb* cb) { if (cb->deferrer != nullptr) cb->deferrer->drainAll(); }
-void syncOne(hakios_metal_cb* cb) { if (cb->deferrer != nullptr) cb->deferrer->drain(&cb->pending); }
+void syncOne(hakios_metal_cb* cb) { if (cb->deferrer != nullptr) cb->deferrer->drain(cb->pending); }
 template <class H>
 struct Handles {
     std::vector<H> copies;
@@ -303,7 +321,7 @@ bool hakios_metal_chip_known(uint32_t chip) { return chip == 0 || chip == a6xx::
 
 static hakios_metal_device* deviceOn(std::unique_ptr<Transport> t) {
     auto* d = new hakios_metal_device;
-    d->gpu = std::make_unique<Gpu>(std::move(t));
+    d->gpu = std::make_shared<Gpu>(std::move(t));
     return d;
 }
 
@@ -852,7 +870,7 @@ hakios_metal_texture* hakios_metal_texture_new_iosurface_target(hakios_metal_dev
         }
         std::shared_ptr<Texture> t = Texture::make(*d->gpu, desc, &why);
         if (t == nullptr) return s;
-        if (d->fillQueue == nullptr) d->fillQueue = CommandQueue::make(*d->gpu, &why);
+        if (d->fillQueue == nullptr) d->fillQueue = CommandQueue::make(d->gpu, &why);
         if (d->fillQueue == nullptr) return s;
         std::shared_ptr<CommandBuffer> fill = d->fillQueue->commandBuffer();
         if (!fill->blit(*s->texture, 0, render::BlitRect{0, 0, width, height}, *t, 0, render::BlitRect{0, 0, width, height}, false)) return s;
@@ -1036,6 +1054,19 @@ int hakios_metal_texture_replace_level(hakios_metal_texture* t, unsigned level, 
     return 0;
 }
 
+int hakios_metal_buffer_holds_region(hakios_metal_buffer* b, uint64_t offset, hakios_metal_texture* t, unsigned w, unsigned h, unsigned d,
+                                     uint64_t bytesPerRow, uint64_t bytesPerImage) {
+    const uint64_t length = b->buffer->length();
+    uint64_t bytes = 0;
+    if (!t->texture->sourceBytes(w, h, d, bytesPerRow, bytesPerImage, &bytes) || offset > length || bytes > length - offset) {
+        failed("a copy of " + std::to_string(w) + " x " + std::to_string(h) + " x " + std::to_string(std::max(d, 1u)) + " " + t->texture->info().name +
+               " from offset " + std::to_string(offset) + " of a " + std::to_string(length) + "-byte buffer, rows " + std::to_string(bytesPerRow) +
+               " and images " + std::to_string(bytesPerImage) + " bytes apart: it reads past the buffer");
+        return -1;
+    }
+    return 0;
+}
+
 int hakios_metal_texture_read(hakios_metal_texture* t, unsigned x, unsigned y, unsigned w, unsigned h, void* bytes, uint64_t bytesPerRow) {
     return hakios_metal_texture_read_level(t, 0, x, y, w, h, bytes, bytesPerRow);
 }
@@ -1106,7 +1137,7 @@ int hakios_metal_kernel_resource_texture(hakios_metal_kernel* k, unsigned i, uns
 
 hakios_metal_queue* hakios_metal_queue_new(hakios_metal_device* d) {
     std::string why;
-    auto q = CommandQueue::make(*d->gpu, &why);
+    auto q = CommandQueue::make(d->gpu, &why);
     if (q == nullptr) {
         failed(why);
         return nullptr;
@@ -1117,11 +1148,19 @@ hakios_metal_queue* hakios_metal_queue_new(hakios_metal_device* d) {
     return r;
 }
 
-void hakios_metal_queue_free(hakios_metal_queue* q) { delete q; }
+void hakios_metal_queue_free(hakios_metal_queue* q) {
+    // (freed inside a deferred job's completion handler: the deferrer's reference to the graveyard, as hakios_metal_cb_free
+    // does, should it be the last; the CommandQueue itself goes with its last command buffer, wherever that is)
+    if (q != nullptr && Deferrer::inWorker() && q->deferrer != nullptr) Deferrer::retire(std::move(q->deferrer));
+    delete q;
+}
 
 void hakios_metal_queue_set_deferred(hakios_metal_queue* q, int on) {
     if (on && q->deferrer == nullptr) q->deferrer = std::make_shared<Deferrer>();
-    if (!on) q->deferrer.reset();
+    if (!on && q->deferrer != nullptr) {
+        if (Deferrer::inWorker()) Deferrer::retire(std::move(q->deferrer));
+        else q->deferrer.reset();
+    }
 }
 
 hakios_metal_cb* hakios_metal_cb_new(hakios_metal_queue* q) {
@@ -1140,6 +1179,11 @@ void hakios_metal_cb_free(hakios_metal_cb* cb) {
     CommandBuffer::Status s = cb->cb->status();
     if (s == CommandBuffer::kCommitted || s == CommandBuffer::kScheduled) {
         cb->cb->waitUntilCompleted();
+    }
+    if (Deferrer::inWorker() && cb->deferrer != nullptr) {
+        // freed from inside a deferred job, on the deferrer's own thread: hand its reference to the graveyard so that
+        // delete cb below cannot drop the last one here and join the worker thread to itself
+        Deferrer::retire(std::move(cb->deferrer));
     }
     delete cb;
 }
@@ -1287,12 +1331,12 @@ void hakios_metal_cb_damage_stats(hakios_metal_cb* cb, unsigned* copies, uint64_
 }
 
 void hakios_metal_cb_skip_refused(hakios_metal_cb* cb, int on) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, on] { cb->cb->setSkipRefused(on != 0); });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setSkipRefused(on != 0); });
     cb->cb->setSkipRefused(on != 0);
 }
 
 void hakios_metal_cb_set_profile(hakios_metal_cb* cb, int on) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, on] { cb->cb->setProfile(on != 0); });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setProfile(on != 0); });
     cb->cb->setProfile(on != 0);
 }
 
@@ -1319,37 +1363,37 @@ void hakios_metal_cb_counts(hakios_metal_cb* cb, unsigned* passes, unsigned* dra
 }
 
 void hakios_metal_cb_set_gmem(hakios_metal_cb* cb, int on) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, on] { cb->cb->setGmem(on != 0); });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmem(on != 0); });
     cb->cb->setGmem(on != 0);
 }
 
 void hakios_metal_cb_set_gmem_off(hakios_metal_cb* cb, unsigned bits) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, bits] { cb->cb->setGmemOff(bits); });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, bits] { cb->cb->setGmemOff(bits); });
     cb->cb->setGmemOff(bits);
 }
 
 void hakios_metal_cb_set_gmem_tuned(hakios_metal_cb* cb, int on) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, on] { cb->cb->setGmemTuned(on != 0); });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemTuned(on != 0); });
     cb->cb->setGmemTuned(on != 0);
 }
 
 void hakios_metal_cb_set_gmem_min_draws(hakios_metal_cb* cb, unsigned draws) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, draws] { cb->cb->setGmemMinDraws(draws); });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, draws] { cb->cb->setGmemMinDraws(draws); });
     cb->cb->setGmemMinDraws(draws);
 }
 
 void hakios_metal_cb_set_gmem_binning(hakios_metal_cb* cb, int on) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, on] { cb->cb->setGmemBinning(on != 0); });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemBinning(on != 0); });
     cb->cb->setGmemBinning(on != 0);
 }
 
 void hakios_metal_cb_set_null_fs_textures(hakios_metal_cb* cb, int on) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, on] { cb->cb->setNullFsTextures(on != 0); });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setNullFsTextures(on != 0); });
     cb->cb->setNullFsTextures(on != 0);
 }
 
 void hakios_metal_cb_set_profile_draws(hakios_metal_cb* cb, int on) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, on] { cb->cb->setProfileDraws(on != 0); });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setProfileDraws(on != 0); });
     cb->cb->setProfileDraws(on != 0);
 }
 
@@ -1401,7 +1445,7 @@ int hakios_metal_cb_pass_tiles(hakios_metal_cb* cb, unsigned i) {
 int hakios_metal_cb_refuse(hakios_metal_cb* cb, const char* why) {
     if (deferring(cb)) {
         std::string w = why != nullptr ? why : "refused";
-        cb->deferrer->post(&cb->pending, [cb, w] { cb->cb->refuseWork(w); });
+        cb->deferrer->post(cb->pending, [cb, w] { cb->cb->refuseWork(w); });
         return -1;
     }
     cb->cb->refuseWork(why != nullptr ? why : "refused");
@@ -1504,7 +1548,7 @@ int hakios_metal_cb_dispatch_indirect(hakios_metal_cb* cb, hakios_metal_kernel* 
 }
 
 void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb* cb, unsigned length) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, length] { cb->threadgroupLength = length; });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, length] { cb->threadgroupLength = length; });
     cb->threadgroupLength = length;
 }
 
@@ -1520,7 +1564,7 @@ int hakios_metal_cb_append(hakios_metal_cb* cb, hakios_metal_cb* other) {
 void hakios_metal_cb_set_indirect(hakios_metal_cb* cb, hakios_metal_buffer* args, uint64_t offset) {
     if (deferring(cb)) {
         std::shared_ptr<Buffer> b = args != nullptr ? args->buffer : nullptr;
-        return cb->deferrer->post(&cb->pending, [cb, b, offset] { cb->indirect = b; cb->indirectOffset = offset; });
+        return cb->deferrer->post(cb->pending, [cb, b, offset] { cb->indirect = b; cb->indirectOffset = offset; });
     }
     cb->indirect = args != nullptr ? args->buffer : nullptr;
     cb->indirectOffset = offset;
@@ -1550,9 +1594,35 @@ hakios_metal_program* hakios_metal_program_new_bitcode(const void* vsBitcode, si
     return hakios_metal_program_new_bitcode_constants(vsBitcode, vsSize, nullptr, 0, fsBitcode, fsSize, nullptr, 0, colorPixelFormat);
 }
 
+static hakios_metal_program* newBitcodeProgram(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
+                                               const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
+                                               unsigned colorPixelFormat, const KnownBuffer* known);
+
 hakios_metal_program* hakios_metal_program_new_bitcode_constants(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
                                                                  const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
                                                                  unsigned colorPixelFormat) {
+    return newBitcodeProgram(vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, nullptr);
+}
+
+// metal-ca-uber-variants D2 (a): the fragment stage compiled for the LENGTH BYTES of its constant buffer at BINDING from
+// the start (compileStage's KnownBuffer), without a general program first: CoreAnimation's uber shader for one decoded
+// configuration, which the plug-in draws in place of a fragment label the library lacks
+hakios_metal_program* hakios_metal_program_new_bitcode_known(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
+                                                             const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
+                                                             unsigned colorPixelFormat, unsigned binding, const void* bytes, size_t length) {
+    if (fsBitcode == nullptr || fsSize == 0 || bytes == nullptr || length == 0) {
+        failed("a pipeline for a known buffer needs the fragment function's bitcode and the buffer's bytes");
+        return nullptr;
+    }
+    KnownBuffer known;
+    known.binding = binding;
+    known.bytes.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + length);
+    return newBitcodeProgram(vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, &known);
+}
+
+static hakios_metal_program* newBitcodeProgram(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
+                                               const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
+                                               unsigned colorPixelFormat, const KnownBuffer* known) {
     std::string why;
     std::unique_ptr<CompiledStage> vs = compileStage(vsBitcode, vsSize, &why, constantsOf(vsConstants, vsCount));
     noteStage(0, vs.get(), vsBitcode, vsSize, vsConstants, vsCount, 0, nullptr);
@@ -1569,8 +1639,8 @@ hakios_metal_program* hakios_metal_program_new_bitcode_constants(const void* vsB
         fsCount = 0;
     }
     // the FS's device buffers past the VS's in the one IBO table the two share
-    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), vs->stage.k.numSsbos);
-    noteStage(1, fs.get(), fsBitcode, fsSize, fsConstants, fsCount, vs->stage.k.numSsbos, nullptr);
+    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), vs->stage.k.numSsbos, known);
+    noteStage(1, fs.get(), fsBitcode, fsSize, fsConstants, fsCount, vs->stage.k.numSsbos, known);
     if (fs == nullptr) {
         failed(why);
         return nullptr;
@@ -1580,6 +1650,28 @@ hakios_metal_program* hakios_metal_program_new_bitcode_constants(const void* vsB
 
 hakios_metal_program* hakios_metal_program_specialize(hakios_metal_program* base, const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants,
                                                      unsigned fsCount, unsigned binding, const void* bytes, size_t length) {
+    return hakios_metal_program_specialize_part(base, fsBitcode, fsSize, fsConstants, fsCount, binding, bytes, nullptr, length);
+}
+
+int hakios_metal_function_control_bytes(const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
+                                        unsigned binding, size_t length, uint8_t* mask) {
+    if (fsBitcode == nullptr || fsSize == 0 || mask == nullptr || length == 0) {
+        failed("control-byte analysis needs the function's bitcode and a nonempty mask");
+        return -1;
+    }
+    std::string why;
+    std::vector<uint8_t> found;
+    if (!knownBufferControlBytes(fsBitcode, fsSize, constantsOf(fsConstants, fsCount), binding, length, &found, &why)) {
+        failed(why);
+        return -1;
+    }
+    memcpy(mask, found.data(), length);
+    return 0;
+}
+
+hakios_metal_program* hakios_metal_program_specialize_part(hakios_metal_program* base, const void* fsBitcode, size_t fsSize,
+                                                          const hakios_metal_constant* fsConstants, unsigned fsCount, unsigned binding,
+                                                          const void* bytes, const uint8_t* fold, size_t length) {
     if (base == nullptr || fsBitcode == nullptr || fsSize == 0 || bytes == nullptr) {
         failed("a specialisation needs the program, its fragment function's bitcode and the buffer's bytes");
         return nullptr;
@@ -1588,6 +1680,7 @@ hakios_metal_program* hakios_metal_program_specialize(hakios_metal_program* base
     KnownBuffer known;
     known.binding = binding;
     known.bytes.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + length);
+    if (fold != nullptr) known.fold.assign(fold, fold + length);
     const Program& was = base->program->program;
     std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), was.fsIboBase, &known);
     noteStage(1, fs.get(), fsBitcode, fsSize, fsConstants, fsCount, was.fsIboBase, &known);
@@ -1922,7 +2015,7 @@ void hakios_metal_cb_set_vertex_textures(hakios_metal_cb* cb, hakios_metal_textu
         auto m = std::make_shared<Handles<hakios_metal_sampler>>();
         t->take(textures, textureCount);
         m->take(samplers, samplerCount);
-        return cb->deferrer->post(&cb->pending, [cb, t, m, textureCount, samplerCount] {
+        return cb->deferrer->post(cb->pending, [cb, t, m, textureCount, samplerCount] {
             hakios_metal_cb_set_vertex_textures(cb, t->get(), textureCount, m->get(), samplerCount);
         });
     }
@@ -1982,7 +2075,7 @@ int hakios_metal_cb_draw2(hakios_metal_cb* cb, hakios_metal_program* p, const st
     if (deferring(cb)) {
         auto c = std::make_shared<DrawCopy>();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
-        cb->deferrer->post(&cb->pending, [=] {
+        cb->deferrer->post(cb->pending, [=] {
             refusedThere(cb, hakios_metal_cb_draw2(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
                                                    c->vs.get(), c->vso(), vsCount, c->fs.get(), c->fso(), fsCount, c->fsTextures.get(), fsTextureCount,
                                                    c->fsSamplers.get(), fsSamplerCount));
@@ -2002,7 +2095,7 @@ int hakios_metal_cb_draw3(hakios_metal_cb* cb, hakios_metal_program* p, const st
     if (deferring(cb)) {
         auto c = std::make_shared<DrawCopy>();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
-        cb->deferrer->post(&cb->pending, [=] {
+        cb->deferrer->post(cb->pending, [=] {
             refusedThere(cb, hakios_metal_cb_draw3(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
                                                    baseInstance, c->vs.get(), c->vso(), vsCount, c->fs.get(), c->fso(), fsCount, c->fsTextures.get(),
                                                    fsTextureCount, c->fsSamplers.get(), fsSamplerCount));
@@ -2019,11 +2112,18 @@ int hakios_metal_cb_draw_indexed(hakios_metal_cb* cb, hakios_metal_program* p, c
                                  int baseVertex, unsigned baseInstance, hakios_metal_buffer* const* vsBuffers, const uint64_t* vsOffsets, unsigned vsCount,
                                  hakios_metal_buffer* const* fsBuffers, const uint64_t* fsOffsets, unsigned fsCount, hakios_metal_texture* const* fsTextures,
                                  unsigned fsTextureCount, hakios_metal_sampler* const* fsSamplers, unsigned fsSamplerCount) {
-    if (deferring(cb) && indexBuffer != nullptr) {
+    if (deferring(cb) && indexBuffer == nullptr) {
+        // (refused on the recording thread, in its place among the jobs: here it would write the command buffer's error
+        // while that thread records into the same buffer)
+        cb->deferrer->post(cb->pending, [cb] { cb->cb->refuse("an indexed draw with no index buffer"); });
+        failed("an indexed draw with no index buffer");
+        return -1;
+    }
+    if (deferring(cb)) {
         auto c = std::make_shared<DrawCopy>();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         c->index = *indexBuffer;
-        cb->deferrer->post(&cb->pending, [=] {
+        cb->deferrer->post(cb->pending, [=] {
             refusedThere(cb, hakios_metal_cb_draw_indexed(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, indexCount, indexType, &c->index,
                                                           indexOffset, instanceCount, baseVertex, baseInstance, c->vs.get(), c->vso(), vsCount,
                                                           c->fs.get(), c->fso(), fsCount, c->fsTextures.get(), fsTextureCount, c->fsSamplers.get(),
@@ -2043,10 +2143,11 @@ int hakios_metal_cb_draw_indexed(hakios_metal_cb* cb, hakios_metal_program* p, c
 }
 
 int hakios_metal_cb_clear(hakios_metal_cb* cb, const struct hakios_metal_render_pass* pass) {
-    if (deferring(cb) && pass != nullptr) {
+    // (no pass is posted too: a clear refused records into the buffer as one served does, on the recording thread)
+    if (deferring(cb)) {
         auto c = std::make_shared<PassCopy>();
         c->take(pass);
-        cb->deferrer->post(&cb->pending, [cb, c] { refusedThere(cb, hakios_metal_cb_clear(cb, c->get())); });
+        cb->deferrer->post(cb->pending, [cb, c] { refusedThere(cb, hakios_metal_cb_clear(cb, c->get())); });
         return 0;
     }
     if (!cb->cb->clear(passOf(pass))) {
@@ -2060,13 +2161,13 @@ int hakios_metal_cb_clear(hakios_metal_cb* cb, const struct hakios_metal_render_
 void hakios_metal_cb_fail(hakios_metal_cb* cb, const char* why) {
     if (deferring(cb)) {
         std::string w = why != nullptr ? why : "refused";
-        return cb->deferrer->post(&cb->pending, [cb, w] { cb->cb->refuse(w); });
+        return cb->deferrer->post(cb->pending, [cb, w] { cb->cb->refuse(w); });
     }
     cb->cb->refuse(why != nullptr ? why : "refused");
 }
 
 void hakios_metal_cb_commit(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
-    if (deferring(cb)) return cb->deferrer->post(&cb->pending, [cb, callback, context] { hakios_metal_cb_commit(cb, callback, context); });
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, callback, context] { hakios_metal_cb_commit(cb, callback, context); });
     if (callback != nullptr) {
         cb->cb->addCompletedHandler([cb, callback, context](CommandBuffer&) { callback(cb, context); });
     }

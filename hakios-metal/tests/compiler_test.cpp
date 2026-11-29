@@ -1406,6 +1406,61 @@ TEST(a_stage_that_writes_its_device_buffers_is_told_from_one_that_reads_them) {
     CHECK(writes != nullptr && writes->writesMemory);
 }
 
+// Control-byte specialization should fold the loop bound and keep the animated color as a buffer read.
+TEST(a_stage_specialized_on_control_bytes_reuses_the_cache_when_color_changes) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("tri_cloop_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::string why;
+    std::vector<uint8_t> mask;
+    CHECK(knownBufferControlBytes(bc.data(), bc.size(), {}, 0, 32, &mask, &why));
+    if (mask.size() != 32) return;
+    for (size_t i = 0; i < mask.size(); i++) CHECK_EQ(mask[i], i < 4 ? 1u : 0u);
+
+    KnownBuffer known;
+    known.bytes.resize(32);
+    known.bytes[0] = 3;
+    const float rgba[] = {0.25f, 0.5f, 0.75f, 1.0f};
+    memcpy(known.bytes.data() + 16, rgba, sizeof(rgba));
+    known.fold = mask;
+
+    setenv("HAKIOS_METAL_CACHE_SEED", "/nonexistent", 1);
+    auto original = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+    // A whole buffer can contain the exact serialized masked bytes and must use a different cache file.
+    KnownBuffer wholeAlias;
+    const char tag[] = "fold";
+    const uint64_t length = known.bytes.size();
+    const auto* encodedLength = reinterpret_cast<const uint8_t*>(&length);
+    wholeAlias.bytes.assign(tag, tag + sizeof(tag));
+    wholeAlias.bytes.insert(wholeAlias.bytes.end(), encodedLength, encodedLength + sizeof(length));
+    for (size_t i = 0; i < known.bytes.size(); i++) {
+        wholeAlias.bytes.push_back(known.fold[i]);
+        wholeAlias.bytes.push_back(known.fold[i] != 0 ? known.bytes[i] : 0);
+    }
+    auto alias = compileStage(bc.data(), bc.size(), &why, {}, 0, &wholeAlias);
+    CHECK(original != nullptr && alias != nullptr && original->cacheName != alias->cacheName);
+
+    known.bytes[16] ^= 0x40;
+    auto newColor = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+    known.bytes[0] = 4;
+    auto newBound = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+    known.fold.clear();
+    auto whole = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+
+    CHECK(original != nullptr);
+    CHECK(newColor != nullptr);
+    CHECK(newBound != nullptr);
+    CHECK(whole != nullptr && whole->stage.k.constlen == 0);
+    if (original == nullptr || newColor == nullptr || newBound == nullptr) return;
+    CHECK(original->listing.find("c1.") != std::string::npos || original->listing.find("c4") != std::string::npos);
+    CHECK(original->listing.find("0x3e800000") == std::string::npos);
+    CHECK(!original->cacheName.empty());
+    CHECK(original->cacheName == newColor->cacheName && original->words == newColor->words);
+    CHECK(original->cacheName != newBound->cacheName);
+}
+
 // The compiled-stage cache (compileStage, HAKIOS_METAL_CACHE and HAKIOS_METAL_CACHE_SEED): a stage compiled once is
 // filed in the writable directory and comes back word for word; filed instead in a read-only seed directory (the
 // system image's, from an earlier boot) it is found there, after a seed that does not exist, and nothing is compiled

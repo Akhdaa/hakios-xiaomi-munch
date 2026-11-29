@@ -149,9 +149,14 @@ using FunctionConstants = std::vector<FunctionConstant>;
 struct KnownBuffer {
     uint32_t binding = 0;
     std::vector<uint8_t> bytes;
+    // Empty folds every byte. Otherwise a load folds only when each of its bytes is marked.
+    std::vector<uint8_t> fold;
 };
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants = {},
                                            uint32_t iboBase = 0, const KnownBuffer* known = nullptr);
+// Mark constant-buffer bytes read by control-flow conditions and memory addresses.
+bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding,
+                             size_t length, std::vector<uint8_t>* mask, std::string* why);
 // compileStage's choice for a stage that spilled with ir3's preamble (WITH) and was compiled again without it (WITHOUT):
 // the one that spills less, then the one with fewer registers; WITH on a tie. (CoreAnimation's fixed_frag_lph_cpf: 48
 // registers and 512 bytes of spills with the preamble, 21 and none without; its draws 6.6 ms each so, 2.6 without.)

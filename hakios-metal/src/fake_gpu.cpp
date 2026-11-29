@@ -2424,7 +2424,11 @@ void FakeGpu::run(const Job& job) {
     passBegun_ = ccuCntlWritten_ = ccuCntlAfterWfi_ = lastWasWfi_ = inTile_ = binning_ = false;
     drawsInSubmission_ = drawsWithoutCcuFlush_ = drawsWithoutCacheFlush_ = drawsWithoutDepthFlush_ = 0;
     written_.clear();
-    bool ok = execute(job.address, job.words, 0);
+    // oosexgang/hakios-xnu-kernel 984e334e: execute the submission's indirect buffers in order.
+    bool ok = true;
+    for (const auto& [address, words] : job.ibs) {
+        if (!(ok = execute(address, words, 0))) break;
+    }
     if (ok && drawsInSubmission_ != 0) {
         // the colour a draw wrote sits in the CCU until PC_CCU_FLUSH_COLOR_TS (the kernel's own end-of-submit fence
         // flushes the UCHE, not the CCU: hakios.adreno.c:3496-3516), and what the CCU flushed sits in the UCHE until
@@ -2572,16 +2576,23 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
     case kGemSubmit: {
         if (size != sizeof(MsmGemSubmit)) return EINVAL;
         auto* s = static_cast<MsmGemSubmit*>(data);
-        if (s->nr_cmds != 1 || s->nr_bos == 0 || (s->queueid != 0 && queues_.count(s->queueid) == 0)) return EINVAL;
+        if (s->nr_cmds == 0 || s->nr_cmds > Gpu::kMaxSubmitCmds || s->nr_bos == 0 ||
+            (s->queueid != 0 && queues_.count(s->queueid) == 0)) return EINVAL;
         auto* bos = reinterpret_cast<const MsmSubmitBo*>(uintptr_t(s->bos));
-        auto* cmd = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s->cmds));
-        if (cmd->submit_idx >= s->nr_bos || cmd->type != kSubmitCmdBuf || cmd->size % 4 != 0) return EINVAL;
+        auto* cmds = reinterpret_cast<const MsmSubmitCmd*>(uintptr_t(s->cmds));
         for (uint32_t i = 0; i < s->nr_bos; i++) {
-            if (buffers_.count(bos[i].handle) == 0) return ENOENT;   // a buffer the GPU would not know: refused
+            if (buffers_.count(bos[i].handle) == 0) return ENOENT;
         }
-        Buffer& c = buffers_.at(bos[cmd->submit_idx].handle);
-        if (uint64_t(cmd->submit_offset) + cmd->size > c.bytes.size()) return EINVAL;
-        Job job{++submitted_, c.iova + cmd->submit_offset, cmd->size / 4};
+        Job job{0, {}};
+        for (uint32_t i = 0; i < s->nr_cmds; i++) {
+            const MsmSubmitCmd& cmd = cmds[i];
+            if (cmd.submit_idx >= s->nr_bos || cmd.type != kSubmitCmdBuf || cmd.submit_offset % 4 != 0 ||
+                cmd.size % 4 != 0 || cmd.size == 0 || cmd.size / 4 > pm4::kMaxIbWords) return EINVAL;
+            const Buffer& buffer = buffers_.at(bos[cmd.submit_idx].handle);
+            if (uint64_t(cmd.submit_offset) + cmd.size > buffer.bytes.size()) return EINVAL;
+            job.ibs.emplace_back(buffer.iova + cmd.submit_offset, cmd.size / 4);
+        }
+        job.fence = ++submitted_;
         s->fence = job.fence;
         last_.fence = job.fence;
         last_.bos.clear();

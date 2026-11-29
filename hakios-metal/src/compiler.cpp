@@ -6,10 +6,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifdef HAKIOS_METAL_MESA
 // Mesa's headers carry their own C++ guards (and templates behind them: no extern "C" around these) and are not clean
 // under -Wextra, so the Makefile hands them in as system headers (tools/compiler.mk)
+#include <set>
 #include "nir.h"
 #include "nir_air.h"
 #include "ir3/ir3_compiler.h"
@@ -52,6 +56,11 @@ std::unique_ptr<CompiledProgram> linkProgram(std::shared_ptr<CompiledStage>, std
 }
 
 bool argumentBufferLayout(const void*, size_t, uint32_t, std::vector<std::pair<uint32_t, uint32_t>>*, std::string* why) {
+    *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
+    return false;
+}
+
+bool knownBufferControlBytes(const void*, size_t, const FunctionConstants&, uint32_t, size_t, std::vector<uint8_t>*, std::string* why) {
     *why = "no compiler in this build: it is linked in with MESA_BUILD= (tools/compiler.mk), and was not";
     return false;
 }
@@ -271,7 +280,12 @@ bool foldKnownLoad(nir_builder* b, nir_intrinsic_instr* intr, void* data) {
     if (nir_src_as_uint(intr->src[0]) != known->binding) return false;
     const unsigned bits = intr->def.bit_size, comps = intr->def.num_components;
     const uint64_t at = nir_src_as_uint(intr->src[1]);
-    if (bits % 8 != 0 || at + uint64_t(comps) * (bits / 8) > known->bytes.size()) return false;
+    const size_t length = size_t(comps) * (bits / 8);
+    if (bits < 8 || bits % 8 != 0 || at > known->bytes.size() || length > known->bytes.size() - at) return false;
+    if (!known->fold.empty()) {
+        if (at > known->fold.size() || length > known->fold.size() - at) return false;
+        if (std::find(known->fold.begin() + at, known->fold.begin() + at + length, 0) != known->fold.begin() + at + length) return false;
+    }
     nir_const_value values[NIR_MAX_VEC_COMPONENTS];
     for (unsigned c = 0; c < comps; c++) {
         uint64_t v = 0;
@@ -1154,6 +1168,14 @@ struct CacheReader {
         return true;
     }
     uint32_t u32() { uint32_t v = 0; raw(&v, 4); return v; }
+    uint32_t count(size_t recordBytes) {
+        const uint32_t n = u32();
+        if (!ok || n > size_t(end - p) / recordBytes) {
+            ok = false;
+            return 0;
+        }
+        return n;
+    }
     std::string str() {
         uint32_t n = u32();
         if (!ok || size_t(end - p) < n) { ok = false; return {}; }
@@ -1203,12 +1225,27 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
         mix(&c.index, sizeof(c.index));
         mix(&c.bits, sizeof(c.bits));
     }
+    const bool masked = known != nullptr && !known->fold.empty();
     if (known != nullptr) {
         mix(&known->binding, sizeof(known->binding));
-        mix(known->bytes.data(), known->bytes.size());
+        if (!masked) {
+            mix(known->bytes.data(), known->bytes.size());
+        } else {
+            static const char tag[] = "fold";
+            const uint64_t length = known->bytes.size();
+            mix(tag, sizeof(tag));
+            mix(&length, sizeof(length));
+            for (size_t i = 0; i < length; i++) {
+                const uint8_t marked = i < known->fold.size() && known->fold[i] != 0;
+                const uint8_t bytes[] = {marked, marked ? known->bytes[i] : uint8_t(0)};
+                mix(bytes, sizeof(bytes));
+            }
+        }
     }
     char name[64];
-    snprintf(name, sizeof(name), "/%016llx%016llx.stage", (unsigned long long)h[0], (unsigned long long)h[1]);
+    // Whole-buffer inputs can contain the same bytes as a serialized mask, so give masked keys their own names.
+    snprintf(name, sizeof(name), "/%s%016llx%016llx.stage", masked ? "fold-" : "",
+             (unsigned long long)h[0], (unsigned long long)h[1]);
     return name;
 }
 
@@ -1249,29 +1286,48 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     w.u32(s.writesMemory ? 1 : 0);
     w.str(s.name);
     w.str(s.listing);
-    const std::string tmp = path + ".tmp";
-    FILE* f = fopen(tmp.c_str(), "wb");
-    if (f == nullptr) return;
+    std::string tmp = path + ".XXXXXX";
+    const int fd = mkstemp(tmp.data());
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "wb");
+    if (f == nullptr) {
+        close(fd);
+        remove(tmp.c_str());
+        return;
+    }
     const bool written = fwrite(w.out.data(), 1, w.out.size(), f) == w.out.size();
-    fclose(f);
-    if (!written || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+    const bool closed = fclose(f) == 0;
+    if (!written || !closed || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
 }
 
+// oosexgang/hakios-xnu-kernel d7170b7f: validate cached compiler output before allocating or indexing it.
 std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path) {
-    FILE* f = fopen(path.c_str(), "rb");
-    if (f == nullptr) return nullptr;
-    std::string data;
-    char chunk[65536];
-    for (size_t n; (n = fread(chunk, 1, sizeof(chunk), f)) > 0;) data.append(chunk, n);
+    const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return nullptr;
+    struct stat st;
+    constexpr size_t maxStageBytes = 64u << 20;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (st.st_uid != geteuid() && st.st_uid != 0) ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 || st.st_size <= 0 || uint64_t(st.st_size) > maxStageBytes) {
+        close(fd);
+        return nullptr;
+    }
+    FILE* f = fdopen(fd, "rb");
+    if (f == nullptr) {
+        close(fd);
+        return nullptr;
+    }
+    std::string data(size_t(st.st_size), '\0');
+    const bool read = fread(data.data(), 1, data.size(), f) == data.size() && fgetc(f) == EOF && !ferror(f);
     fclose(f);
+    if (!read) return nullptr;
     CacheReader r{reinterpret_cast<const uint8_t*>(data.data()), reinterpret_cast<const uint8_t*>(data.data()) + data.size()};
     auto s = std::make_unique<CompiledStage>();
     if (r.u32() != kCacheMagic || !r.raw(&s->stage, sizeof(s->stage))) return nullptr;
-    s->words.resize(r.u32());
+    s->words.resize(r.count(4));
     r.raw(s->words.data(), s->words.size() * 4);
-    s->immediates.resize(r.u32());
+    s->immediates.resize(r.count(4));
     r.raw(s->immediates.data(), s->immediates.size() * 4);
-    s->resources.resize(r.u32());
+    s->resources.resize(r.count(32));
     for (Resource& res : s->resources) {
         res.kind = Resource::Kind(r.u32());
         res.index = r.u32();
@@ -1284,9 +1340,9 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path) {
         res.argbufSet = r.u32();
         res.argbufOffset = r.u32();
     }
-    s->varyingNames.resize(r.u32());
+    s->varyingNames.resize(r.count(4));
     for (std::string& v : s->varyingNames) v = r.str();
-    s->inlineSamplers.resize(r.u32());
+    s->inlineSamplers.resize(r.count(4 + sizeof(Sampler)));
     for (auto& is : s->inlineSamplers) {
         is.first = r.u32();
         r.raw(&is.second, sizeof(is.second));
@@ -1296,6 +1352,14 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path) {
     s->name = r.str();
     s->listing = r.str();
     if (!r.ok || r.p != r.end) return nullptr;
+    const Stage& stage = s->stage;
+    const Kernel& kernel = stage.k;
+    const uint64_t bytes = 4ull * s->words.size();
+    if (stage.kind > kStageFragment || stage.numInputs > kMaxStageInputs || stage.numOutputs > kMaxStageOutputs ||
+        stage.numColorOutputs > kMaxColorOutputs || stage.numSamplerPrefetch > kMaxSamplerPrefetch ||
+        kernel.numUboRanges > kMaxUboRanges || kernel.numTextureSlots > kMaxTextureSlots || kernel.numBufs > kMaxBufs ||
+        128ull * kernel.instrlen > bytes || kernel.constantDataOffset % 4 != 0 ||
+        uint64_t(kernel.constantDataOffset) + kernel.constantDataSize > bytes) return nullptr;
     s->stage.k.words = s->words.data();
     s->stage.k.numWords = uint32_t(s->words.size());
     s->stage.k.immediates = s->immediates.empty() ? nullptr : s->immediates.data();
@@ -1305,6 +1369,74 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path) {
     return s;
 }
 }  // namespace
+
+bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
+                             std::vector<uint8_t>* mask, std::string* why) {
+    std::lock_guard<std::mutex> g(gCompilerLock);
+    ir3_compiler* compiler = theCompiler();
+    if (compiler == nullptr) return refuse(why, "ir3 has no compiler for the requested chip");
+    // Use the same NIR as specialization, resolving constant offsets without folding any loads.
+    const KnownBuffer none;
+    Translation t;
+    if (!translate(bitcode, size, t, why, constants, &none, compiler)) return false;
+    mask->assign(length, 0);
+    std::vector<nir_def*> work;
+    std::set<nir_def*> seen;
+    auto want = [&](nir_src& src) {
+        if (seen.insert(src.ssa).second) work.push_back(src.ssa);
+    };
+    nir_foreach_function_impl(impl, t.nir) {
+        nir_foreach_block(block, impl) {
+            // what a branch or a loop's exit is decided by
+            if (nir_if* branch = nir_block_get_following_if(block)) want(branch->condition);
+            // what a memory access's address is computed from (an offset into the buffer itself among them)
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr* in = nir_instr_as_intrinsic(instr);
+                switch (in->intrinsic) {
+                case nir_intrinsic_load_ubo:
+                case nir_intrinsic_load_ssbo:
+                    want(in->src[0]);
+                    want(in->src[1]);
+                    break;
+                case nir_intrinsic_store_ssbo:
+                    want(in->src[1]);
+                    want(in->src[2]);
+                    break;
+                case nir_intrinsic_load_global:
+                case nir_intrinsic_load_scratch:
+                    want(in->src[0]);
+                    break;
+                case nir_intrinsic_store_global:
+                case nir_intrinsic_store_scratch:
+                    want(in->src[1]);
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+    }
+    // back through the arithmetic and the phis to the buffer's reads
+    while (!work.empty()) {
+        nir_def* def = work.back();
+        work.pop_back();
+        nir_instr* parent = def->parent_instr;
+        if (parent->type == nir_instr_type_alu) {
+            nir_alu_instr* alu = nir_instr_as_alu(parent);
+            for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) want(alu->src[i].src);
+        } else if (parent->type == nir_instr_type_phi) {
+            nir_foreach_phi_src(ps, nir_instr_as_phi(parent)) want(ps->src);
+        } else if (parent->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr* in = nir_instr_as_intrinsic(parent);
+            if (in->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) != binding) continue;
+            if (!nir_src_is_const(in->src[1])) continue;   // (its offset is wanted already: a memory access's address)
+            const uint64_t at = nir_src_as_uint(in->src[1]), n = uint64_t(in->def.num_components) * (in->def.bit_size / 8);
+            if (at < length) std::fill_n(mask->begin() + at, std::min<uint64_t>(n, length - at), 1);
+        }
+    }
+    return true;
+}
 
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                            const KnownBuffer* known) {

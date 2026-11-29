@@ -220,8 +220,8 @@ void hakios_metal_surface_target_mark_whole(hakios_metal_texture *texture);
 hakios_metal_texture *hakios_metal_texture_new_iosurface2(hakios_metal_device *device, unsigned surface_id, unsigned plane,
     unsigned pixel_format, unsigned width, unsigned height, unsigned usage, uint64_t chroma_offset, unsigned chroma_row_bytes);
 /* -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: a texture over BUFFER's bytes from OFFSET, BYTES_PER_ROW apart
- * (the same memory). NULL with the reason: a pitch or start that is not a multiple of 64 bytes, rows past the buffer, a
- * format, type or level count a buffer does not take. */
+ * (the same memory). NULL with the reason: a pitch or start that is not a multiple of 64 bytes, a pitch past the
+ * descriptor's field (4 MiB less 64 bytes), rows past the buffer, a format, type or level count a buffer does not take. */
 hakios_metal_texture *hakios_metal_texture_new_buffer(hakios_metal_buffer *buffer, unsigned type, unsigned pixel_format,
     unsigned width, unsigned height, unsigned usage, uint64_t offset, uint64_t bytes_per_row);
 /* -newTextureViewWithPixelFormat:textureType:levels:slices:: a texture over TEXTURE's memory, of PIXEL_FORMAT and TYPE,
@@ -296,6 +296,13 @@ int hakios_metal_texture_replace_level(hakios_metal_texture *texture, unsigned l
     unsigned h, const void *bytes, uint64_t bytes_per_row);
 int hakios_metal_texture_read_level(hakios_metal_texture *texture, unsigned level, unsigned x, unsigned y, unsigned w,
     unsigned h, void *bytes, uint64_t bytes_per_row);
+/* whether BUFFER's bytes from OFFSET hold all that a write of a W x H region of TEXTURE reads from a pointer there:
+ * hakios_metal_texture_replace_level's rows (D 0) or hakios_metal_texture_replace_3d's D images, at BYTES_PER_ROW and
+ * BYTES_PER_IMAGE, in TEXTURE's format. What a copy out of a buffer's memory by the processor checks first: the offset
+ * and the strides are a caller's (an MTLBlitCommandEncoder's), and the copy would read past the buffer. 0, or -1 with
+ * the reason. */
+int hakios_metal_buffer_holds_region(hakios_metal_buffer *buffer, uint64_t offset, hakios_metal_texture *texture, unsigned w, unsigned h,
+    unsigned d, uint64_t bytes_per_row, uint64_t bytes_per_image);
 
 /* MTLSamplerDescriptor's fields, Metal's numbering and defaults (zero everywhere but normalized_coordinates 1,
  * lod_max_clamp FLT_MAX, max_anisotropy 1) */
@@ -343,12 +350,27 @@ hakios_metal_program *hakios_metal_program_new_bitcode(const void *vs_bitcode, s
 hakios_metal_program *hakios_metal_program_new_bitcode_constants(const void *vs_bitcode, size_t vs_size,
     const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format);
+/* ...the fragment stage compiled for the LENGTH BYTES its constant buffer at [[buffer(BINDING)]] holds from the start
+ * (compileStage's KnownBuffer), with no general program compiled first: draws must bind exactly these bytes there.
+ * CoreAnimation's uber shader for one configuration (metal-ca-uber-variants D2 (a)). NULL with the reason. */
+hakios_metal_program *hakios_metal_program_new_bitcode_known(const void *vs_bitcode, size_t vs_size,
+    const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format, unsigned binding,
+    const void *bytes, size_t length);
 /* BASE again with its fragment stage (FS_BITCODE and FS_CONSTANTS, as BASE was made) compiled for the LENGTH BYTES its
  * constant buffer at [[buffer(BINDING)]] holds (compileStage's KnownBuffer): the branches those bytes decide are decided
  * at compile time. Draws whose buffer holds exactly these bytes may use it in BASE's place; BASE's blending, vertex
  * descriptor and sample count come with it. NULL with the reason. */
 hakios_metal_program *hakios_metal_program_specialize(hakios_metal_program *base, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, size_t length);
+/* Specialize using the LENGTH bytes marked by FOLD. NULL FOLD selects every byte. Other bytes
+ * are read from the draw's buffer. */
+hakios_metal_program *hakios_metal_program_specialize_part(hakios_metal_program *base, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, const uint8_t *fold, size_t length);
+/* Fill MASK with LENGTH bytes, marking the fragment shader's constant-buffer bytes used by
+ * control-flow conditions and memory addresses. Returns 0 or -1 with the reason. */
+int hakios_metal_function_control_bytes(const void *fs_bitcode, size_t fs_size, const hakios_metal_constant *fs_constants,
+    unsigned fs_count, unsigned binding, size_t length, uint8_t *mask);
 /* STAGE 0 = vertex, 1 = fragment: how many instruction words that stage compiled to */
 unsigned hakios_metal_program_stage_words(hakios_metal_program *program, unsigned stage);
 /* STAGE 0 = vertex, 1 = fragment: how its compiled stage was come by (metal-ca-perf's record): *SOURCE 0 compiled, 1 from
@@ -379,6 +401,7 @@ typedef struct hakios_metal_stage_event {
     uint64_t digest, microseconds;
     unsigned words;
     const char *cache_name;
+    const uint8_t *known_fold;          /* NULL: whole buffer, otherwise KNOWN_LENGTH mask bytes */
 } hakios_metal_stage_event;
 void hakios_metal_set_stage_observer(void (*observer)(const hakios_metal_stage_event *event, void *context), void *context);
 void hakios_metal_program_free(hakios_metal_program *program);

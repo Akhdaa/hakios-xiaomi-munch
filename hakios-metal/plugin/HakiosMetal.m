@@ -24,6 +24,7 @@
  * bitcode); it has not run on Darwin yet: metal_test's "what the device makes" is the check for that (QEMU, metal=1).
  */
 #import <Foundation/Foundation.h>
+#include <mach-o/dyld.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -64,7 +65,7 @@ deviceName(__unused id self, __unused SEL _cmd)
 	const char *name = getprogname();
 	if (name != NULL && strcmp(name, "metal_test") == 0 && getenv("HAKIOS_METAL_A650_BLIT_PROBE") != NULL)
 		return @"HakiOS Adreno 650 (Metal blit probe)";
-	return @"HakiOS Adreno 642L (Metal: a device that exists, nothing more)";
+	return @"HakiOS Adreno 650 (POCO F4)";
 }
 
 static uint64_t
@@ -274,7 +275,9 @@ static const struct stubSpec {
 } gStubSpecs[] = {
 	{ "newDepthStencilStateWithDescriptor:", "HakiosMetalDepthStencilState", "_MTLDepthStencilState", "MTLDepthStencilState" },
 	{ "newSamplerStateWithDescriptor:", "HakiosMetalSamplerState", "_MTLSamplerState", "MTLSamplerState" },
+#ifndef HAKIOS_METAL_GPU
 	{ "newTextureWithDescriptor:", "HakiosMetalTexture", "_MTLTexture", "MTLTexture" },
+#endif
 	{ "newRenderPipelineStateWithDescriptor:error:", "HakiosMetalRenderPipelineState", "_MTLRenderPipelineState", "MTLRenderPipelineState" },
 	{ "newComputePipelineStateWithFunction:error:", "HakiosMetalComputePipelineState", "_MTLComputePipelineState", "MTLComputePipelineState" },
 	{ "newEventWithOptions:", "HakiosMetalEvent", "_MTLEvent", "MTLEvent" },
@@ -326,6 +329,19 @@ stubFactory(__unused id self, SEL _cmd)
 #include <sys/mman.h>
 
 static Class gBufferClass, gLibraryClass, gFunctionClass;
+
+#ifdef HAKIOS_METAL_GPU
+static Class gTextureClass;
+
+struct texture {
+	hakios_metal_texture *backing;
+	MTLResourceOptions options;
+	MTLTextureUsage usage;
+	id parent;
+	NSUInteger parentLevel, parentSlice;
+	id label;
+};
+#endif
 
 struct buffer {
 	void *memory;
@@ -425,6 +441,8 @@ labelGet(id self, __unused SEL _cmd)
 		label = &((struct commandbuffer *)*slot)->label;
 	} else if (object_getClass(self) == gBlitEncoderClass) {
 		label = &((struct blitencoder *)*slot)->label;
+	} else if (object_getClass(self) == gTextureClass) {
+		label = &((struct texture *)*slot)->label;
 #endif
 	} else {
 		label = &((struct function *)*slot)->label;
@@ -450,6 +468,8 @@ labelSet(id self, __unused SEL _cmd, id text)
 		label = &((struct commandbuffer *)*slot)->label;
 	} else if (object_getClass(self) == gBlitEncoderClass) {
 		label = &((struct blitencoder *)*slot)->label;
+	} else if (object_getClass(self) == gTextureClass) {
+		label = &((struct texture *)*slot)->label;
 #endif
 	} else {
 		label = &((struct function *)*slot)->label;
@@ -1053,11 +1073,276 @@ objectClass(const char *name, const char *base, const char *const *protocols, IM
 	return cls;
 }
 
+#ifdef HAKIOS_METAL_GPU
+/* ---- textures: Metal objects over the engine's mip and layer layout ---- */
+
+static struct texture *
+textureState(id self)
+{
+	return *stateOf(self);
+}
+
+static void
+textureFree(void *state)
+{
+	struct texture *t = state;
+
+	hakios_metal_texture_free(t->backing);
+	[t->parent release];
+	[t->label release];
+	free(t);
+}
+
+static void
+textureDealloc(id self, SEL cmd)
+{
+	deallocWith(self, cmd, gTextureClass, textureFree);
+}
+
+/* Takes ownership of backing, including when the wrapper cannot be made. */
+static id
+textureMake(hakios_metal_texture *backing, MTLResourceOptions options, MTLTextureUsage usage,
+    id parent, NSUInteger parentLevel, NSUInteger parentSlice)
+{
+	id object = [[gTextureClass alloc] init];
+	struct texture *t = calloc(1, sizeof(*t));
+
+	if (object == nil || t == NULL) {
+		[object release];
+		free(t);
+		hakios_metal_texture_free(backing);
+		return nil;
+	}
+	t->backing = backing;
+	t->options = options;
+	t->usage = usage;
+	t->parent = [parent retain];
+	t->parentLevel = parentLevel;
+	t->parentSlice = parentSlice;
+	*stateOf(object) = t;
+	return object;
+}
+
+static id
+deviceNewTexture(__unused id self, __unused SEL cmd, MTLTextureDescriptor *descriptor)
+{
+	if (descriptor == nil || descriptor.depth != 1 || descriptor.sampleCount != 1 ||
+	    descriptor.width > UINT32_MAX || descriptor.height > UINT32_MAX ||
+	    descriptor.mipmapLevelCount > UINT32_MAX || descriptor.arrayLength > UINT32_MAX ||
+	    descriptor.pixelFormat > UINT32_MAX || descriptor.usage > UINT32_MAX ||
+	    (descriptor.storageMode != MTLStorageModeShared && descriptor.storageMode != MTLStorageModePrivate)) {
+		say(@"newTextureWithDescriptor: unsupported descriptor");
+		return nil;
+	}
+
+	MTLTextureSwizzleChannels swizzle = descriptor.swizzle;
+	if (swizzle.red != MTLTextureSwizzleRed || swizzle.green != MTLTextureSwizzleGreen ||
+	    swizzle.blue != MTLTextureSwizzleBlue || swizzle.alpha != MTLTextureSwizzleAlpha) {
+		say(@"newTextureWithDescriptor: non-identity swizzle is unsupported");
+		return nil;
+	}
+
+	MTLTextureType type = descriptor.textureType;
+	unsigned width = (unsigned)descriptor.width, height = (unsigned)descriptor.height;
+	unsigned levels = (unsigned)descriptor.mipmapLevelCount;
+	unsigned format = (unsigned)descriptor.pixelFormat;
+	unsigned usage = (unsigned)(descriptor.usage & ~MTLTextureUsagePixelFormatView);
+	hakios_metal_texture *backing = NULL;
+	hakios_metal_device *device = gpu();
+
+	if (device == NULL) {
+		return nil;
+	}
+	if (usage == MTLTextureUsageUnknown) {
+		usage = MTLTextureUsageShaderRead;
+	}
+	if (type == MTLTextureType2D && descriptor.arrayLength == 1) {
+		backing = hakios_metal_texture_new_levels(device, (unsigned)type, format, width, height, levels, usage);
+	} else if (type == MTLTextureTypeCube && descriptor.arrayLength == 1) {
+		backing = hakios_metal_texture_new_layered(device, (unsigned)type, format, width, height, 6, levels, usage);
+	} else if (type == MTLTextureType2DArray) {
+		backing = hakios_metal_texture_new_layered(device, (unsigned)type, format, width, height,
+		    (unsigned)descriptor.arrayLength, levels, usage);
+	} else {
+		say(@"newTextureWithDescriptor: unsupported texture type or array length");
+		return nil;
+	}
+	if (backing == NULL) {
+		say([NSString stringWithFormat:@"newTextureWithDescriptor: %s", hakios_metal_error()]);
+		return nil;
+	}
+	return textureMake(backing, descriptor.resourceOptions, descriptor.usage, nil, 0, 0);
+}
+
+static NSUInteger textureWidth(id self, __unused SEL cmd) { return hakios_metal_texture_width(textureState(self)->backing); }
+static NSUInteger textureHeight(id self, __unused SEL cmd) { return hakios_metal_texture_height(textureState(self)->backing); }
+static NSUInteger textureType(id self, __unused SEL cmd) { return hakios_metal_texture_type(textureState(self)->backing); }
+static NSUInteger textureFormat(id self, __unused SEL cmd) { return hakios_metal_texture_format(textureState(self)->backing); }
+static NSUInteger textureLevels(id self, __unused SEL cmd) { return hakios_metal_texture_levels(textureState(self)->backing); }
+static NSUInteger textureArrayLength(id self, SEL cmd)
+{
+	return textureType(self, cmd) == MTLTextureType2DArray ? hakios_metal_texture_depth(textureState(self)->backing) : 1;
+}
+static NSUInteger textureOne(__unused id self, __unused SEL cmd) { return 1; }
+static NSUInteger textureUsage(id self, __unused SEL cmd) { return textureState(self)->usage; }
+static NSUInteger textureOptions(id self, __unused SEL cmd) { return textureState(self)->options; }
+static NSUInteger textureStorageMode(id self, __unused SEL cmd)
+{
+	return (textureState(self)->options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift;
+}
+static NSUInteger textureCacheMode(id self, __unused SEL cmd)
+{
+	return (textureState(self)->options & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift;
+}
+static NSUInteger textureHazardMode(id self, __unused SEL cmd)
+{
+	return (textureState(self)->options & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift;
+}
+static NSUInteger textureAllocatedSize(id self, __unused SEL cmd)
+{
+	return hakios_metal_texture_allocated_bytes(textureState(self)->backing);
+}
+static id textureParent(id self, __unused SEL cmd) { return textureState(self)->parent; }
+static NSUInteger textureParentLevel(id self, __unused SEL cmd) { return textureState(self)->parentLevel; }
+static NSUInteger textureParentSlice(id self, __unused SEL cmd) { return textureState(self)->parentSlice; }
+
+static id
+textureNewView(id self, __unused SEL cmd, MTLPixelFormat format, MTLTextureType type, NSRange levels, NSRange slices)
+{
+	struct texture *t = textureState(self);
+	hakios_metal_texture *view;
+
+	if ((format != hakios_metal_texture_format(t->backing) && (t->usage & MTLTextureUsagePixelFormatView) == 0) ||
+	    format > UINT32_MAX || levels.location > UINT32_MAX || levels.length > UINT32_MAX ||
+	    slices.location > UINT32_MAX || slices.length > UINT32_MAX ||
+	    (type != MTLTextureType2D && type != MTLTextureTypeCube && type != MTLTextureType2DArray)) {
+		return nil;
+	}
+	view = hakios_metal_texture_new_view(t->backing, (unsigned)format, (unsigned)type, (unsigned)levels.location,
+	    (unsigned)levels.length, (unsigned)slices.location, (unsigned)slices.length);
+	if (view == NULL) {
+		say([NSString stringWithFormat:@"newTextureViewWithPixelFormat: %s", hakios_metal_error()]);
+		return nil;
+	}
+	return textureMake(view, t->options, t->usage, self, levels.location, slices.location);
+}
+
+static id
+textureNewFormatView(id self, SEL cmd, MTLPixelFormat format)
+{
+	NSUInteger type = textureType(self, cmd);
+	NSUInteger slices = type == MTLTextureTypeCube ? 6 : textureArrayLength(self, cmd);
+
+	return textureNewView(self, cmd, format, type, NSMakeRange(0, textureLevels(self, cmd)), NSMakeRange(0, slices));
+}
+
+static void
+textureTransfer(id self, SEL cmd, MTLRegion region, NSUInteger level, NSUInteger slice,
+    void *bytes, NSUInteger rowBytes, NSUInteger imageBytes, BOOL write)
+{
+	hakios_metal_texture *t = textureState(self)->backing;
+	MTLTextureType type = hakios_metal_texture_type(t);
+	MTLOrigin origin = region.origin;
+	MTLSize size = region.size;
+	int result;
+
+	/* For these shapes each call addresses one 2D image, including a single cube face or array layer. */
+	if (bytes == NULL || origin.z != 0 || size.depth != 1 || origin.x > UINT32_MAX || origin.y > UINT32_MAX ||
+	    size.width > UINT32_MAX || size.height > UINT32_MAX || level >= hakios_metal_texture_levels(t) ||
+	    slice >= (type == MTLTextureType2D ? 1 : hakios_metal_texture_depth(t)) ||
+	    (size.height > 1 && rowBytes > SIZE_MAX / size.height)) {
+		say([NSString stringWithFormat:@"%@: invalid texture transfer", NSStringFromSelector(cmd)]);
+		return;
+	}
+	unsigned x = (unsigned)origin.x, y = (unsigned)origin.y, w = (unsigned)size.width, h = (unsigned)size.height;
+	unsigned mip = (unsigned)level;
+
+	if (type == MTLTextureType2D) {
+		result = write ? hakios_metal_texture_replace_level(t, mip, x, y, w, h, bytes, rowBytes)
+		               : hakios_metal_texture_read_level(t, mip, x, y, w, h, bytes, rowBytes);
+	} else {
+		/* The engine can render into tiled depth arrays, but its slice-copy path assumes linear color rows. */
+		if (hakios_metal_texture_format(t) == MTLPixelFormatDepth32Float) {
+			say([NSString stringWithFormat:@"%@: tiled depth array has no CPU row layout", NSStringFromSelector(cmd)]);
+			return;
+		}
+		result = write ? hakios_metal_texture_replace_3d(t, mip, x, y, (unsigned)slice, w, h, 1, bytes, rowBytes, imageBytes)
+		               : hakios_metal_texture_read_3d(t, mip, x, y, (unsigned)slice, w, h, 1, bytes, rowBytes, imageBytes);
+	}
+	if (result != 0) {
+		say([NSString stringWithFormat:@"%@: %s", NSStringFromSelector(cmd), hakios_metal_error()]);
+	}
+}
+
+static void
+textureReplaceSlice(id self, SEL cmd, MTLRegion region, NSUInteger level, NSUInteger slice,
+    const void *bytes, NSUInteger rowBytes, NSUInteger imageBytes)
+{
+	textureTransfer(self, cmd, region, level, slice, (void *)bytes, rowBytes, imageBytes, YES);
+}
+
+static void
+textureReadSlice(id self, SEL cmd, void *bytes, NSUInteger rowBytes, NSUInteger imageBytes,
+    MTLRegion region, NSUInteger level, NSUInteger slice)
+{
+	textureTransfer(self, cmd, region, level, slice, bytes, rowBytes, imageBytes, NO);
+}
+
+static void
+textureReplace(id self, SEL cmd, MTLRegion region, NSUInteger level, const void *bytes, NSUInteger rowBytes)
+{
+	textureReplaceSlice(self, cmd, region, level, 0, bytes, rowBytes, 0);
+}
+
+static void
+textureRead(id self, SEL cmd, void *bytes, NSUInteger rowBytes, MTLRegion region, NSUInteger level)
+{
+	textureReadSlice(self, cmd, bytes, rowBytes, 0, region, level, 0);
+}
+#endif
+
 static void
 registerObjectClasses(Class device)
 {
 	static const char *const buffer[] = { "MTLBuffer", "MTLResource", NULL }, *const function[] = { "MTLFunction", NULL },
 	    *const library[] = { "MTLLibrary", NULL };
+
+#ifdef HAKIOS_METAL_GPU
+	static const char *const texture[] = { "MTLTexture", "MTLResource", NULL };
+	if ((gTextureClass = objectClass("HakiosMetalTexture", "_MTLResource", texture, (IMP)textureDealloc)) != Nil) {
+		class_addMethod(gTextureClass, @selector(width), (IMP)textureWidth, "Q@:");
+		class_addMethod(gTextureClass, @selector(height), (IMP)textureHeight, "Q@:");
+		class_addMethod(gTextureClass, @selector(depth), (IMP)textureOne, "Q@:");
+		class_addMethod(gTextureClass, @selector(sampleCount), (IMP)textureOne, "Q@:");
+		class_addMethod(gTextureClass, @selector(textureType), (IMP)textureType, "Q@:");
+		class_addMethod(gTextureClass, @selector(pixelFormat), (IMP)textureFormat, "Q@:");
+		class_addMethod(gTextureClass, @selector(mipmapLevelCount), (IMP)textureLevels, "Q@:");
+		class_addMethod(gTextureClass, @selector(arrayLength), (IMP)textureArrayLength, "Q@:");
+		class_addMethod(gTextureClass, @selector(usage), (IMP)textureUsage, "Q@:");
+		class_addMethod(gTextureClass, @selector(resourceOptions), (IMP)textureOptions, "Q@:");
+		class_addMethod(gTextureClass, @selector(storageMode), (IMP)textureStorageMode, "Q@:");
+		class_addMethod(gTextureClass, @selector(cpuCacheMode), (IMP)textureCacheMode, "Q@:");
+		class_addMethod(gTextureClass, @selector(hazardTrackingMode), (IMP)textureHazardMode, "Q@:");
+		class_addMethod(gTextureClass, @selector(allocatedSize), (IMP)textureAllocatedSize, "Q@:");
+		class_addMethod(gTextureClass, @selector(parentTexture), (IMP)textureParent, "@@:");
+		class_addMethod(gTextureClass, @selector(parentRelativeLevel), (IMP)textureParentLevel, "Q@:");
+		class_addMethod(gTextureClass, @selector(parentRelativeSlice), (IMP)textureParentSlice, "Q@:");
+
+		class_addMethod(gTextureClass, @selector(newTextureViewWithPixelFormat:), (IMP)textureNewFormatView, "@@:Q");
+		class_addMethod(gTextureClass, @selector(newTextureViewWithPixelFormat:textureType:levels:slices:),
+		    (IMP)textureNewView, "@@:QQ{_NSRange=QQ}{_NSRange=QQ}");
+		class_addMethod(gTextureClass, @selector(replaceRegion:mipmapLevel:withBytes:bytesPerRow:),
+		    (IMP)textureReplace, "v@:{?={?=QQQ}{?=QQQ}}Qr^vQ");
+		class_addMethod(gTextureClass, @selector(getBytes:bytesPerRow:fromRegion:mipmapLevel:),
+		    (IMP)textureRead, "v@:^vQ{?={?=QQQ}{?=QQQ}}Q");
+		class_addMethod(gTextureClass, @selector(replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:),
+		    (IMP)textureReplaceSlice, "v@:{?={?=QQQ}{?=QQQ}}QQr^vQQ");
+		class_addMethod(gTextureClass, @selector(getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:),
+		    (IMP)textureReadSlice, "v@:^vQQ{?={?=QQQ}{?=QQQ}}QQ");
+		objc_registerClassPair(gTextureClass);
+		class_addMethod(device, @selector(newTextureWithDescriptor:), (IMP)deviceNewTexture, "@@:@");
+	}
+#endif
 
 	if ((gBufferClass = objectClass("HakiosMetalBuffer", "_MTLResource", buffer, (IMP)bufferDealloc)) != Nil) {
 		class_addMethod(gBufferClass, sel_registerName("contents"), (IMP)bufferContents, "^v@:");
@@ -1511,6 +1796,9 @@ registerQueueClass(void)
  *   metal=1  only the program metal_test (userland/src/metal_test.m): the safe level, for seeing what Metal does with the device
  *   metal=2  every process but backboardd
  *   metal=3  every process, backboardd too, to find out what the window server asks
+ *   metal=4  applications only, as hakios-alioth and the OnePlus 8 Pro port: the window server, the home screen and
+ *            the system's programs stay on OpenGL ES (Mesa); an installed application gets Metal, and an /Applications
+ *            one only when named in metal_apps=NAME,NAME (see shownToThisProcess())
  *
  * Why not simply everyone. CoreAnimation's window server tries Metal FIRST and goes to its OpenGL ES path (which works on this port)
  * only when no Metal device exists; with ours it takes Metal and stops on "metallib_url != nil": its own shader library,
@@ -1572,7 +1860,54 @@ shownToThisProcess(void)
 	if (name == NULL) {
 		return NO;
 	}
-	if (level >= 3 || (level == 2 && strcmp(name, "backboardd") != 0) || (level == 1 && strcmp(name, "metal_test") == 0)) {
+	if (level == 4) {
+		/*
+		 * Applications only, the way xiongnemo/hakios-alioth (Redmi K40, the same SM8250) and the OnePlus 8 Pro port
+		 * (dekefake/hackios-op8pro) do it: the window server, the home screen and every program of the system stay on
+		 * OpenGL ES (alioth: "OpenGL ES composites at 120 Hz where Metal composited at 14 to 27 fps"), and Metal is shown
+		 * to an application installed by the owner -- its executable inside an .app bundle that is not under /System or
+		 * /Applications and not an app extension -- or to one /Applications program named in boot-arg
+		 * metal_apps=NAME,NAME (program names) or in HakiosMetal.clients beside the bundle. Never backboardd,
+		 * SpringBoard or PosterBoard (all under /System; PosterBoard took Metal under the old rule, 19 November).
+		 */
+		char path[1024];
+		uint32_t length = sizeof(path);
+		BOOL app, system, listed = NO;
+
+		if (_NSGetExecutablePath(path, &length) != 0) {
+			return NO;
+		}
+		app = strstr(path, ".app/") != NULL && strstr(path, ".appex/") == NULL;
+		system = strncmp(path, "/System/", 8) == 0 || strcmp(name, "backboardd") == 0 || strcmp(name, "SpringBoard") == 0 ||
+		    strcmp(name, "PosterBoard") == 0;
+		if (app && !system && strncmp(path, "/Applications/", 14) == 0) {
+			const char *list = strstr(args, "metal_apps=");
+			size_t n = strlen(name);
+
+			if (list != NULL) {
+				for (const char *p = list + 11; *p != '\0' && *p != ' '; ) {
+					size_t k = strcspn(p, ", ");
+
+					if (k == n && strncmp(p, name, n) == 0) {
+						listed = YES;
+					}
+					p += k;
+					if (*p == ',') {
+						p++;
+					}
+				}
+			}
+			listed = listed || listedBesideTheBundle(name);
+			app = listed;
+		}
+		if (app && !system) {
+			say([NSString stringWithFormat:@"%s is shown the device (metal=4: %s, %s)", name, listed ? "an allowed system application" :
+			    "an installed application", path]);
+			return YES;
+		}
+		return NO;
+	}
+	if (level == 3 || (level == 2 && strcmp(name, "backboardd") != 0) || (level == 1 && strcmp(name, "metal_test") == 0)) {
 		return YES;
 	}
 	if (listedBesideTheBundle(name)) {

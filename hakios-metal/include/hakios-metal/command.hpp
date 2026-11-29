@@ -45,6 +45,7 @@ public:
     const Bo& bo() const { return *bo_; }
 
 private:
+    friend std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo* info, std::string* why);
     std::unique_ptr<Bo> bo_;
     uint64_t length_;
 };
@@ -179,10 +180,18 @@ public:
 
 private:
     friend class CommandQueue;
-    explicit CommandBuffer(CommandQueue& queue) : queue_(queue) {}
+    explicit CommandBuffer(std::shared_ptr<CommandQueue> queue);
 public:
     ~CommandBuffer();   // (its stamp buffers back to the queue: read until the last reader lets go, which is now)
 private:
+    // A quarantined buffer can outlive the queue and C API device wrapper.
+    std::shared_ptr<Gpu> device_;
+    // The queue, kept alive by every command buffer of it: the last reference to a queue may go inside a completed
+    // handler (the plug-in's command buffer releasing its queue there), and the buffer still gives its memory back to
+    // the queue after that. Let go (by the waiter, under the queue's lock) when the buffer is quarantined: the queue
+    // holds those for its life, and the two holding each other would outlive everyone.
+    std::shared_ptr<CommandQueue> owner_;
+    CommandQueue& queue_;
     bool fail(const std::string& why);
     bool skipRefused_ = false;
     Counts counts_;
@@ -212,7 +221,7 @@ private:
     bool dispatchAny(const Kernel& kernel, const uint32_t* groups, const Buffer* args, uint64_t offset, const uint32_t* local, const Bindings& bindings,
                      const uint32_t* immediates, const compute::Options& options);
     // the end of it, however it ends: the status, the handlers (which see that status), and only then the waiters
-    void finish(Status s);
+    void finish(Status s, bool recycle = true);
     void use(const Buffer& b, bool write) { uses_.push_back(BoUse{&b.bo(), write}); }
 public:
     // the buffers named so far, in the order they were named, each with its write flag (append-only until submission):
@@ -328,7 +337,6 @@ private:
     uint64_t programAddress(const Kernel& k, std::string* why);
     std::unordered_multimap<const uint32_t*, Uploaded> uploaded_;
 
-    CommandQueue& queue_;
     std::atomic<Status> status_{kNotEnqueued};
     std::string error_;
     pm4::Stream stream_;
@@ -354,13 +362,18 @@ private:
     int64_t committedAt_ = 0, completedAt_ = 0;
 };
 
-class CommandQueue {
+class CommandQueue : public std::enable_shared_from_this<CommandQueue> {
 public:
-    // a queue of its own with the driver; nullptr with *why when the driver has none to give
-    static std::unique_ptr<CommandQueue> make(Gpu& gpu, std::string* why);
+    // a queue of its own with the driver; nullptr with *why when the driver has none to give. Shared: each of its
+    // command buffers holds it too, so it lives until the caller and its last command buffer have let go of it.
+    static std::shared_ptr<CommandQueue> make(Gpu& gpu, std::string* why);
+    static std::shared_ptr<CommandQueue> make(const std::shared_ptr<Gpu>& gpu, std::string* why);
     ~CommandQueue();
 
     std::shared_ptr<CommandBuffer> commandBuffer();
+    // the number of command buffers held in quarantine: ones whose wait timed out with the GPU neither finishing nor
+    // reset, their memory never reused (for tests and diagnostics)
+    size_t quarantinedCount();
     Gpu& gpu() { return gpu_; }
     // the buffers kept for command streams, idle (to see that they are given back and used again)
     size_t idleCommandBuffers();
@@ -416,11 +429,13 @@ public:
 
 private:
     friend class CommandBuffer;
-    CommandQueue(Gpu& gpu, uint32_t id) : gpu_(gpu), id_(id) {}
+    CommandQueue(Gpu& gpu, uint32_t id) : hold_(gpu), gpu_(gpu), id_(id) {}
     void submit(std::shared_ptr<CommandBuffer> cb);
-    void waiter();
+    void waiter(const std::shared_ptr<bool>& orphaned);
     std::unique_ptr<Bo> takeCommandBo(size_t bytes, int* error);
 
+    std::shared_ptr<Gpu> device_;  // the C API device may close inside a completion
+    Gpu::QueueHold hold_;   // released before the optional device reference
     Gpu& gpu_;
     std::shared_ptr<Texture> null_;   // (under lock_) nullTexture's
     std::shared_ptr<Buffer> vsc_;     // (under lock_) vscBuffer's
@@ -444,8 +459,12 @@ private:
     std::unordered_map<uint64_t, Peak> peakDraws_;        // (under lock_) noteDraws' too: peakDraws'
     std::condition_variable changed_;
     std::deque<std::shared_ptr<CommandBuffer>> inFlight_;
+    // A timeout without a reset leaves these resources pinned for the life of the queue.
+    std::vector<std::shared_ptr<CommandBuffer>> quarantined_;
     std::vector<std::unique_ptr<Bo>> idle_;
     bool quit_ = false;
+    // The waiter may drop the last queue reference. The flag outlives the queue in that case.
+    std::shared_ptr<bool> orphaned_ = std::make_shared<bool>(false);
     std::thread thread_;
 };
 

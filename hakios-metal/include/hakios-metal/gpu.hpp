@@ -9,10 +9,13 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hakios::metal {
@@ -154,6 +157,19 @@ struct BoUse {
 class Gpu {
 public:
     explicit Gpu(std::unique_ptr<Transport> transport) : t_(std::move(transport)) {}
+    ~Gpu();
+
+    // The queue releases this after its last access to the device, including pool destruction.
+    class QueueHold {
+    public:
+        explicit QueueHold(Gpu& gpu);
+        ~QueueHold();
+        QueueHold(const QueueHold&) = delete;
+        QueueHold& operator=(const QueueHold&) = delete;
+
+    private:
+        Gpu& gpu_;
+    };
 
     // what the driver says about the GPU (kParam...): 0 and *value, or an errno
     int param(uint32_t which, uint64_t* value);
@@ -176,6 +192,9 @@ public:
     // a Bo whose handle another Bo already owns (surfaceBo's second answer for a surface): its mapping undone, the
     // handle left open for the owner to close
     void disown(std::unique_ptr<Bo> bo);
+    // the same, for a Bo a live object still holds (a surface handle taken over from a Buffer being destroyed): its
+    // mapping undone and ownership dropped in place, so its ~Bo closes nothing
+    void disown(Bo& bo);
 
     // a submission queue of its own (the driver keeps an order per queue); 0 is the default one
     int newQueue(uint32_t priority, uint32_t* id);
@@ -185,6 +204,11 @@ public:
     // 0 and the fence, or an errno
     int submit(uint32_t queue, const Bo& commands, uint32_t offsetBytes, uint32_t words, const std::vector<BoUse>& uses,
                uint32_t* fence);
+    // ...and as several runs of COMMANDS, (offset in bytes, words) each, one after another in one submission: one
+    // CP_INDIRECT_BUFFER a run in the kernel's ring, so each at most pm4::kMaxIbWords, and kMaxSubmitCmds of them
+    int submit(uint32_t queue, const Bo& commands, const std::vector<std::pair<uint32_t, uint32_t>>& runs, const std::vector<BoUse>& uses,
+               uint32_t* fence);
+    static constexpr size_t kMaxSubmitCmds = 128;   // the kernel's GPU_SUBMIT_CMDS (drivers/iokit/BoardGPU.cpp)
 
     // until the fence has passed, or TIMEOUT_NS: 0, ETIMEDOUT, or another errno
     int wait(uint32_t queue, uint32_t fence, int64_t timeoutNs);
@@ -197,6 +221,9 @@ public:
 
 private:
     friend class Bo;
+    std::mutex queuesLock_;
+    std::condition_variable queuesGone_;
+    uint32_t queues_ = 0;   // (under queuesLock_) QueueHolds alive
     std::atomic<uint64_t> allocated_{0};
     void release(Bo& bo);
     std::unique_ptr<Transport> t_;

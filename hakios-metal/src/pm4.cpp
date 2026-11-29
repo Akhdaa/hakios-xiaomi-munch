@@ -27,6 +27,27 @@ Header decode(uint32_t word) {
     return h;
 }
 
+// oosexgang/hakios-xnu-kernel 984e334e: keep each packet entirely within one indirect buffer.
+std::vector<std::pair<uint32_t, uint32_t>> ibRuns(const std::vector<uint32_t>& words, uint32_t max) {
+    if (words.empty() || max == 0 || words.size() > UINT32_MAX / sizeof(uint32_t)) return {};
+    if (words.size() <= max) return {{0, uint32_t(words.size())}};
+
+    std::vector<std::pair<uint32_t, uint32_t>> runs;
+    uint32_t start = 0;
+    for (uint32_t i = 0; i < words.size();) {
+        const Header header = decode(words[i]);
+        const uint32_t size = 1 + header.count;
+        if (header.kind == Header::kBad || size > max || size > words.size() - i) return {};
+        if (i + size - start > max) {
+            runs.emplace_back(start, i - start);
+            start = i;
+        }
+        i += size;
+    }
+    runs.emplace_back(start, uint32_t(words.size()) - start);
+    return runs;
+}
+
 void Stream::command(uint32_t opcode, uint32_t count) {
     assert(count <= kMaxType7Count);
     words_.push_back(type7(opcode, count));

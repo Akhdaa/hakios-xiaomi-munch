@@ -1,3 +1,4 @@
+/* Attachment subresource matching from oosexgang/hakios-xnu-kernel 984e334e. */
 // The render path (render.hpp): ONE draw of a Program into ONE colour target in SYSMEM mode, as compute.cpp encodes a
 // dispatch -- the refusals first, by name, then the table, then the stream group by group under render::Options'
 // switches. The register sequence is turnip's sysmem pass and r3d path with fd6 as the second witness (render.hpp's
@@ -2845,7 +2846,10 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     // A draw into the open pass's attachments joins it: no batch start, no pass begin and no tail of its own, which a
     // pass per draw spent on every draw (the CCU flush and the cache flush waited for, each time). It joins when the
     // attachments are the same textures, it asks for no Clear (a Clear begins a pass), and the options are the same.
-    bool joins = open_ != nullptr && open_->pass.color0 == pass.color0 && open_->pass.level == pass.level && open_->pass.depth == pass.depth &&
+    // (the same level and slice of each: a draw into another face of the cube, or another layer of the depth array, is
+    // another pass, whose attachments are other memory)
+    bool joins = open_ != nullptr && open_->pass.color0 == pass.color0 && open_->pass.level == pass.level && open_->pass.slice == pass.slice &&
+                 open_->pass.depth == pass.depth && open_->pass.depthLevel == pass.depthLevel && open_->pass.depthSlice == pass.depthSlice &&
                  open_->pass.stencil == pass.stencil && !(pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) &&
                  pass.load != LoadAction::kClear &&
                  !(pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) && pass.store == open_->pass.store &&
@@ -2853,7 +2857,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
     for (uint32_t i = 0; joins && i < kMaxColorOutputs - 1; i++) {
         // (the attachments past 0 the same textures and stores, none asking for a Clear: the same pass)
         const ColorAttachment &a = pass.more[i], &b = open_->pass.more[i];
-        joins = a.texture == b.texture && a.level == b.level && a.store == b.store && (a.texture == nullptr || a.load != LoadAction::kClear);
+        joins = a.texture == b.texture && a.level == b.level && a.slice == b.slice && a.store == b.store && (a.texture == nullptr || a.load != LoadAction::kClear);
     }
     // GMEM is decided as a pass opens, before its first draw is encoded (a draw in a tile is encoded for the tile:
     // encodeInPass). A draw a tile cannot replay ends a GMEM pass and opens a sysmem one of its own.

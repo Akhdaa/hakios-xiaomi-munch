@@ -4,8 +4,9 @@
 //
 // A test-local oracle, with its own parse (std::regex, the plug-in's expression), answers the owner's rule of the stop
 // gate (task 2): a stand-in must have the asked effect key (T, B, D, A, L and every input term, kind and modifiers, in
-// order) and differ only in the harmless set H = {±c when neither label reads buffer 4 colorP, ±x, ±u, -n, ±S1 when
-// neither label reads a destination attachment}. A label reads colorP when it has flag g or an input modifier N<digit>
+// order) and differ only in the harmless set H = {±c when neither label reads buffer 4 colorP, ±x, ±u, -n}. (Until
+// spec metal-ca-uber-variants H also held ±S1 when neither label reads a destination; S1 is the destination attachment,
+// so a stand-in across it writes another attachment: uber/s1-check.md. S must now be equal.) A label reads colorP when it has flag g or an input modifier N<digit>
 // (the 27 labels of the library that bind buffer 4, logs/munch-metal/coreanimation/reachability/colorp.sh); it reads a
 // destination as readsDestination says (destread.py there). When no library label qualifies, the result is the D2
 // fallback: NULL, with the reason set.
@@ -84,7 +85,7 @@ bool readsColorP(const Spec& s) {
 // shader), T Tbds/Taup/Tvcm, flag g, an input Idst or an input modifier M<digit>. Checked against the modules'
 // bindings (logs/munch-metal/coreanimation/reachability/destread.py): it names all 161 library labels that read a
 // dest_N and 5 more (the Bclr ones, which bind dest_0 unused), so it errs on the side of "reads".
-bool readsDestination(const Spec& s) {
+[[maybe_unused]] bool readsDestination(const Spec& s) {   // (no longer decides: S must be equal)
     static const std::regex m("M[0-9]");
     if (!s.part[1].empty() || s.part[0] == "Tbds" || s.part[0] == "Taup" || s.part[0] == "Tvcm") return true;
     if (s.flags.find('g') != std::string::npos) return true;
@@ -105,11 +106,8 @@ std::string disqualifies(const Spec& asked, const Spec& given) {
         if (asked.part[i] != given.part[i]) return std::string(names[i]) + " " + asked.part[i] + " -> " + given.part[i];
     }
     if (asked.part[4] != given.part[4]) {
-        const bool s1 = (asked.part[4].empty() && given.part[4] == "S1") || (asked.part[4] == "S1" && given.part[4].empty());
-        if (!s1) return "S " + asked.part[4] + " -> " + given.part[4];
-        if (readsDestination(asked) || readsDestination(given)) {
-            return "S " + asked.part[4] + " -> " + given.part[4] + " (destination read: another attachment)";
-        }
+        // (spec metal-ca-uber-variants: S1 is the destination attachment; never a harmless difference)
+        return "S " + asked.part[4] + " -> " + given.part[4] + " (another destination attachment)";
     }
     if (asked.inputs != given.inputs) {
         std::string a, g;
@@ -210,7 +208,7 @@ const RunCase kRunCases[] = {
     {"TmuaA2Xhfn_Isrc_Isqr", "TmuaA2Xhf_Isrc_Isqr", "TmuaA2Xhf_Isrc_Isqr"},              // 2
     {"TmuaA2S1Xhf_Isrc_Isqr", "TmuaA2S1Xhfcx_Isrc_Isqr", "TmuaA2S1Xhfcx_Isrc_Isqr"},     // 3
     {"TimgA2S1Xhf_Ixrg", "TimgA2S1Xhfcx_Ixrg", "TimgA2S1Xhfcx_Ixrg"},                    // 4
-    {"TmuaA2S1Xhf_Ixrg_Isqr", "TmuaA2S1Xhfcx_Isrc_Isqr", "TmuaA2Xhfcx_Ixrg_Isqr"},       // 5
+    {"TmuaA2S1Xhf_Ixrg_Isqr", "TmuaA2S1Xhfcx_Isrc_Isqr", nullptr},                       // 5 (S1 kept: the uber shader)
     {"TimgA2Xhfn_IsrcN3Oc3mtc4", "TimgA2Xhf_IsrcN3Oc3mtc4", "TimgA2Xhf_IsrcN3Oc3mtc4"},  // 6
     {"TmuaA2Xhf_IsrcCcl_Isrg", "TmuaA2Xhfcx_IsrcCcl_Isrg", "TmuaA2Xhfcx_IsrcCcl_Isrg"},  // 7
     {"TcimA2Xhfn_IsrcN3Oc3mtc4", "TcimA2Xhf_IsrcN3Oc3mtc4", "TcimA2Xhf_IsrcN3Oc3mtc4"},  // 8
@@ -219,7 +217,7 @@ const RunCase kRunCases[] = {
     {"Tm1aA2S1Xhf_Isup_Isup", "Tm1aA2S1Xhfcx_Isup_Isup", "Tm1aA2S1Xhfcx_Isup_Isup"},     // 11
     {"TmapA2Xhf_Idst_Isr1Clm", "TmapA2Xhfcx_Idst_Isr1Clm", "TmapA2Xhfcx_Idst_Isr1Clm"},  // 12
     {"TcimBdsoA2Xhf_Icir", "TcimBdsoA2Xhf_Ialp", nullptr},                               // 13
-    {"TcimA2S1Xhfn_IsrcN3Oc3mtc4", "TcimA2S1Xhf_IalpCcl", "TcimA2Xhf_IsrcN3Oc3mtc4"},    // 14
+    {"TcimA2S1Xhfn_IsrcN3Oc3mtc4", "TcimA2S1Xhf_IalpCcl", nullptr},                      // 14 (S1 kept: U1)
     {"TbdsA2Xhf_Isrg_IsrcM1", "TbdsA2Xhf_Icir_IsrcM1", nullptr},                         // 15
     {"TvdkA2Xhf_Isrc", nullptr, nullptr},                                                // 14 Nov
 };
@@ -705,7 +703,7 @@ TEST(ca_label_d2_outcome_and_its_line) {
         CHECK(hm_ca_label_outcome_of(o.given, o.why, HM_CA_LABEL_OLD) == (c.today == nullptr ? HM_CA_LABEL_OWN_MODULE : HM_CA_LABEL_STAND_IN));
         if (got == HM_CA_LABEL_LEAVE_OUT) leftOut++;
     }
-    CHECK_EQ(leftOut, 4);
+    CHECK_EQ(leftOut, 6);   // (4 before metal-ca-uber-variants; #5 and #14 kept S1)
     char line[768];
     hm_ca_label_leave_out_line(line, sizeof(line), "com.apple.coreanimation.frag.TvdkA2Xhf_Isrc", HM_CA_LABEL_NO_EFFECT, "10:09:03");
     CHECK(std::strstr(line, "left out: CoreAnimation's TvdkA2Xhf_Isrc has no stand-in of the same effect (" HM_CA_LABEL_NO_EFFECT ")") == line);

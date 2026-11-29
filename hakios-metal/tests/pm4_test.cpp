@@ -92,3 +92,18 @@ TEST(memcpy_layout_is_mesas) {
     CHECK_EQ(w[4], 0x55667788u);     // DST_LO
     CHECK_EQ(w[5], 0x11223344u);     // DST_HI
 }
+
+TEST(indirect_buffer_runs_preserve_packet_boundaries) {
+    Stream s;
+    s.nop(5);
+    s.waitForIdle();
+    s.nop(2);
+    const auto runs = ibRuns(s.words(), 8);
+    CHECK_EQ(runs.size(), size_t(2));
+    if (runs.size() == 2) {
+        CHECK_EQ(runs[0].first, 0u);
+        CHECK_EQ(runs[0].second, 7u);
+        CHECK_EQ(runs[1].first, 7u);
+        CHECK_EQ(runs[1].second, 3u);
+    }
+}
