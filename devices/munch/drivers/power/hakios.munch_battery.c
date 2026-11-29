@@ -65,6 +65,7 @@ sleep_us(uint32_t us)
  * plugged in; a charge that rises never stops a run. Nothing is written to the gauge or the charger.
  */
 extern void loader_return(void);
+extern void hakios_munch_torch_stop(void) __attribute__((weak));
 extern void hakios_var_save_on_return(void);
 extern void hakios_adreno_stop(void);
 extern void hakios_wifi_stop(void);
@@ -81,6 +82,9 @@ battery_guard(uint32_t percent, int current_ma)
 	if (strikes == 3) {
 		printf("battery: munch: %u%%, at or below battery_stop=%u, %d mA going out, three looks in a row: back to the "
 		    "loader\n", percent, stop_percent, current_ma);
+		if (hakios_munch_torch_stop != NULL) {
+			hakios_munch_torch_stop();
+		}
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
 		hakios_wifi_stop();
@@ -222,8 +226,9 @@ gauge_read(uint8_t reg, uint16_t *value)
 #define STATUS_FULL             (1u << 5)
 /* the PM8150B, as bsd/dev/hakios_buttons.c reads it (hakios_munch_charger()) */
 extern void hakios_munch_charger_look(void);
-extern void hakios_munch_charger_keep(void);
+extern void hakios_munch_charger_keep(bool keep_current, bool limit, bool hold);
 static uint32_t charge_keep;           /* boot-arg munch_charge=1: the charger kept charging (hakios.buttons.c) */
+static uint32_t charge_limit;          /* boot-arg munch_charge_limit=50..100; 0 leaves firmware in charge */
 static uint32_t charger_look;           /* boot-arg munch_charger_look=1: the charger's blocks and their owners, once, read only */
 #define USBIN_PLUGIN            (1u << 4)
 #define PORT_SDP                (1u << 0)
@@ -267,6 +272,59 @@ gauge_sample(uint16_t values[9])
 	return ok;
 }
 
+/*
+ * dekefake/hackios-op8pro c20a282c: independent cap, voltage and temperature
+ * hysteresis and a timed plug-in hold. Munch's battery profile has a 4.49 V
+ * design maximum and lowers float voltage above 48 C. Use a 4.48 V ceiling
+ * and stop where that warm range starts because this driver has no JEITA voting.
+ */
+static void
+battery_charge_limit(bool valid, const uint16_t v[9], bool input_known, bool plugged)
+{
+	enum { HOLD_GAUGE = 1, HOLD_CAP = 2, HOLD_VOLTAGE = 4, HOLD_COLD = 8, HOLD_HOT = 16, HOLD_TIME = 32 };
+	static uint64_t plugged_at;
+	static unsigned held;
+	uint64_t now;
+
+	if (input_known && !plugged) {
+		plugged_at = 0;
+		held &= ~HOLD_TIME;
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	if (plugged_at == 0 && plugged) {
+		plugged_at = now;
+	}
+	unsigned reasons = held;
+	if (plugged_at != 0 && now - plugged_at >= 10ULL * 3600 * NSEC_PER_SEC) {
+		reasons |= HOLD_TIME;
+	}
+	if (!valid || !input_known) {
+		reasons |= HOLD_GAUGE;
+	} else {
+		int temp_dc = (int)v[3] - 2731;
+
+		reasons &= HOLD_TIME;
+		if (v[0] >= charge_limit - ((held & HOLD_CAP) ? 4 : 0)) {
+			reasons |= HOLD_CAP;
+		}
+		if (v[1] >= ((held & HOLD_VOLTAGE) ? 4380 : 4480)) {
+			reasons |= HOLD_VOLTAGE;
+		}
+		if (temp_dc < ((held & HOLD_COLD) ? 70 : 50)) {
+			reasons |= HOLD_COLD;
+		}
+		if (temp_dc >= ((held & HOLD_HOT) ? 460 : 480)) {
+			reasons |= HOLD_HOT;
+		}
+	}
+	if (reasons != held) {
+		printf("battery: munch: charge hold mask %#x (gauge/USB 1, cap 2, voltage 4, cold 8, hot 16, time 32)\n", reasons);
+	}
+	held = reasons;
+	hakios_munch_charger_keep(charge_keep != 0, true, reasons != 0);
+}
+
 static void
 battery_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -274,6 +332,10 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	PE_parse_boot_argn("battery_stop", &stop_percent, sizeof(stop_percent));
 	PE_parse_boot_argn("munch_charger_look", &charger_look, sizeof(charger_look));
 	PE_parse_boot_argn("munch_charge", &charge_keep, sizeof(charge_keep));
+	PE_parse_boot_argn("munch_charge_limit", &charge_limit, sizeof(charge_limit));
+	if (charge_limit < 50 || charge_limit > 100) {
+		charge_limit = 0;
+	}
 	if (stop_percent > 99) {
 		stop_percent = 0;
 	}
@@ -284,17 +346,31 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	    GAUGE, PIN_SDA, PIN_SCL);
 	for (unsigned tick = 0;; tick++) {
 		uint16_t v[9];
+		uint8_t input = 0, port = 0, state = 0;
+		bool valid, pmic = false;
 
 		reads++;
-		if (!gauge_sample(v) || v[0] > 100) {
+		valid = gauge_sample(v) && v[0] <= 100;
+		if (valid || charge_limit != 0) {
+			if (charger_look) {
+				charger_look = 0;
+				hakios_munch_charger_look();
+			}
+			if (charge_limit != 0) {
+				pmic = hakios_munch_charger(&input, &port, &state);
+				battery_charge_limit(valid && v[1] >= 2500 && v[1] <= 5000, v, pmic,
+				    pmic && (input & USBIN_PLUGIN) != 0);
+			} else if (charge_keep) {
+				hakios_munch_charger_keep(true, false, false);
+			}
+		}
+		if (!valid) {
 			failures++;
 			if (failures <= 3 || failures % 30 == 0) {
 				printf("battery: munch: the gauge did not answer (%llu of %llu reads failed)\n", failures, reads);
 			}
 		} else {
 			struct hakios_battery_state b;
-			uint8_t input = 0, port = 0, state = 0;
-			bool pmic;
 			int16_t current = (int16_t)v[2];
 			bool discharging = v[4] & STATUS_DISCHARGING, full = v[4] & STATUS_FULL;
 
@@ -305,14 +381,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 			b.current_ua = current * 1000;
 			b.temperature_hundredths = ((int)v[3] - 2731) * 10;
 			b.present = 1;
-			if (charger_look) {
-				charger_look = 0;
-				hakios_munch_charger_look();    /* (munch_charger_look=1: once, read only) */
-			}
-			if (charge_keep) {
-				hakios_munch_charger_keep();
-			}
-			if (hakios_munch_charger(&input, &port, &state)) {
+			if (pmic || hakios_munch_charger(&input, &port, &state)) {
 				/* the charger's own word: plugged in, and charging while it is in trickle, pre-charge, full current or taper */
 				state &= 7;
 				b.external = (input & USBIN_PLUGIN) != 0;
@@ -357,10 +426,12 @@ hakios_munch_battery_init(void)
 	uint32_t enabled = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || enabled == 0) {
+	/* Match xiongnemo/hakios-alioth: battery=0 opts out of the board's gauge. */
+	if (PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) && enabled == 0) {
 		return;
 	}
 	if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "battery:battery_thread");
 		thread_deallocate(thread);
 	}
 }

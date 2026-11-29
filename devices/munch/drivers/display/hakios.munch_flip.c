@@ -1,4 +1,6 @@
 /*
+ * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_dsi.c), APSL 2.0.
+ *
  * The POCO F4's display engine as Mu-Silicium leaves it, read only: step 1 of page flips without a CPU copy (the
  * Redmi K40's way, xiongnemo/hakios-alioth bsd/dev/alioth_dsi.c: the frame drawn into another buffer, or CoreAnimation's
  * surface itself, and the source pipe pointed at it). Nothing is written here.
@@ -70,6 +72,10 @@ extern kern_return_t thread_terminate(thread_t thread);
 #define CTL_LAYER0              0x00
 #define CTL_FLUSH               0x18
 #define CTL_FLUSH_VIG0          (1u << 0)
+#define CTL_FLUSH_DSPP0         (1u << 13)
+#define DSPP0_PCC               0x56700
+#define PCC_LAST                0x84
+#define PCC_ONE                 0x8000
 
 static const struct { const char *name; uint32_t off; } sspp[] = {
 	{ "VIG0", 0x5000 }, { "VIG1", 0x7000 }, { "VIG2", 0x9000 }, { "VIG3", 0xb000 },
@@ -128,6 +134,8 @@ static vm_offset_t mdss, intf;
 static uint32_t flip_latch_us_max, flip_timeouts;
 static uint64_t flip_issued;
 static bool scan_saved, misr_on;
+static bool pcc_ready;
+static uint32_t pcc_saved[PCC_LAST / 4 + 1];
 static uint32_t silicium_src_size, silicium_stride, silicium_qs_op, silicium_pe[9];
 static const uint32_t pe_regs[9] = { 0x100, 0x104, 0x108, 0x110, 0x114, 0x118, 0x120, 0x124, 0x128 };
 
@@ -139,6 +147,28 @@ md_wr(uint32_t off, uint32_t v)
 	*(volatile uint32_t *)(mdss + off) = v;
 	__asm__ volatile("dsb sy" ::: "memory");
 }
+/* Preserve a pending post-processing flush when the presenter also changes the source. */
+static void
+flush_vig0(void)
+{
+	uint32_t bits = CTL_FLUSH_VIG0;
+
+	if (pcc_ready) {
+		bits |= md_rd(CTL0_OFF + CTL_FLUSH) & CTL_FLUSH_DSPP0;
+	}
+	md_wr(CTL0_OFF + CTL_FLUSH, bits);
+}
+
+static void
+pcc_restore(void)
+{
+	for (unsigned r = 4; r <= PCC_LAST; r += 4) {
+		md_wr(DSPP0_PCC + r, pcc_saved[r / 4]);
+	}
+	md_wr(DSPP0_PCC, pcc_saved[0]);
+	md_wr(CTL0_OFF + CTL_FLUSH, CTL_FLUSH_DSPP0 | CTL_FLUSH_VIG0);
+}
+
 static inline uint32_t if_rd(uint32_t off) { return *(volatile uint32_t *)(intf + (INTF1_PHYS & 0x3fffUL) + off); }
 static inline void
 if_wr(uint32_t off, uint32_t v)
@@ -147,12 +177,112 @@ if_wr(uint32_t off, uint32_t v)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
+static vm_offset_t dsi_regs;     /* DSI0's host, read only, for hakios_munch_display_trace() */
+#define DSI0_PHYS               0x0ae94000UL
+#define DSI0_CTRL               0x004
+#define DSI0_STATUS             0x008
+#define INTF_LINE_COUNT         0x0b0
+
 static bool
 maps(void)
 {
 	if (mdss == 0) mdss = ml_io_map(MDSS_PHYS, 0x90000);
 	if (intf == 0) intf = ml_io_map(INTF1_PHYS & ~0x3fffUL, 0x4000);
+	if (dsi_regs == 0) dsi_regs = ml_io_map(DSI0_PHYS, 0x1000);    /* mapped here, early: the trace runs with interrupts off */
 	return mdss != 0 && intf != 0;
+}
+
+extern void loader_log_putc(char c);
+
+/*
+ * return_trace=1: on the way back to the loader (loader_return.c), whether INTF_1 still sends frames after each step,
+ * read only. A second kernel in the same loader session finds the interface stopped (DSI status 0, line count 1, every
+ * flip "not taken"); this names the step that stops it. Busy-waits 40 ms a call (interrupts may be off), loader log only.
+ */
+static int return_trace = -1;
+
+void hakios_munch_display_trace(const char *where);
+
+void
+hakios_munch_display_trace(const char *where)
+{
+	uint64_t wait, end;
+	uint32_t f0, f1;
+	char line[224];
+
+	if (return_trace < 0) {
+		uint32_t on = 0;
+
+		return_trace = PE_parse_boot_argn("return_trace", &on, sizeof(on)) && on != 0;
+	}
+	if (!return_trace || mdss == 0 || intf == 0) {
+		return;
+	}
+	nanoseconds_to_absolutetime(40 * NSEC_PER_MSEC, &wait);
+	f0 = if_rd(INTF_FRAME_COUNT);
+	end = mach_absolute_time() + wait;
+	while (mach_absolute_time() < end) {
+		__asm__ volatile("yield");
+	}
+	f1 = if_rd(INTF_FRAME_COUNT);
+	snprintf(line, sizeof(line), "display trace %s: INTF_1 +%u frames in 40 ms, line %u, autorefresh %#x, VIG0 %#x, "
+	    "CTL0 flush %#x, DSI ctrl %#x status %#x\n", where, f1 - f0, if_rd(INTF_LINE_COUNT) & 0xffff,
+	    if_rd(TEAR_AUTOREFRESH_CONFIG), md_rd(VIG0_OFF + SSPP_SRC0_ADDR), md_rd(CTL0_OFF + CTL_FLUSH),
+	    dsi_regs ? *(volatile uint32_t *)(dsi_regs + DSI0_CTRL) : 0, dsi_regs ? *(volatile uint32_t *)(dsi_regs + DSI0_STATUS) : 0);
+	for (const char *c = line; *c != 0; c++) {
+		loader_log_putc(*c);
+	}
+}
+
+/*
+ * Idle scan-out pacing from xiongnemo/hakios-alioth. This only changes INTF_1's
+ * auto-refresh divisor. The panel's DSI mode and the flip geometry stay in place.
+ * The framebuffer serializes these calls with its swap queue.
+ */
+static bool refresh_divided;
+
+uint32_t hakios_munch_refresh_hz(void);
+bool hakios_munch_refresh_idle(bool slow);
+uint32_t hakios_munch_scan_line(void);
+
+uint32_t
+hakios_munch_refresh_hz(void)
+{
+	uint64_t began, elapsed;
+	uint32_t frames;
+
+	if (!hakios_soc_is("sm8250") || !maps() ||
+	    if_rd(TEAR_AUTOREFRESH_CONFIG) != 0x80000001u) {
+		return 0;
+	}
+	began = mach_absolute_time();
+	frames = if_rd(INTF_FRAME_COUNT);
+	delay_for_interval(90, NSEC_PER_MSEC);
+	frames = if_rd(INTF_FRAME_COUNT) - frames;
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
+	uint64_t hz = elapsed != 0 ? (uint64_t)frames * NSEC_PER_SEC / elapsed : 0;
+
+	return hz >= 100 && hz <= 140 ? 120 : hz >= 48 && hz <= 72 ? 60 : 0;
+}
+
+bool
+hakios_munch_refresh_idle(bool slow)
+{
+	if (intf == 0 || if_rd(TEAR_AUTOREFRESH_CONFIG) !=
+	    (0x80000000u | (refresh_divided ? 2u : 1u))) {
+		return false;
+	}
+	uint32_t divider = slow ? 2 : 1;
+
+	if_wr(TEAR_AUTOREFRESH_CONFIG, 0x80000000u | divider);
+	refresh_divided = if_rd(TEAR_AUTOREFRESH_CONFIG) == 0x80000002u;
+	return refresh_divided == slow && if_rd(TEAR_AUTOREFRESH_CONFIG) == (0x80000000u | divider);
+}
+
+uint32_t
+hakios_munch_scan_line(void)
+{
+	return intf != 0 ? if_rd(TEAR_LINE_COUNT) & 0xffff : 0;
 }
 
 /* VIG0 as Silicium sets it: `fb_phys`, the panel's size, unscaled. Taken at the next frame. */
@@ -169,7 +299,7 @@ scan_restore(uint64_t fb_phys, uint32_t stride, uint32_t width, uint32_t height)
 	}
 	md_wr(VIG0_SCALER + QS_OP_MODE, 0);
 	md_wr(VIG0_OFF + SSPP_SRC0_ADDR, (uint32_t)fb_phys);
-	md_wr(CTL0_OFF + CTL_FLUSH, CTL_FLUSH_VIG0);
+	flush_vig0();
 }
 
 int hakios_munch_flip_wait(uint32_t timeout_us);
@@ -212,7 +342,7 @@ hakios_munch_flip_to(uint64_t phys, uint32_t timeout_us)
 
 	if (mdss == 0) return 0;
 	md_wr(VIG0_OFF + SSPP_SRC0_ADDR, (uint32_t)phys);
-	md_wr(CTL0_OFF + CTL_FLUSH, CTL_FLUSH_VIG0);
+	flush_vig0();
 	for (;;) {
 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
 		if (!(md_rd(CTL0_OFF + CTL_FLUSH) & CTL_FLUSH_VIG0)) {
@@ -235,7 +365,7 @@ hakios_munch_flip_issue(uint64_t phys)
 {
 	if (mdss == 0) return;
 	md_wr(VIG0_OFF + SSPP_SRC0_ADDR, (uint32_t)phys);
-	md_wr(CTL0_OFF + CTL_FLUSH, CTL_FLUSH_VIG0);
+	flush_vig0();
 	flip_issued = mach_absolute_time();
 }
 
@@ -320,7 +450,7 @@ hakios_munch_scan_source(uint64_t phys, uint32_t w, uint32_t h, uint32_t stride)
 		md_wr(VIG0_SCALER + QS_OP_MODE, 1u << 0 | 3u << 16 | 1u << 14 | 1u << 31);
 	}
 	md_wr(VIG0_OFF + SSPP_SRC0_ADDR, (uint32_t)phys);
-	md_wr(CTL0_OFF + CTL_FLUSH, CTL_FLUSH_VIG0);
+	flush_vig0();
 	flip_issued = mach_absolute_time();
 }
 
@@ -329,11 +459,15 @@ void
 hakios_munch_display_quiesce(void)
 {
 	if (mdss == 0) return;
+	if (pcc_ready) pcc_restore();
+	if (refresh_divided) {
+		(void)hakios_munch_refresh_idle(false);
+	}
 	if (scan_saved) {
 		scan_restore(FB_PHYS, silicium_stride, silicium_src_size & 0xffff, silicium_src_size >> 16);
 	} else if (md_rd(VIG0_OFF + SSPP_SRC0_ADDR) != FB_PHYS) {
 		md_wr(VIG0_OFF + SSPP_SRC0_ADDR, FB_PHYS);
-		md_wr(CTL0_OFF + CTL_FLUSH, CTL_FLUSH_VIG0);
+		flush_vig0();
 	}
 }
 
@@ -359,6 +493,64 @@ hakios_munch_flip_misr_off(void)
 {
 	if (intf) if_wr(INTF_MISR_CTRL, MISR_STATUS_CLEAR);
 	misr_on = false;
+}
+
+/*
+ * Kona LM0 feeds DSPP0 after the VIG0 fetch, so the same PCC applies to either
+ * source address. Check the actual firmware pipeline with INTF_1's MISR before
+ * enabling it. These calls are serialized with scan-out by the framebuffer.
+ */
+void hakios_munch_pcc_set(const int32_t m[3][3], const int32_t c[3], bool on);
+bool hakios_munch_pcc_probe(uint64_t phys, uint32_t stride, uint32_t width, uint32_t height);
+
+void
+hakios_munch_pcc_set(const int32_t m[3][3], const int32_t c[3], bool on)
+{
+	if (on) {
+		for (unsigned o = 0; o < 3; o++) {
+			md_wr(DSPP0_PCC + 0x04 + 4 * o, (uint32_t)c[o] & 0xffff);
+			for (unsigned i = 0; i < 3; i++) {
+				md_wr(DSPP0_PCC + 0x10 + 0xc * i + 4 * o, (uint32_t)m[o][i] & 0x3ffff);
+			}
+		}
+		for (unsigned r = 0x34; r <= PCC_LAST; r += 4) {
+			md_wr(DSPP0_PCC + r, 0);
+		}
+	}
+	md_wr(DSPP0_PCC, on ? 1 : 0);
+	md_wr(CTL0_OFF + CTL_FLUSH, CTL_FLUSH_DSPP0 | CTL_FLUSH_VIG0);
+}
+
+bool
+hakios_munch_pcc_probe(uint64_t phys, uint32_t stride, uint32_t width, uint32_t height)
+{
+	static const int32_t identity[3][3] = { { PCC_ONE, 0, 0 }, { 0, PCC_ONE, 0 }, { 0, 0, PCC_ONE } };
+	/*
+	 * The changed-output check adds about one 8-bit code value to every pixel instead of inverting the screen:
+	 * the MISR still sees the PCC take effect, but the boot logo no longer flashes white for two frames.
+	 */
+	static const int32_t zero[3] = { 0, 0, 0 }, nudge[3] = { 0x80, 0x80, 0x80 };
+	uint32_t before, neutral, inverted, restored;
+
+	if (!hakios_munch_flip_probe(phys, stride, width, height) || md_rd(DSPP0_PCC) != 0) {
+		return false;
+	}
+	for (unsigned r = 0; r <= PCC_LAST; r += 4) {
+		pcc_saved[r / 4] = md_rd(DSPP0_PCC + r);
+	}
+	before = hakios_munch_flip_misr(2);
+	hakios_munch_pcc_set(identity, zero, true);
+	neutral = hakios_munch_flip_misr(2);
+	hakios_munch_pcc_set(identity, nudge, true);
+	inverted = hakios_munch_flip_misr(2);
+	pcc_restore();
+	restored = hakios_munch_flip_misr(2);
+	hakios_munch_flip_misr_off();
+	pcc_ready = before != 0 && neutral == before && inverted != before && restored == before &&
+	    !(md_rd(CTL0_OFF + CTL_FLUSH) & CTL_FLUSH_DSPP0);
+	hakios_tl("munch color: PCC probe %s (%#x %#x %#x %#x)\n", pcc_ready ? "passed" : "failed",
+	    before, neutral, inverted, restored);
+	return pcc_ready;
 }
 
 static void
