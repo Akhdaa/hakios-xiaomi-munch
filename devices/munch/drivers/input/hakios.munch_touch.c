@@ -1,4 +1,6 @@
 /*
+ * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.goodix.c), APSL 2.0.
+ *
  * The touch screen of the POCO F4 (munch): a FocalTech FT3658U on the SPI bus of serial engine 4
  * of the first QUP (0x990000), as a source of touches for /dev/hakios-touch (sys/hakios.input.h).
  * Only with boot-arg touchscreen=1, and only in a munch kernel (devices/munch/configs: CONFIG_HAKIOS_MUNCH_TOUCH):
@@ -16,6 +18,11 @@
  * Android's driver (the e404 kernel's focaltech_3658u) reads the chip on the line's falling edge, with the bus at 6 MHz (dt
  * spi-max-frequency). No interrupt is taken here, but the line is looked at every millisecond (touch_poll_us=N), which is
  * as good for a chip that reports at most 240 times a second.
+ *
+ * touch_edge=1  Latch falling edges in TLMM between polls. Off by default.
+ * touch_dark=1  Use at least 50 ms between screen-off polls when the latch is enabled.
+ * touch_lat=1  Trace the poll and read times of signaled reports.
+ * touch_stat=N  Print cumulative touch statistics every N seconds, 60 by default.
  *
  * Numbers: the phone's own device tree (spi@990000/focaltech@0, qupv3_se4_spi_active, ts_active,
  * rpmh-regulator-ldoc1/ldoc10), and its Android kernel's drivers/clk/qcom/gcc-kona.c,
@@ -35,12 +42,35 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 
+extern void hakios_tl(const char *format, ...) __printflike(1, 2);
+extern bool hakios_screen_off __attribute__((weak_import));
+
 static vm_offset_t tlmm_north, tlmm_south, gcc, se, rsc, cmd_db;
 static uint32_t flip;
 
 static struct {
 	uint32_t polls, reports, bad, rolled, touches, last_x, last_y;
+	uint32_t latched;       /* reads prompted only by a latched edge */
+	uint32_t ups, late_ups;  /* releases, including those seen at the idle look */
 } seen;
+static bool reading_idle;
+
+static void
+count_up(void)
+{
+	seen.ups++;
+	seen.late_ups += reading_idle;
+}
+
+/* How the touch screen is doing, for other drivers' logs (hakios.mic.c looks before and after each of its steps). */
+void hakios_munch_touch_seen(uint32_t *polls, uint32_t *reports, uint32_t *bad);
+void
+hakios_munch_touch_seen(uint32_t *polls, uint32_t *reports, uint32_t *bad)
+{
+	*polls = seen.polls;
+	*reports = seen.reports;
+	*bad = seen.bad;
+}
 
 static inline uint32_t
 rd(vm_offset_t address)
@@ -66,6 +96,15 @@ sleep_ms(uint32_t ms)
 	delay_for_interval(ms, NSEC_PER_MSEC);
 }
 
+static uint64_t
+micros_now(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000;
+}
+
 /* ---- pins (TLMM: three tiles; a pin's registers are at its tile + 0x1000 * its number) ---------- */
 
 #define TLMM_NORTH_PHYS         0x0f900000UL
@@ -82,6 +121,19 @@ sleep_ms(uint32_t ms)
 #define PIN_RESET               33      /* low = in reset */
 #define PIN_INT                 39      /* low = the chip has a report */
 #define PIN_FUNCTION_SPI        1       /* "qup4" */
+
+/*
+ * With raw status enabled and interrupt delivery disabled, TLMM latches the edge in its
+ * status register. The worker polls it without routing the GPIO to an interrupt controller.
+ */
+#define GPIO_INTR_CFG(n)        (gpio_cfg(n) + 8)
+#define GPIO_INTR_STATUS(n)     (gpio_cfg(n) + 0xc)
+#define INTR_ENABLE             (1u << 0)
+#define INTR_POLARITY_HIGH      (1u << 1)
+#define INTR_DETECT_MASK        (3u << 2)
+#define INTR_DETECT_FALLING     (2u << 2)
+#define INTR_RAW_STATUS         (1u << 4)
+#define TOUCH_DARK_US           50000
 
 static vm_offset_t
 gpio_cfg(unsigned pin)
@@ -111,6 +163,34 @@ static bool
 gpio_get(unsigned pin)
 {
 	return rd(gpio_io(pin)) & 1;
+}
+
+/* Falling edges on the pin latched from now on. */
+static bool
+gpio_latch_falling(unsigned pin)
+{
+	uint32_t cfg = rd(GPIO_INTR_CFG(pin));
+	const uint32_t mask = INTR_ENABLE | INTR_POLARITY_HIGH | INTR_DETECT_MASK | INTR_RAW_STATUS;
+	const uint32_t falling = INTR_RAW_STATUS | INTR_DETECT_FALLING | INTR_POLARITY_HIGH;
+
+	wr(GPIO_INTR_CFG(pin), (cfg & ~mask) | falling);
+	wr(GPIO_INTR_STATUS(pin), 0);
+	if ((rd(GPIO_INTR_CFG(pin)) & mask) != falling) {
+		wr(GPIO_INTR_CFG(pin), cfg);
+		return false;
+	}
+	return true;
+}
+
+/* Consume the falling edge, if any, before the next look. */
+static bool
+gpio_latched(unsigned pin)
+{
+	if (!(rd(GPIO_INTR_STATUS(pin)) & 1)) {
+		return false;
+	}
+	wr(GPIO_INTR_STATUS(pin), 0);
+	return true;
 }
 
 static void
@@ -166,11 +246,14 @@ struct cmd_db_entry {
 
 /* The RPMh address of a resource by its name in the command database the boot loader left; 0 = none. */
 static uint32_t
-rpmh_address(const char *name)
+rpmh_address(const char *name, uint16_t resource_type)
 {
 	const struct cmd_db_header *db = (const struct cmd_db_header *)cmd_db;
 	char id[8] = { 0 };
 
+	if (db == NULL) {
+		return 0;
+	}
 	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
 		printf("munch-touch: no command database (magic %02x %02x %02x %02x)\n", db->magic[0], db->magic[1],
 		    db->magic[2], db->magic[3]);
@@ -179,11 +262,13 @@ rpmh_address(const char *name)
 	strlcpy(id, name, sizeof(id));
 	for (unsigned s = 0; s < 8; s++) {
 		const struct cmd_db_slave *slave = &db->slave[s];
-		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
+		size_t table = sizeof(*db) + slave->header_offset;
 
-		if (slave->id == 0 || slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
+		if (slave->id == 0 || (resource_type != 0 && slave->id != resource_type) ||
+		    table > CMD_DB_SIZE || slave->count > (CMD_DB_SIZE - table) / sizeof(struct cmd_db_entry)) {
 			continue;
 		}
+		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
 		for (unsigned i = 0; i < slave->count; i++) {
 			if (memcmp(entry[i].id, id, sizeof(id)) == 0) {
 				return entry[i].address;
@@ -253,6 +338,39 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
  */
 extern lck_mtx_t hakios_rsc_lock;              /* (drivers/core/hakios.platform.c; the audio DSP's rails come through this TCS too) */
 
+static bool
+rpmh_map(void)
+{
+	if (rsc == 0) {
+		rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
+	}
+	if (cmd_db == 0) {
+		cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
+	}
+	return rsc != 0 && cmd_db != 0;
+}
+
+/* PCIe2's memory path uses SN12 in munch-live.dts. Vote through the AP's own RPMh slots. */
+bool hakios_munch_pcie2_vote(void);
+
+bool
+hakios_munch_pcie2_vote(void)
+{
+	const uint32_t vote = (1u << 30) | (1u << 29) | (0x3fffu << 14) | 0x3fffu;
+	uint32_t address;
+	bool ok = false;
+
+	lck_mtx_lock(&hakios_rsc_lock);
+	if (rpmh_map()) {
+		address = rpmh_address("SN12", 5);     /* the command DB's BCM resource type */
+		if ((address >> 16 & 0xf) == 5) {
+			ok = rpmh_write(&address, &vote, 1);
+		}
+	}
+	lck_mtx_unlock(&hakios_rsc_lock);
+	return ok;
+}
+
 bool
 hakios_munch_vreg(const char *name, uint32_t millivolts, bool on, uint32_t mode)
 {
@@ -261,11 +379,11 @@ hakios_munch_vreg(const char *name, uint32_t millivolts, bool on, uint32_t mode)
 	bool ok;
 
 	lck_mtx_lock(&hakios_rsc_lock);
-	if (rsc == 0) {
-		rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
-		cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
+	if (!rpmh_map()) {
+		lck_mtx_unlock(&hakios_rsc_lock);
+		return false;
 	}
-	base = rpmh_address(name);
+	base = rpmh_address(name, 0);
 	/* addresses of regulators ("VRM") have 4 in bits 19:16; anything else is not what we are looking for */
 	if (base == 0 || (base >> 16 & 0xf) != 4) {
 		printf("munch: RPMh: no regulator \"%s\" (address %#x)\n", name, base);
@@ -771,6 +889,7 @@ contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y)
 		contact[id].seen = true;
 		if (contact[id].down) {
 			contact[id].down = false;
+			count_up();
 			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
 		}
 		return;
@@ -810,6 +929,7 @@ contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y)
 		 */
 		if ((event == FOCALTECH_EVENT_DOWN && (far_x > 65535 / 64 || far_y > 65535 / 64)) || far_x > 65535 / 8 ||
 		    far_y > 65535 / 8) {
+			count_up();
 			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
 			contact[id].down = false;
 			seen.rolled++;
@@ -856,6 +976,7 @@ focaltech_report(const uint8_t *report)
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
 		if (!contact[i].seen && contact[i].down) {
 			contact[i].down = false;
+			count_up();
 			hakios_touch_post(HAKIOS_TOUCH_UP, i, contact[i].x, contact[i].y);
 		}
 	}
@@ -976,9 +1097,17 @@ static void
 touch_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned idle = 0, idle_looks;
-	uint32_t poll_us = 1000;
+	uint32_t poll_us = 1000, latency = 0, stat_seconds = 60, edge = 0, dark = 0;
+	uint64_t before = 0, reading = 0, reads = 0, last_stat;
+	bool latching;
 
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
+	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
+	PE_parse_boot_argn("touch_edge", &edge, sizeof(edge));
+	PE_parse_boot_argn("touch_dark", &dark, sizeof(dark));
+	if (PE_parse_boot_argn("touch_stat", &stat_seconds, sizeof(stat_seconds)) && stat_seconds < 1) {
+		stat_seconds = 1;
+	}
 	if (poll_us < 250 || poll_us > 100000) {
 		poll_us = 1000;
 	}
@@ -1000,26 +1129,51 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 		return;
 	}
-	printf("munch-touch: touch screen ready; the interrupt line is looked at every %u us\n", poll_us);
-	for (unsigned tick = 1;; tick++) {
-		/*
-		 * The line is low only for a moment on this FocalTech family: on redwood's, looked at every 4 ms, reports were missed
-		 * and a finger's lift came 88 to 169 ms after its last move, by the look of every 80 ms (hakios-xnu-kernel 81b5dd2,
-		 * 5 November). So with a finger down every look reads, and with none a report is read every 16 ms anyway.
-		 */
-		if (!gpio_get(PIN_INT) || touching()) {
+	latching = edge != 0 && gpio_latch_falling(PIN_INT);
+	printf("munch-touch: touch screen ready; the interrupt line is looked at every %u us%s\n", poll_us,
+	    edge == 0 ? "" : latching ? ", its falling edges latched in between" : "; edges could not be latched");
+	last_stat = micros_now();
+	for (;;) {
+		uint64_t looked = micros_now();
+		bool edge_seen = latching && gpio_latched(PIN_INT), low = !gpio_get(PIN_INT);
+		bool active = !low && touching();
+
+		/* Keep reading every look with a finger down, and every 16 ms when idle. */
+		if (low || edge_seen || active) {
+			uint64_t read_at;
+
 			idle = 0;
+			seen.latched += edge_seen && !low && !active;
 			touch_poll();
+			read_at = micros_now();
+			reads++;
+			reading += read_at - looked;
+			if (latency && (low || edge_seen)) {
+				hakios_tl("tl: c before %llu seen %llu read %llu%s\n", before, looked, read_at, low ? "" : " latched");
+			}
 		} else if (++idle >= idle_looks) {
 			idle = 0;
+			reading_idle = true;
 			touch_poll();
+			reading_idle = false;
+			reads++;
+			reading += micros_now() - looked;
 		}
-		if (tick % (60 * (1000000 / poll_us)) == 0) {
-			printf("munch-touch: so far %u reports in %u looks (%u bad), %u fingers followed by another under the same id, %u finger positions, the last at %u, %u; "
-			    "interrupt line %s\n", seen.reports, seen.polls, seen.bad, seen.rolled, seen.touches, seen.last_x, seen.last_y,
-			    gpio_get(PIN_INT) ? "high" : "low");
+		before = looked;
+		if (looked - last_stat >= (uint64_t)stat_seconds * 1000000) {
+			last_stat = looked;
+			printf("munch-touch: so far %u reports in %u looks (%u bad), %u fingers followed by another under the same id, "
+			    "%u finger positions, the last at %u, %u; interrupt line %s; a read takes %llu us; "
+			    "%u reads for an edge alone; %u lifts, %u of them seen at the idle look\n",
+			    seen.reports, seen.polls, seen.bad, seen.rolled, seen.touches, seen.last_x, seen.last_y,
+			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0, seen.latched, seen.ups, seen.late_ups);
 		}
-		sleep_us(poll_us);
+		/* A screen-off poll can sleep longer when an edge stays latched. */
+		if (dark && latching && &hakios_screen_off != NULL && hakios_screen_off) {
+			sleep_us(MAX(poll_us, TOUCH_DARK_US));
+		} else {
+			sleep_us(poll_us);
+		}
 	}
 }
 
