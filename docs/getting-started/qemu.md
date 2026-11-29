@@ -61,5 +61,5 @@ Check these in order.
 
 ## Metal in QEMU
 
-`RC_JOBS=rc.jobs.metal` with the boot argument `metal=1` runs `metal_test`, which prints what Darwin believes about Metal, what the
+`RC_JOBS=rc.jobs.metal` with the boot arguments `metal_driver=hakios metal=1` runs `metal_test`, which prints what Darwin believes about Metal, what the
 device makes (buffers, a library) and what CoreImage does. [The Metal plan](../metal-plan.md) has what each line means.

@@ -17,8 +17,7 @@
 #
 # Boot-args, and why each:
 #   gpu=1 metal_fps=1 touch_lat=1   the GPU on, Metal's frame and pass counters, the "tl:" lines tools/frames.py reads
-#   metal=1                         the accelerator names the Metal plug-in (MiniIOMobileFramebuffer.cpp): without it
-#                                   the window server finds no device and stays on OpenGL ES, saying nothing
+#   metal_driver=hakios metal=1     publish the HakiosMetal plug-in on the accelerator for the window server
 #   touchscreen=1                   the bench taps and swipes through the touch screen's driver
 #   ca_metallib=...                 QuartzCore's library for the window server (tools/ca-metallib.py)
 #   gpu_recover=1                   a GPU hang is reset and counted, not the end of the run
@@ -76,7 +75,7 @@ if [ -z "${DEVICE_ARGS:-}" ]; then
 		echo "metal-run: no devices/$device/metal.args: fb_hz=60 and one boot core; docs/porting/index.md" >&2
 	fi
 fi
-ARGS="gpu=1 metal=1 metal_fps=1 touch_lat=1 touchscreen=1 ca_metallib=$CA_METALLIB gpu_recover=1 anim_max=1 $DEVICE_ARGS fb_measure=1 wallpaper_freeze=1 metal_defer=1 fbscale=2"
+ARGS="gpu=1 metal_driver=hakios metal=1 metal_fps=1 touch_lat=1 touchscreen=1 ca_metallib=$CA_METALLIB gpu_recover=1 anim_max=1 $DEVICE_ARGS fb_measure=1 wallpaper_freeze=1 metal_defer=1 fbscale=2"
 [ "$PERSIST" = 1 ] && ARGS="$ARGS ufs=2 ufs_write=1 var_store=1"
 [ "${VERBOSE:-0}" = 1 ] && ARGS="-v $ARGS"
 # (a default of the same name goes: the kernel takes the last of two, the plug-in and SpringBoard the first)

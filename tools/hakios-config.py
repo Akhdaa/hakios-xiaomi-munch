@@ -21,8 +21,8 @@ applies). A few symbols are not arguments but facts about the build (CONFIG_DEVI
 Where this differs from Linux's, on purpose:
   - CONFIG_FIRMWARE="none" is a profile that loads NOTHING of the phone's own (no GPU, Wi-Fi, audio or modem
     firmware pulled from the device): the open configuration. The check refuses an option that needs firmware in it.
-  - the kernel's command line holds 607 characters; the check says how much of them the configuration takes, and
-    refuses what cannot fit, because a command line that is too long loses its tail without an error.
+  - the check reserves room for arguments added by the runner and loader. Munch's loader hands up to 1022
+    characters to XNU through /chosen; the fixed boot_args.CommandLine field holds 607.
 """
 import argparse
 import collections
@@ -36,6 +36,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 KERNEL_LINE = 607                   # BOOT_LINE_LENGTH 608 less the terminator: what the kernel's boot_args can hold
+MUNCH_EXTENDED_LINE = 1022          # KERNEL_LINE_LENGTH 1023 less the terminator
 RUN_OVERHEAD = 260                  # what a run adds itself: the loader's own arguments, xl's, the runner's (measured: ~190-250)
 
 class ConfigError(Exception):
@@ -279,7 +280,10 @@ def load_drivers(root):
                 else:
                     raise ConfigError("%s: want file PATH, requires NAME..., default y|n or help TEXT, got %r" % (where, line.strip()))
             for f in files:
-                if not f.startswith(("bsd/dev/hakios.", "iokit/Kernel/hakios.")) or not f.endswith((".c", ".cpp")):
+                # The munch panel keeps its device-specific filename in the XNU tree.
+                munch_dsi = shown == "devices/munch/drivers/display/conf" and f == "bsd/dev/munch_dsi.c"
+                if not munch_dsi and (not f.startswith(("bsd/dev/hakios.", "iokit/Kernel/hakios.")) or
+                                      not f.endswith((".c", ".cpp"))):
                     raise ConfigError("%s: %s is not a hakios.*.c or .cpp of bsd/dev/ or iokit/Kernel/" % (where, f))
                 if f in seen_files:
                     raise ConfigError("%s: %s is already built by %s" % (where, f, seen_files[f]))
@@ -403,8 +407,8 @@ def split_args(text):
     value is carried through a shell, a payload and a command line that has a length limit and no quoting)."""
     words = text.split()
     for word in words:
-        if not re.fullmatch(r"[a-z][a-z0-9_.\-]*=[A-Za-z0-9_.:,/+@\-]+", word):
-            raise ConfigError('CONFIG_BOOTARGS: "%s" is not name=value (lowercase name, a value of letters, digits and . _ : , / + @ -)' % word)
+        if word != "metal_apps=*" and not re.fullmatch(r"[a-z][a-z0-9_.\-]*=[A-Za-z0-9_.:,/+@\-]+", word):
+            raise ConfigError('CONFIG_BOOTARGS: "%s" is not name=value (lowercase name, a value of letters, digits and . _ : , / + @ -, or metal_apps=*)' % word)
     return words
 
 
@@ -558,9 +562,10 @@ def check(config):
             problems.append("CONFIG_BOOTARGS: %s twice" % arg)
         seen.add(arg)
     length = len(" ".join(args))
-    if length > KERNEL_LINE - RUN_OVERHEAD:
+    limit = MUNCH_EXTENDED_LINE if parsed.get("DEVICE") == "munch" else KERNEL_LINE
+    if length > limit - RUN_OVERHEAD:
         problems.append("the boot-arguments take %d characters; a run adds about %d of its own and the kernel's command line holds %d: "
-                        "the end of it would be lost" % (length, RUN_OVERHEAD, KERNEL_LINE))
+                        "the end of it would be lost" % (length, RUN_OVERHEAD, limit))
     return problems, args
 
 
@@ -688,8 +693,9 @@ def cmd_check(a):
     problems, args = check(config)
     for p in problems:
         print("PROBLEM: " + p)
-    print("%s: %d symbols set, %d characters of boot-arguments (the kernel holds %d; a run adds about %d)%s" % (
-        rel(os.getcwd(), a.config), len(config), len(" ".join(args)), KERNEL_LINE, RUN_OVERHEAD,
+    limit = MUNCH_EXTENDED_LINE if config.get("DEVICE") == '"munch"' else KERNEL_LINE
+    print("%s: %d symbols set, %d characters of boot-arguments (the handoff holds %d; a run adds about %d)%s" % (
+        rel(os.getcwd(), a.config), len(config), len(" ".join(args)), limit, RUN_OVERHEAD,
         "" if not problems else ", %d problem(s)" % len(problems)))
     return 1 if problems else 0
 

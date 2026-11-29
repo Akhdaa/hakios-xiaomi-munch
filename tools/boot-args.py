@@ -44,23 +44,25 @@ TUNABLE = re.compile(r'\bTUNABLE\w*\(\s*[^,()]+,\s*[^,()]+,\s*"([A-Za-z0-9_.\-]+
 # Three drivers read their options through a small function that is given the name as a string, and the name is the
 # literal at the call: option("modem_again") in hakios.mpss.c and hakios.adsp.c (a static function in each), and for
 # Wi-Fi hakios_wifi_option("wifi_keep") with lx_os_option("wifi_irq") of the Linux layer in wifi/lx/src, which calls it.
+# The idle preset also reads named arguments through hakios_idle_arg("bt_idle", ...).
 # A scan for PE_parse_boot_argn("...") alone misses all of them (about forty names), so these are scanned too.
-WRAPPED = re.compile(r'\b(?:hakios_wifi_option|lx_os_option)\(\s*"([a-z][a-z0-9_]*)"')
+WRAPPED = re.compile(r'\b(?:hakios_wifi_option|lx_os_option|hakios_idle_arg)\(\s*"([a-z][a-z0-9_]*)"')
 OPTION_DEF = re.compile(r'^option\(const char \*name\)', re.M)
 OPTION_CALL = re.compile(r'\boption\(\s*"([a-z][a-z0-9_]*)"')
-# ... and user space has its own: boot_arg("var_store") in init.c (a static function that reads sysctl kern.bootargs)
-BOOT_ARG_DEF = re.compile(r'^boot_arg\(const char \*name\)', re.M)
-BOOT_ARG_CALL = re.compile(r'\bboot_arg\(\s*"([a-z][a-z0-9_]*)"')
+# ... and user space has its own: boot_arg("var_store") in init.c (a static function that reads sysctl kern.bootargs),
+# and boot_arg_on("search_model", false) in inject_search.m.
+BOOT_ARG_DEF = re.compile(r'^boot_arg(?:_on)?\(const char \*name(?:, bool otherwise)?\)', re.M)
+BOOT_ARG_CALL = re.compile(r'\bboot_arg(?:_on)?\(\s*"([a-z][a-z0-9_]*)"')
 LOADER = re.compile(r'starts_with\((?:c|cmd|p|a|s), "([a-z][a-z0-9_.]*)=')
 # user space reads sysctl kern.bootargs into a buffer called arguments, args or argument, and looks in it with strstr:
 # strstr(arguments, "gltrace_at="), strstr(args, "touch_lat=1"): the name is what stands before the =
-USER = re.compile(r'strstr\(\s*(?:arguments|args|argument)\s*,\s*"([a-z][a-z0-9_]*)=')
+USER = re.compile(r'(?:strstr|boot_arg_number)\(\s*(?:arguments|args|argument)\s*,\s*"([a-z][a-z0-9_]*)=')
 # ... and the Metal plug-in has a helper that is given the whole word: hm_boot_arg_set("metal_m2v=1") in HakiosMetalCA.m
 HM_ARG = re.compile(r'\bhm_boot_arg_set\(\s*"([a-z][a-z0-9_]*)=')
 
 # the group an argument is listed under: by the file that reads it (the first match decides)
 GROUPS = [
-    ("GPU and display", r"hakios\.(adreno|gpu)\.|MiniIO(Surface|MobileFramebuffer)|gl_osmesa|eagl\.c"),
+    ("GPU and display", r"hakios\.(adreno|gpu)\.|MiniIO(Surface|MobileFramebuffer)|munch_dsi\.c|gl_osmesa|eagl(?:_app)?\.c"),
     ("Security stand-ins", r"kern_minimac|miniamfi"),
     ("Wi-Fi", r"hakios\.(wifi|wlfw|lx|sta|apple80211)\.|^lx_[a-z0-9]+\.c$"),     # wifi/lx/src/lx_*.c: the Linux layer
     ("Cellular", r"hakios\.(mpss|ipa|cell|nas|qmi)\."),
@@ -68,6 +70,7 @@ GROUPS = [
     ("Cameras", r"hakios\.camera\."),
     ("Touch and buttons", r"hakios\.(goodix|input|buttons|virtio_input)\."),
     ("Storage and APFS", r"hakios\.(ufs|ufshc|virtio_blk|sparse|apfs_check)\.|apfs_vfsops\."),
+    ("USB", r"hakios\.usb\."),
     ("Network", r"hakios\.(net|virtio_net)\."),
     ("Haptics and torch", r"hakios\.(haptic|torch)\."),
     ("Chip, thermal and PMIC", r"hakios\.(socinfo|thermal|pmic)\."),
@@ -80,6 +83,7 @@ GROUPS = [
 
 # who SETS an argument when it is not the person: verified in the loader's command-line assembly and in xl
 SET_BY = {
+    "usbfree": "the munch loader (UEFI USB stopped for this run)",
     "ufs_shared_pa": "the loader (the address of its block-service page)",
     "battery_shared_pa": "the loader (the address of its charger page)",
     "hakios_kver": "the loader (from the payload's kernel.ver)",

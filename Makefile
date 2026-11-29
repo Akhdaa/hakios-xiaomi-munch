@@ -69,6 +69,7 @@ unpack:
 	sysimage/unpack.sh $(IPSW)
 
 images:
+	@NO_GL="$(NO_GL)" sh tools/images-guard.sh "$(IMAGE_OPTS)"
 	$(IMAGE_OPTS) userland/build.sh
 
 kernel:

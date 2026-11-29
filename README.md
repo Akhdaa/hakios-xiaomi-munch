@@ -18,12 +18,12 @@ the port needed in the common tree. `main` is upstream as it was forked.
 | Part | State | In short |
 |---|---|---|
 | Boot | works | Mu-Silicium UEFI and the loader by `fastboot boot`; the system image uploaded to RAM (about 100 s); several kernels per loader session |
-| Display | works | 1080 x 2400 at 60 Hz; physical brightness from Settings and Control Center (`panel=2 fb_backlight=1`); the panel sleeps when the screen is off |
+| Display | works | 1080 x 2400 at 120 Hz (`panel_hz=120 fb_hz=120 fb_back=1 fb_bl_ramp=1`, the kit's default; `PANEL_HZ=60` for 60 Hz), run on one phone; physical brightness from Settings and Control Center, smooth over the whole slider |
 | Touch | works | FocalTech FT3658U on SPI, 10 fingers |
 | Buttons | works | power and volume |
 | CPU | works | all 8 cores; each group's clock follows its load (`cpugov`, schedutil-like with the device tree's frequency tables); lower caps with the screen off |
-| GPU | works | Adreno 650 through Mesa (OpenGL ES), the default; clock follows the load between 305 and 670 MHz (`gpu_dcvs`) |
-| Metal | partial | with `metal=1` the desktop (CoreAnimation) draws through hakios-metal on the A650; all 60 uber-shader configurations seen are specialised up front, and without the diagnostic logging (`metal_fps`) most frames come at 60 fps, with occasional hitches from the CPU copy to the panel. One Reachability area is pink: its memoryless attachment is loaded DontCare and keeps old memory. Compute, copy/fill and offscreen render through Metal.framework pass |
+| GPU | works | Adreno 650 through Mesa (OpenGL ES), the default; clock follows the load between 305 and 670 MHz (`gpu_dcvs`). System Check's GPU tab: 82 of 83 on the first run after boot (`scenekit.default` is short of 30 frames a second), 83 of 83 when run again |
+| Metal | partial | with `metal=1` installed apps get a Metal device through Mesa (adapted from [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)); System Check's Metal tab (its 98 tests, built from source at 580e9ec): 94 pass, 3 skipped, 1 fails by design (`metal.services`). The desktop stays on OpenGL ES |
 | Wi-Fi | works | QCA6390 on PCIe 0 with the phone's own firmware; joins a network from Settings |
 | Bluetooth | works | QCA6390 on QUP0 SE6, on by default (`munch_bt=4`, bluetoothd and BlueTool in the standard image); earbuds pair and connect from Settings and play A2DP (AAC-LC) |
 | Sound | works | both speakers (TFA9874) through the audio DSP |
@@ -38,6 +38,7 @@ the port needed in the common tree. `main` is upstream as it was forked.
 | Cellular | partial | the Snapdragon X55 boots to its mission mode: boot loader over BHI, the rest of its firmware over Sahara, its services over QRTR (DMS online, NAS answers), its carrier configurations over TFTP; it restarts itself about a minute later, before registering: no signal, SIM, Cellular pane or data yet |
 | Deep sleep | no | idle cores wait in WFI; no power collapse, no system suspend |
 | Passcode, Apple ID, Face ID | no | there is no Secure Enclave |
+| IPA Installer | works | installs an app from a file picked with Choose File |
 | Sileo | works | with the `JB=1` image (Procursus bootstrap) |
 | Data across reboots | no, by design | everything lives in RAM |
 

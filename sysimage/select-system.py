@@ -41,17 +41,20 @@ WHOLE = ('usr/libexec/', 'usr/sbin/', 'usr/bin/', 'usr/lib/', 'usr/share/', 'sbi
 # News refuses to start without its own -- "a legal requirement"; nor Health, the plug-ins the Health
 # application and its daemon are made of: both stop with a fatal error when the directory is not there.
 # Of Health only the pictures and films of the activity awards are left out, see SKIP_PREFIX and HEALTH)
+# xiongnemo/hakios-alioth (bea7a2a) keeps ProductDocuments for Settings' Legal & Regulatory pane.
 SKIP_SYSTEM_LIBRARY = ('LinguisticData', 'PreinstalledAssetsV2', 'NanoTimeKit', 'Audio',
                        'Assistant', 'AccessibilityBundles',
                        'VideoProcessors', 'ScreenReader', 'Photos', 'Carrier Bundles', 'NanoPreferenceBundles',
-                       'ImagingNetworks', 'ProductDocuments', 'AppPlaceholders', 'UserNotifications',
+                       'ImagingNetworks', 'AppPlaceholders', 'UserNotifications',
                        'Caches')
 FRAMEWORKS = ('System/Library/Frameworks/', 'System/Library/PrivateFrameworks/')
 SMALL = 4 << 20
-# never from frameworks: machine-learning models, shader libraries, sound and video, big tables.
+# never from frameworks: machine-learning models, sound and video, big tables.
 # (Not the data models, .mom: an application that keeps its data with Core Data dies without its
 # model -- Notes did; nor the animations and vector pictures the interface is drawn with.)
-SKIP_EXT = ('.weights', '.weights_nonane', '.metallib', '.mov', '.pcm', '.scnz', '.espresso.net',
+# Keep Metal shader resources within the size limits, as in xiongnemo/hakios-alioth.
+# SpriteKit passes a nil path to NSURL when its default.metallib is missing.
+SKIP_EXT = ('.weights', '.weights_nonane', '.mov', '.pcm', '.scnz', '.espresso.net',
             '.espresso.shape', '.caf', '.m4a', '.aiff', '.mp4', '.heic', '.wav', '.art', '.scube',
             '.ds', '.dat', '.bin')
 # ... but '.dat' and '.bin' are also what these keep the tables in that the user interface is made with:
@@ -59,7 +62,7 @@ SKIP_EXT = ('.weights', '.weights_nonane', '.metallib', '.mov', '.pcm', '.scnz',
 DATA_FRAMEWORKS = tuple(f'System/Library/{name}.framework/' for name in (
     'PrivateFrameworks/TextInputUI', 'PrivateFrameworks/CoreEmoji', 'Frameworks/CFNetwork'))
 # never from applications: their sound, video and 3D content
-SKIP_APP_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.heic', '.aiff', '.metallib', '.scnz', '.usdz')
+SKIP_APP_EXT = ('.mov', '.mp4', '.m4a', '.caf', '.wav', '.heic', '.aiff', '.scnz', '.usdz')
 # pictures the user interface is drawn with: small images, and asset catalogs up to this size
 # (the one with all the SF Symbols alone is 170 MB and is left out)
 MAX_ASSET_CATALOG = 4 << 20
@@ -79,6 +82,13 @@ STAGED_APPS = 'private/var/staged_system_apps/'
 ALL_PICTURES = ('System/Library/PrivateFrameworks/ProgressUI.framework/',)
 # ... and asset catalogs: the SF Symbols (UIKit crashes on the first system image without them)
 BIG_CATALOGS = ('System/Library/PrivateFrameworks/SFSymbols.framework/',)
+# framework files over SMALL that a supported feature needs: the Files picker's remote view
+# (UIDocumentPickerViewController asks pkd for this extension; without its executable the IPA
+# Installer's "Choose File" failed with "The requested app extension could not be found")
+BIG_FRAMEWORK_FILES = {
+    'System/Library/PrivateFrameworks/DocumentManagerUICore.framework/PlugIns/'
+    'com.apple.DocumentManager.Service.appex/com.apple.DocumentManager.Service',
+}
 # taken whole in principle, but not these: big and of no use until much later
 # (/Library is the wallpapers and a few tables of regional settings, apart from the sounds)
 HEALTH = 'System/Library/Health/'
@@ -86,7 +96,8 @@ SKIP_PREFIX = ('usr/share/tokenizer/', 'usr/share/firmware/', 'usr/share/mecabra
                'usr/standalone/', 'Library/Audio/',
                HEALTH + 'Assets/FitnessUIAssets.bundle/') + \
     tuple(f'System/Library/{name}/' for name in SKIP_SYSTEM_LIBRARY)
-BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, ...) are not on the way to the screen
+BIG_PROGRAM = 10 << 20           # big daemons are omitted unless a supported feature needs them
+BIG_PROGRAMS_USED = {'usr/libexec/locationd'}  # the GNSS=1 image's opted-in launch job
 # sound, outside the directories above: the virtual audio device, a plug-in that all of mediaserverd's
 # audio goes through, with its tunings (signal processing chains) for this model and for any, and the
 # system's own sounds. Not the neural networks among the tunings, nor the sounds of the watch.
@@ -145,10 +156,12 @@ def wanted_file(path, size):
     if path.startswith(ALL_PICTURES) and path.lower().endswith('.png'):
         return True
     if path.startswith(('usr/libexec/', 'usr/sbin/')):
-        return size <= BIG_PROGRAM
+        return size <= BIG_PROGRAM or path in BIG_PROGRAMS_USED
     if path.startswith(('Applications/', HEALTH)):
         return not path.lower().endswith(SKIP_APP_EXT) and '.mlmodelc/' not in path
     if path.startswith(FRAMEWORKS):
+        if path in BIG_FRAMEWORK_FILES:
+            return True
         if re.search(r'/(XPCServices|Support|Helpers)/', path):
             return size <= 32 << 20 and not path.lower().endswith(('.png', '.car', '.loctable', '.caml'))
         if path.endswith('.car'):

@@ -6,7 +6,7 @@ measure it, and what is not known. The numbers: [Metal measurements](metal-measu
 
 **Status, POCO X5 Pro 5G, 3 and 4 November 2026.** Both paths draw the system correctly. hakios-metal is the faster: page swipes 100
 to 104 frames a second, Settings' scroll about 90, the home button about 90 at the full 1125x2436; rendering at 750x1624, stretched to the panel (`fbscale=2`, the default of `tools/metal-run.sh`), scroll 118 to 120, swipes 107 to 118, home button 95 to 111, about 110 over the bench as a whole. metal2vulkan: swipes 50 to 57, scroll 41. **120 frames a second has not been
-reached on either.** Neither is on by default: without `metal=1` the window server draws through OpenGL ES, as it always has.
+reached on either.** Neither is on by default: without `metal_driver=hakios` and a nonzero `metal` level the window server draws through OpenGL ES, as it always has.
 
 
 ## The two paths
@@ -18,7 +18,7 @@ reached on either.** Neither is on by default: without `metal=1` the window serv
 | Where the code is | `userland/src/HakiosMetalCA.m` and `hakios-metal/` here | `tools/mk-turnip.sh`, `tools/mk-m2v.sh`, `tools/m2v/`, `tools/mesa/`; the rest fetched by those scripts |
 | Whose | ours; the plug-in began as vcvkk's (origin **to verify**, [third-party licenses](../../THIRD_PARTY_LICENSES.md)) | [UniXNU](https://github.com/UniXNU/UniXNU)'s stack, ported from the Adreno 740 and a later system |
 | Build | `METAL_PLUGIN=ca` | `METAL_PLUGIN=ca TURNIP=1 M2V=1` |
-| Boot arguments | `gpu=1 metal=1 ca_metallib=...` | the same and `metal_m2v=1` |
+| Boot arguments | `gpu=1 metal_driver=hakios metal=1 ca_metallib=...` | the same and `metal_m2v=1` |
 | Page swipe, frames a second | 100 to 104 | 50 to 57 |
 | GPU time a frame | about 10 ms at the home screen | 14 to 21 ms |
 | In `prebuilt/` | no | no, and it must not be without the check below ([Licenses](#licenses)) |
@@ -110,7 +110,9 @@ Every argument is in [the catalogue](../boot-args.md), which is made from the so
 
 | Argument | Layer | What it does |
 |---|---|---|
-| `metal=1` | kernel, plug-in | the accelerator names the Metal plug-in; without it the window server finds no device and stays on OpenGL ES, saying nothing. With `METAL_PLUGIN=ca` the window server alone is shown the device (`metal_all=1`: every process) |
+| `metal=N` | kernel, user space | `0` or omitted disables Metal. Munch defaults to `1`, which enables Alioth Metal for eligible installed apps. For `metal_driver=hakios`, a nonzero value enables the accelerator plug-in and keeps its existing level semantics. |
+| `metal_driver=alioth` or `metal_driver=hakios` | kernel, user space | Omit the selector or use `alioth` for app Metal. Use `hakios` for the accelerator-published `HakiosMetal.bundle`. With `METAL_PLUGIN=ca` the window server alone is shown the Hakios device (`metal_all=1`: every process). |
+| `metal_apps=LIST` | Alioth injector | Select installed apps by comma-separated bundle IDs. The default is `*` when no app list is present. |
 | `ca_metallib=PATH` | `inject.c` | QuartzCore's library for the window server |
 | `metal_m2v=1` | plug-in | the window server's device is metal2vulkan's. Needs an image built with `M2V=1` |
 | `tu_debug=FLAGS` | plug-in | Turnip's `TU_DEBUG` in the window server (`sysmem`, `gmem`, `perf`, ...); with `metal_m2v=1` |
@@ -147,7 +149,7 @@ four times in the same state of the system, and runs can be compared.
 
 `tools/metal-run.sh` takes the phone from Android, its bootloader or the loader, uploads the system image, runs, and writes a summary:
 `tools/frames.py`'s frames per gesture, the plug-in's `fps:` lines, what was refused, the frames on the panel, the shader cache and any
-crash. It sets `gpu=1 metal=1 metal_fps=1 touch_lat=1 touchscreen=1 gpu_recover=1 anim_max=1 bootcpu=7 cpus=8 cpufreq=1 fb_hz=120
+crash. It sets `gpu=1 metal_driver=hakios metal=1 metal_fps=1 touch_lat=1 touchscreen=1 gpu_recover=1 anim_max=1 bootcpu=7 cpus=8 cpufreq=1 fb_hz=120
 fb_measure=1 fb_threads=6 touch_poll_us=4000 wallpaper_freeze=1 metal_defer=1`, the path of QuartzCore's library, and (unless `PERSIST=0`) `ufs=2 ufs_write=1
 var_store=1`, which keeps `/private/var` in your `darwin` partition so that shader stages are compiled once.
 
