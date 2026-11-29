@@ -176,7 +176,23 @@ i2c_in(bool last)
 	return byte;
 }
 
+/* oosexgang/hakios-xnu-kernel 606a5608: recover a bus interrupted with SDA held low. */
+static void
+bus_recover(void)
+{
+	line(PIN_SDA, true);
+	clock_up();
+	if (!pin_in(PIN_SDA)) {
+		for (unsigned i = 0; i < 9 && !pin_in(PIN_SDA); i++) {
+			line(PIN_SCL, false);
+			clock_up();
+		}
+		i2c_stop();
+	}
+}
+
 static uint32_t saved_sda, saved_scl;
+static volatile bool bus_taken;
 static volatile bool leaving;           /* on a panic's way out */
 
 /* The two pins taken from the serial engine for a run of transfers, and given back after. */
@@ -187,10 +203,12 @@ bus_take(void)
 	if (!leaving) {
 		lck_mtx_lock(&amp_lock);
 	}
-	saved_sda = rd(pin_cfg(PIN_SDA));
-	saved_scl = rd(pin_cfg(PIN_SCL));
-	line(PIN_SDA, true);
-	line(PIN_SCL, true);
+	if (!bus_taken) {
+		saved_sda = rd(pin_cfg(PIN_SDA));
+		saved_scl = rd(pin_cfg(PIN_SCL));
+		bus_taken = true;
+	}
+	bus_recover();
 }
 
 static void
@@ -198,6 +216,7 @@ bus_give(void)
 {
 	wr(pin_cfg(PIN_SDA), saved_sda);
 	wr(pin_cfg(PIN_SCL), saved_scl);
+	bus_taken = false;
 	if (!leaving) {
 		lck_mtx_unlock(&amp_lock);
 	}
@@ -208,13 +227,15 @@ bus_give(void)
 struct amplifier {
 	uint8_t address;
 	const char *where, *name;       /* (name: its device list in the configuration) */
-	bool there, prepared, started;
+	bool prepared, started, needs_powerdown;
 };
 
 static struct amplifier amplifiers[2] = {
-	{ 0x34, "0x34 (top)", "RCV", false, false, false },
-	{ 0x35, "0x35 (bottom)", "SPK", false, false, false },
+	{ .address = 0x34, .where = "0x34 (top)", .name = "RCV" },
+	{ .address = 0x35, .where = "0x35 (bottom)", .name = "SPK" },
 };
+static uint32_t gain_q15;
+static uint32_t strict_monitor;
 static bool broken;                     /* a fault, or a write that failed: both powered down, not started again */
 
 static bool
@@ -431,6 +452,8 @@ static const uint16_t optimal[][2] = {
 	{ 0x84, 0x0081 },
 };
 
+static bool power_is_off(struct amplifier *a);
+
 static uint32_t slot_bits = 32;                 /* hakios_munch_amp_slots() */
 
 void
@@ -453,7 +476,7 @@ prepare_one(struct amplifier *a)
 		    REVISION);
 		return false;
 	}
-	a->there = true;
+	a->needs_powerdown = true;
 	/* tfa98xx_init(): every register to its power-on value (the chip in powerdown after it) */
 	if (!reg_write(a, 0x00, 1u << 1)) {
 		return false;
@@ -477,7 +500,11 @@ prepare_one(struct amplifier *a)
 	    !bf_set(a, BF_TDMSSIZE, slot_bits - 1) || !bf_set(a, BF_PWDN, 1)) {
 		return false;
 	}
-	reg_read(a, REG_STATUS0, &value);       /* (the sticky flags, cleared by the read) */
+	if (!power_is_off(a)) {
+		return false;
+	}
+	a->needs_powerdown = false;
+	reg_read(a, REG_STATUS0, &value);       /* the sticky flags, cleared by the read */
 	a->prepared = true;
 	return true;
 }
@@ -511,24 +538,54 @@ dump(struct amplifier *a)
 	}
 }
 
+static bool
+power_is_off(struct amplifier *a)
+{
+	const uint16_t pwdn = 1u << (BF_PWDN >> 4 & 0xf), ampe = 1u << (BF_AMPE >> 4 & 0xf);
+	uint16_t value;
+
+	return reg_read(a, 0x00, &value) && (value & (pwdn | ampe)) == pwdn;
+}
+
 static void
 power_down(struct amplifier *a)
 {
+	if (!a->needs_powerdown) {
+		return;
+	}
 	bf_set(a, BF_AMPE, 0);
 	bf_set(a, BF_PWDN, 1);
-	a->started = false;
+	/* oosexgang/hakios-xnu-kernel 606a5608: keep a failed shutdown pending for retry. */
+	int state = -1;
+	if (power_is_off(a)) {
+		/* The manager can take a little longer to leave its operating state. */
+		for (unsigned wait = 0; wait < (leaving ? 1u : 100u); wait++) {
+			state = manager_state(a);
+			if (state < 4) {
+				break;
+			}
+			sleep_us(1000);
+		}
+	}
+	if (state >= 0 && state < 4) {
+		a->needs_powerdown = false;
+		a->started = false;
+		say("speaker: the amplifier %s is in powerdown\n", a->where);
+	} else {
+		broken = true;
+		say("speaker: the amplifier %s POWERDOWN NOT CONFIRMED (manager state %d)\n", a->where, state);
+	}
 }
 
 static void
 power_down_all(const char *why)
 {
-	say("speaker: both amplifiers powered down: %s\n", why);
-	for (unsigned i = 0; i < 2; i++) {
-		if (amplifiers[i].there) {
-			power_down(&amplifiers[i]);
-		}
-	}
+	say("speaker: powering down both amplifiers: %s\n", why);
 	broken = true;
+	__atomic_store_n(&gain_q15, 0, __ATOMIC_RELEASE);
+	for (unsigned i = 0; i < 2; i++) {
+		power_down(&amplifiers[i]);
+	}
 }
 
 /*
@@ -555,52 +612,55 @@ hakios_munch_amp_prepare(const uint8_t *configuration, uint64_t size)
 	if (tile_north == 0) {
 		tile_north = ml_io_map(0x0f900000UL, 0x79000UL);
 	}
+	if (tile_north == 0) {
+		return false;
+	}
+	bus_take();
 	cnt = configuration;
 	cnt_size = size;
+	/* Boot-arg sound_amp_strict=1 treats an unanswered health read as a fault. Default 0. */
+	PE_parse_boot_argn("sound_amp_strict", &strict_monitor, sizeof(strict_monitor));
 	broken = false;
-	bus_take();
 	for (unsigned i = 0; i < 2 && ok; i++) {
 		ok = prepare_one(&amplifiers[i]);
 	}
 	if (!ok) {
+		power_down_all("preparation failed");
 		for (unsigned i = 0; i < 2; i++) {
-			if (amplifiers[i].there) {
-				bf_set(&amplifiers[i], BF_PWDN, 1);
-			}
 			amplifiers[i].prepared = false;
 		}
 	}
-	bus_give();
 	cnt = NULL;
 	cnt_size = 0;
+	bus_give();
 	if (ok) {
 		say("speaker: both TFA9874s set up from Android's configuration, in powerdown\n");
 	}
 	return ok;
 }
 
-static volatile uint32_t gain_q15;      /* what hakios_munch_amp_scale() puts on the samples: 0 (silence) to 32767 */
-
 bool
 hakios_munch_amp_start(void)
 {
 	bool ok = true;
 
-	if (broken) {
+	if (tile_north == 0) {
+		return false;
+	}
+	bus_take();
+	/* oosexgang/hakios-xnu-kernel b7d4df5f: both amplifiers must be prepared before either powers up. */
+	if (broken || !amplifiers[0].prepared || !amplifiers[1].prepared) {
+		bus_give();
 		return false;
 	}
 	PE_parse_boot_argn("sound_dump", &dump_wanted, sizeof(dump_wanted));
-	gain_q15 = 0;
-	bus_take();
+	__atomic_store_n(&gain_q15, 0, __ATOMIC_RELEASE);
 	for (unsigned i = 0; i < 2 && ok; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t status = 0;
 		int state = -1;
 
-		if (!a->prepared) {
-			ok = false;
-			break;
-		}
+		a->needs_powerdown = true;
 		/* tfa_dev_set_state(OPERATING) for a chip without a DSP of its own: out of powerdown, then the amplifier */
 		ok = bf_set(a, BF_MANSCONF, 1) && bf_set(a, BF_PWDN, 0);
 		for (unsigned wait = 0; ok && wait < 50; wait++) {
@@ -632,11 +692,7 @@ hakios_munch_amp_start(void)
 		}
 	}
 	if (!ok) {
-		for (unsigned i = 0; i < 2; i++) {
-			if (amplifiers[i].there) {
-				power_down(&amplifiers[i]);
-			}
-		}
+		power_down_all("start failed");
 	}
 	bus_give();
 	return ok;
@@ -646,12 +702,11 @@ hakios_munch_amp_start(void)
 bool
 hakios_munch_amp_healthy(void)
 {
-	bool ok = !broken;
-
-	if (!ok) {
+	if (tile_north == 0) {
 		return false;
 	}
 	bus_take();
+	bool ok = !broken;
 	for (unsigned i = 0; i < 2 && ok; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t s0, s3;
@@ -660,7 +715,11 @@ hakios_munch_amp_healthy(void)
 			continue;
 		}
 		if (!reg_read(a, REG_STATUS0, &s0) || !reg_read(a, REG_STATUS3, &s3)) {
-			continue;               /* (a read the bus lost: not a fault of the chip's) */
+			if (strict_monitor != 0) {
+				power_down_all("an amplifier monitor read failed");
+				ok = false;
+			}
+			continue;
 		}
 		if (!(s0 & 1u << 2) || (s0 & 1u << 3) || !(s0 & 1u << 4) || (s0 & 1u << 5) || !(s3 & 1u << 8)) {
 			say("speaker: the amplifier %s reports a fault: status %#06x %#06x (%s%s%s%s%s)\n", a->where, s0, s3,
@@ -708,7 +767,7 @@ hakios_munch_amp_volume(uint32_t below, uint32_t step_ms)
 		} else {
 			level_below = below - level_below > 48 ? level_below + 48 : below;
 		}
-		gain_q15 = gain_of(level_below);
+		__atomic_store_n(&gain_q15, gain_of(level_below), __ATOMIC_RELEASE);
 		if (level_below != below && step_ms) {
 			delay_for_interval(step_ms, NSEC_PER_MSEC);
 		}
@@ -720,7 +779,7 @@ hakios_munch_amp_volume(uint32_t below, uint32_t step_ms)
 void
 hakios_munch_amp_scale(int16_t *frames, uint32_t count)
 {
-	uint32_t gain = gain_q15;
+	uint32_t gain = __atomic_load_n(&gain_q15, __ATOMIC_ACQUIRE);
 
 	if (gain >= 32767) {
 		return;
@@ -730,51 +789,38 @@ hakios_munch_amp_scale(int16_t *frames, uint32_t count)
 	}
 }
 
-void
+bool
 hakios_munch_amp_stop(void)
 {
-	bool any = false;
-
-	for (unsigned i = 0; i < 2; i++) {
-		any |= amplifiers[i].started;
+	if (tile_north == 0 || (!amplifiers[0].needs_powerdown && !amplifiers[1].needs_powerdown)) {
+		return true;
 	}
-	if (!any) {
-		return;
-	}
-	hakios_munch_amp_volume(LEVEL_SILENT, 10);
 	bus_take();
-	for (unsigned i = 0; i < 2; i++) {
-		struct amplifier *a = &amplifiers[i];
-		int state = -1;
-
-		if (!a->started) {
-			continue;
-		}
-		power_down(a);
-		for (unsigned wait = 0; wait < 100 && (state = manager_state(a)) >= 4; wait++) {
-			sleep_us(1000);
-		}
-		say("speaker: the amplifier %s is stopped and in powerdown (the manager in state %d)\n", a->where, state);
+	if (amplifiers[0].started || amplifiers[1].started) {
+		hakios_munch_amp_volume(LEVEL_SILENT, 10);
 	}
+	level_below = LEVEL_SILENT;
+	__atomic_store_n(&gain_q15, 0, __ATOMIC_RELEASE);
+	for (unsigned i = 0; i < 2; i++) {
+		power_down(&amplifiers[i]);
+	}
+	bool off = !amplifiers[0].needs_powerdown && !amplifiers[1].needs_powerdown;
+
 	bus_give();
+	return off;
 }
 
-/* On a panic's way out: powered down at once, the lock not waited for. */
+/* On a panic's way out: bounded transfers, with no amplifier lock. */
 void
 hakios_munch_amp_quiesce(void)
 {
-	bool any = false;
-
-	for (unsigned i = 0; i < 2; i++) {
-		any |= amplifiers[i].started;
-	}
-	if (!any || tile_north == 0) {
+	if (tile_north == 0 || (!bus_taken && !amplifiers[0].needs_powerdown && !amplifiers[1].needs_powerdown)) {
 		return;
 	}
 	leaving = true;
+	bus_take();
 	for (unsigned i = 0; i < 2; i++) {
-		if (amplifiers[i].started) {
-			power_down(&amplifiers[i]);
-		}
+		power_down(&amplifiers[i]);
 	}
+	bus_give();
 }

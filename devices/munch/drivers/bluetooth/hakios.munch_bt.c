@@ -12,6 +12,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.idle.h>
 #include <sys/hakios.version.h>
 #include <sys/random.h>
 #include <sys/systm.h>
@@ -21,7 +22,9 @@ extern void loader_log_putc(char c);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern kern_return_t thread_terminate(thread_t thread);
 extern bool munch_bt_host_start(const uint8_t *address);
-extern unsigned munch_bt_read_tx(uint8_t *bytes);
+extern unsigned munch_bt_read_tx(uint8_t *bytes, bool consume);
+extern wait_result_t munch_bt_wait_for_tx(uint32_t idle_ms);
+extern void munch_bt_wake_tx(void);
 extern unsigned munch_bt_h4_length(const uint8_t *bytes, unsigned have);
 extern void munch_btsk_deliver(const uint8_t *bytes, unsigned length);
 void hakios_munch_bt_radio_ready(void);
@@ -75,8 +78,10 @@ void hakios_munch_bt_stop(void);
 #define GENI_RX_FIFO    0x780
 #define GENI_TX_STATUS  0x800
 #define GENI_RX_STATUS  0x804
+#define GENI_RX_RFR_WATERMARK 0x814
 #define GENI_IOS        0x908
 #define GENI_HW_PARAM_0 0xe24
+#define GENI_HW_PARAM_1 0xe28
 #define GENI_ABORT      (1u << 1)
 #define UART_TX_LEN     0x270
 #define UART_SAMPLE_HZ  (115200u * 16)
@@ -112,6 +117,9 @@ static unsigned rx_bytes, rx_wake, rx_sleep, rx_wake_ack;
 static uint8_t bt_address[6];
 static bool bt_powered, bt_stopping, bt_worker_active;
 static bool emulate_sco_reporting;
+static uint32_t bt_idle_ms;
+static uint32_t bt_rx_flow;
+static bool bt_peer_asleep;
 
 static void
 bt_log(const char *format, ...) __printflike(1, 2);
@@ -354,15 +362,23 @@ read_event(uint64_t deadline, struct hci_event *event)
 		if (have == 0) {
 			if (byte != 4) {
 				if (byte == QCA_IBS_WAKE_IND) {
+					bt_peer_asleep = false;
 					rx_wake++;
 					if (!uart_send(&wake_ack, 1)) {
 						return false;
 					}
 				}
-				rx_sleep += byte == QCA_IBS_SLEEP_IND;
+				if (byte == QCA_IBS_SLEEP_IND) {
+					bt_peer_asleep = true;
+					rx_sleep++;
+				}
 				rx_wake_ack += byte == QCA_IBS_WAKE_ACK;
+				if (event == NULL && byte == QCA_IBS_WAKE_ACK) {
+					return true;
+				}
 				continue;
 			}
+			bt_peer_asleep = false;
 			wanted = 3;
 		}
 		packet[have++] = byte;
@@ -370,10 +386,13 @@ read_event(uint64_t deadline, struct hci_event *event)
 			wanted += packet[2];
 		}
 		if (have == wanted) {
+			have = 0;
+			if (event == NULL) {
+				continue;
+			}
 			event->code = packet[1];
 			event->length = packet[2];
 			memcpy(event->data, packet + 3, event->length);
-			have = 0;
 			return true;
 		}
 	}
@@ -508,11 +527,15 @@ prepare_nvm(uint8_t *nvm, size_t size)
 			memcpy(bt_address, tag, sizeof(bt_address));
 			address = true;
 		} else if (id == 17 && length >= 3) {
-			tag[0] &= ~0x80u;            /* no in-band sleep while polling */
+			if (bt_idle_ms != 0) {
+				tag[0] |= 0x80u;         /* enable in-band sleep for the iOS bridge */
+			} else {
+				tag[0] &= ~0x80u;        /* keep in-band sleep disabled for baseline polling */
+			}
 			tag[1] = probe_level == 4 ? QCA_BAUD_460800 : 0;
 			transport = true;
 		} else if (id == 27 && length != 0) {
-			tag[0] &= ~1u;
+			tag[0] = (tag[0] & ~1u) | (bt_idle_ms != 0); /* controller deep sleep */
 		}
 		offset += length;
 	}
@@ -652,8 +675,18 @@ bridge_hci(void)
 {
 	static uint8_t rx[H4_FRAME_MAX], tx[H4_FRAME_MAX];
 	static const uint8_t wake_ack = QCA_IBS_WAKE_ACK;
+	static const uint8_t wake_ind = QCA_IBS_WAKE_IND, sleep_ind = QCA_IBS_SLEEP_IND;
 	unsigned have = 0;
 	unsigned reported = 0;
+	bool host_awake = true, reported_wait = false;
+	uint64_t sleep_at = 0, wake_by = 0;
+
+	/* The IBS-gated wait is adapted from xiongnemo/hakios-alioth. Track
+	 * each UART direction independently and hold TX until its wake ACK. */
+	if (bt_idle_ms != 0) {
+		clock_interval_to_deadline(100, NSEC_PER_MSEC, &sleep_at);
+		bt_log("munch-bt: checking the UART every %u ms while the controller sleeps (bt_idle)\n", bt_idle_ms);
+	}
 
 	if (!munch_bt_host_start(bt_address)) {
 		bt_log("munch-bt: iOS transport setup failed\n");
@@ -666,9 +699,31 @@ bridge_hci(void)
 
 		clock_interval_to_deadline(1, NSEC_PER_MSEC, &deadline);
 		while (mach_absolute_time() < deadline && uart_read_byte(mach_absolute_time(), &byte)) {
-			if (have == 0 && byte == QCA_IBS_WAKE_IND) {
-				(void)uart_send(&wake_ack, 1);
-				continue;
+			if (have == 0) {
+				if (byte == QCA_IBS_WAKE_IND) {
+					bt_peer_asleep = false;
+					bool acked = uart_send(&wake_ack, 1);
+
+					if (bt_idle_ms != 0 && !acked) {
+						bt_log("munch-bt: IBS wake acknowledgement TX timeout\n");
+						return;
+					}
+					continue;
+				}
+				if (bt_idle_ms != 0) {
+					if (byte == QCA_IBS_SLEEP_IND) {
+						bt_peer_asleep = true;
+						continue;
+					}
+					if (byte == QCA_IBS_WAKE_ACK) {
+						if (wake_by != 0) {
+							host_awake = true;
+							wake_by = 0;
+						}
+						continue;
+					}
+					bt_peer_asleep = false;
+				}
 			}
 			rx[have++] = byte;
 			unsigned length = munch_bt_h4_length(rx, have);
@@ -681,12 +736,47 @@ bridge_hci(void)
 				have = 0;
 			}
 		}
-		unsigned length = munch_bt_read_tx(tx);
-		if (length == 0) {
+		unsigned length = munch_bt_read_tx(tx, host_awake);
+		if (bt_idle_ms != 0 && length == 0 && host_awake && mach_absolute_time() >= sleep_at) {
+			if (!uart_send(&sleep_ind, 1)) {
+				bt_log("munch-bt: IBS sleep indication TX timeout\n");
+				return;
+			}
+			host_awake = false;
+		}
+		if (bt_idle_ms != 0 && length == 0 && have == 0 && bt_peer_asleep && !host_awake && wake_by == 0) {
+			if (munch_bt_wait_for_tx(bt_idle_ms) == THREAD_WAITING) {
+				if (__atomic_load_n(&bt_stopping, __ATOMIC_ACQUIRE)) {
+					clear_wait(current_thread(), THREAD_AWAKENED);
+					break;
+				}
+				thread_block(THREAD_CONTINUE_NULL);
+				if (!reported_wait) {
+					bt_log("munch-bt: entered IBS idle wait (bt_idle)\n");
+					reported_wait = true;
+				}
+				continue;
+			}
+		}
+		if (wake_by != 0 && mach_absolute_time() >= wake_by) {
+			bt_log("munch-bt: IBS wake acknowledgement timeout\n");
+			return;
+		}
+		if (bt_idle_ms != 0 && length != 0 && !host_awake && wake_by == 0) {
+			if (!uart_send(&wake_ind, 1)) {
+				bt_log("munch-bt: IBS wake indication TX timeout\n");
+				return;
+			}
+			clock_interval_to_deadline(1000, NSEC_PER_MSEC, &wake_by);
+		}
+		if (length == 0 || !host_awake) {
 			/* At 460800 baud a quarter millisecond is less than 12 RX bytes. */
 			assert_wait_timeout((event_t)&bt_stopping, THREAD_UNINT, 250, NSEC_PER_USEC);
 			thread_block(THREAD_CONTINUE_NULL);
 			continue;
+		}
+		if (bt_idle_ms != 0) {
+			clock_interval_to_deadline(100, NSEC_PER_MSEC, &sleep_at);
 		}
 		if (tx[0] == 4) {
 			continue;
@@ -737,6 +827,7 @@ hakios_munch_bt_stop(void)
 	uint64_t deadline;
 
 	__atomic_store_n(&bt_stopping, true, __ATOMIC_RELEASE);
+	munch_bt_wake_tx();
 	clock_interval_to_deadline(1500, NSEC_PER_MSEC, &deadline);
 	while (__atomic_load_n(&bt_worker_active, __ATOMIC_ACQUIRE)) {
 		if (mach_absolute_time() >= deadline) {
@@ -763,6 +854,16 @@ probe_controller(void)
 	if (probe_level < 2 || (probe_level == 4 && !switch_operating_baud()) || !load_firmware(product, rom)) {
 		return;
 	}
+	if (bt_idle_ms != 0) {
+		const uint8_t wake_ind = QCA_IBS_WAKE_IND;
+		uint64_t deadline;
+
+		clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+		if (!uart_send(&wake_ind, 1) || !read_event(deadline, NULL)) {
+			bt_log("munch-bt: initial IBS wake acknowledgement timeout\n");
+			return;
+		}
+	}
 	static const uint16_t queries[] = { 0x0c03, 0x1001, 0x1003, 0x1005, 0x2002 };
 	for (unsigned i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
 		if (!hci_command(queries[i], NULL, 0, &event)) {
@@ -771,6 +872,30 @@ probe_controller(void)
 		bt_log("munch-bt: HCI command %#x passed\n", queries[i]);
 	}
 	if (probe_level >= 3) {
+		if (bt_rx_flow == 1) {
+			unsigned depth = (rd(uart, GENI_HW_PARAM_1) >> 16) & 0x3f;
+
+			if (depth < 4) {
+				bt_log("munch-bt: SE6 reported an invalid RX FIFO depth\n");
+				return;
+			}
+			/* Give the RX FIFO room to absorb bytes in flight. Restart the
+			 * receiver without forcing RFR open, as in
+			 * dekefake/hackios-op8pro 09d8c0aa89bdb1d8a166d7f54c9fb33b1de04da3. */
+			wr(uart, GENI_S_CTRL, GENI_ABORT);
+			if (!wait_reg(uart, GENI_STATUS, GENI_ACTIVE, 0, 10)) {
+				bt_log("munch-bt: SE6 did not stop before enabling RX flow control\n");
+				return;
+			}
+			rx_left = 0;
+			for (unsigned i = 0; i < depth && (rd(uart, GENI_RX_STATUS) & 0x1ffffff) != 0; i++) {
+				(void)rd(uart, GENI_RX_FIFO);
+			}
+			wr(uart, GENI_RX_RFR_WATERMARK, depth - 2);
+			wr(uart, GENI_S_CLEAR, UINT32_MAX);
+			wr(uart, GENI_S_CMD, 1u << 27);
+			bt_log("munch-bt: RX flow control enabled (FIFO depth %u)\n", depth);
+		}
 		bridge_hci();
 		return;
 	}
@@ -858,6 +983,7 @@ probe(void)
 		wr(tlmm, GPIO_CFG(pin), GPIO_QUP6);
 	}
 	wr(tlmm, GPIO_CFG(SW_CTRL), 0);
+	uint32_t saved_rfr = bt_rx_flow == 1 ? rd(uart, GENI_RX_RFR_WATERMARK) : 0;
 	bt_log("munch-bt: configuring the UART FIFOs\n");
 	uart_setup();
 	wr(tlmm, GPIO_IO(BT_EN), 2);
@@ -871,7 +997,9 @@ probe(void)
 	if (rd(uart, GENI_STATUS) & 1) {
 		wr(uart, GENI_M_CTRL, GENI_ABORT);
 	}
-	(void)wait_reg(uart, GENI_STATUS, GENI_ACTIVE, 0, 10);
+	if (wait_reg(uart, GENI_STATUS, GENI_ACTIVE, 0, 10) && bt_rx_flow == 1) {
+		wr(uart, GENI_RX_RFR_WATERMARK, saved_rfr);
+	}
 	wr(uart, GENI_M_CLOCK, 0);
 	wr(uart, GENI_S_CLOCK, 0);
 	for (unsigned i = 0; i < sizeof(bt_pins) / sizeof(bt_pins[0]); i++) {
@@ -903,6 +1031,12 @@ hakios_munch_bt_radio_ready(void)
 		return;
 	}
 	probe_level = level;
+	if (level >= 3) {
+		/* munch_bt_rfr=1  Enables UART RX flow control for the iOS bridge. */
+		(void)PE_parse_boot_argn("munch_bt_rfr", &bt_rx_flow, sizeof(bt_rx_flow));
+		hakios_idle_arg("bt_idle", &bt_idle_ms, HAKIOS_IDLE_BT);
+		bt_idle_ms = MIN(bt_idle_ms, 100u);
+	}
 	__atomic_store_n(&bt_worker_active, true, __ATOMIC_RELEASE);
 	if (kernel_thread_start(probe_thread, NULL, &thread) != KERN_SUCCESS) {
 		__atomic_store_n(&bt_worker_active, false, __ATOMIC_RELEASE);

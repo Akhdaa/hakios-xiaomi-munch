@@ -69,9 +69,11 @@
  *
  * What is asked for is given back at the end, and before the DSP is shut down (hakios_mic_dsp_down()).
  */
+#include <sys/hakios.idle.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
 #include <kern/kalloc.h>
@@ -93,7 +95,7 @@ static LCK_GRP_DECLARE(mic_lock_group, "hakios-mic");
 static LCK_MTX_DECLARE(mic_lock, &mic_lock_group);      /* what is asked for, and given back */
 
 static uint32_t level;
-static bool running;
+static volatile bool running;
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -300,6 +302,16 @@ dsp_error(uint32_t status)
 	return status < sizeof(names) / sizeof(names[0]) ? names[status] : "an error this does not know";
 }
 
+/* oosexgang/hakios-xnu-kernel ee3c9ffd: an unanswered allocation may have taken effect. */
+static bool unanswered, dsp_held;
+
+static void
+hold_dsp_path(const char *what)
+{
+	say("mic: %s: DSP resources are unconfirmed; recording stays off until shutdown\n", what);
+	dsp_held = true;
+}
+
 static bool
 command(const char *what, uint8_t service, uint32_t opcode, const void *payload, uint32_t length, uint32_t wanted,
     struct hakios_apr_answer *answer)
@@ -309,7 +321,8 @@ command(const char *what, uint8_t service, uint32_t opcode, const void *payload,
 	if (answer == NULL) {
 		answer = &local;
 	}
-	if (!hakios_adsp_apr(service, 0, 0, opcode, payload, length, APR_WAIT_MS, answer)) {
+	unanswered = !hakios_adsp_apr(service, 0, 0, opcode, payload, length, APR_WAIT_MS, answer);
+	if (unanswered) {
 		say("mic: %s (opcode %#x): NO ANSWER\n", what, opcode);
 		return false;
 	}
@@ -321,7 +334,7 @@ command(const char *what, uint8_t service, uint32_t opcode, const void *payload,
 		}
 		return answer->words[1] == 0 && wanted == 0;
 	}
-	if (wanted != 0 && answer->opcode == wanted) {
+	if (wanted != 0 && answer->opcode == wanted && answer->length >= sizeof(uint32_t)) {
 		return true;
 	}
 	say("mic: %s: an answer not expected: opcode %#x, %u bytes: %#x %#x\n", what, answer->opcode, answer->length,
@@ -374,13 +387,16 @@ vote(uint32_t block, const char *client)
 		uint32_t block;
 		char client[8];
 	} __attribute__((packed)) request = { block, { 0 } };
-	struct hakios_apr_answer answer;
+	struct hakios_apr_answer answer = { 0 };
 	char what[80];
 
 	strlcpy(request.client, client, sizeof(request.client));
 	snprintf(what, sizeof(what), "the LPASS's vote for block %u (\"%s\")", block, client);
 	if (!command(what, APR_SVC_AFE, AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST, &request, sizeof(request),
 	    AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST, &answer)) {
+		if (unanswered) {
+			hold_dsp_path(what);
+		}
 		return false;
 	}
 	vote_handle[block] = answer.words[0];
@@ -399,7 +415,9 @@ devote(uint32_t block)
 		return;
 	}
 	snprintf(what, sizeof(what), "the LPASS's vote for block %u, given back", block);
-	(void)command(what, APR_SVC_AFE, AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST, request, sizeof(request), 0, NULL);
+	if (!command(what, APR_SVC_AFE, AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST, request, sizeof(request), 0, NULL)) {
+		hold_dsp_path(what);
+	}
 	voted[block] = false;
 }
 
@@ -409,12 +427,17 @@ clocks_on(void)
 	if (!vote(LPASS_HW_MACRO_BLOCK, "LPASS_HW_MACRO") || !vote(LPASS_HW_DCODEC_BLOCK, "LPASS_HW_DCODEC")) {
 		return false;
 	}
-	core_clock = afe_clock("the TX macro's core clock (0x30c) at 19.2 MHz, on", CLOCK_TX_CORE, true);
-	if (!core_clock) {
+	core_clock = true;
+	if (!afe_clock("the TX macro's core clock (0x30c) at 19.2 MHz, on", CLOCK_TX_CORE, true)) {
+		core_clock = unanswered;
 		return false;
 	}
-	npl_clock = afe_clock("the TX macro's NPL clock (0x30d) at 19.2 MHz, on", CLOCK_TX_NPL, true);
-	return npl_clock;
+	npl_clock = true;
+	if (!afe_clock("the TX macro's NPL clock (0x30d) at 19.2 MHz, on", CLOCK_TX_NPL, true)) {
+		npl_clock = unanswered;
+		return false;
+	}
+	return true;
 }
 
 static void
@@ -1197,13 +1220,13 @@ adc1_on(void)
 #define VA_SWR_MIC_CTL1                 0x0d4
 #define VA_SWR_MIC_CTL2                 0x0d8
 
-static uint32_t found_dec[11], found_va_mic[3];
+static uint32_t found_dec[13], found_va_mic[3];
 static uint32_t smic_input = 1;         /* boot-arg mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) */
 static bool dec_taken, va_mic_taken;
 static unsigned bolero_version;         /* 20 or 21: the digital codec's own core ID (bolero_soc_codec_probe()) */
 static uint8_t hpf_cut_off;             /* the decimator's high-pass filter as it was found */
 
-static uint32_t dec_regs[11];   /* (filled by dec1_on(): the decimator's registers depend on mic_dec) */
+static uint32_t dec_regs[13];   /* (filled by dec1_on(): the decimator's registers depend on mic_dec) */
 
 /*
  * Which bolero this is: its core ID, as bolero_soc_codec_probe() reads it (01 0F: 2.0, 02 0E: 2.1),
@@ -1243,9 +1266,9 @@ static bool
 dec1_on(void)
 {
 	uint32_t cfg0;
-	const uint32_t regs[11] = {
+	const uint32_t regs[] = {
 		TX_TOP_CSR_SWR_CTRL, TX_SWR_MIC0_CTL, TX_SWR_MIC1_CTL, TX_SWR_MIC2_CTL, TX_SWR_MIC2_CTL + 4, TX_SWR_MIC2_CTL + 8,
-		TX_SWR_MIC2_CTL + 12, TX_ADC_MUX1_CFG0, TX_ADC_MUX1_CFG1, TX1_PATH_CTL, TX1_PATH_SEC7,
+		TX_SWR_MIC2_CTL + 12, TX_ADC_MUX1_CFG0, TX_ADC_MUX1_CFG1, TX1_PATH_CTL, TX1_PATH_SEC7, TX1_PATH_CFG0, TX1_PATH_SEC2,
 	};
 
 	memcpy(dec_regs, regs, sizeof(dec_regs));
@@ -1473,31 +1496,36 @@ dsp_path_on(void)
 		uint16_t session, copps;
 		uint16_t copp[2];
 	} __attribute__((packed)) route = { ADM_MATRIX_AUDIO_TX, 1, MIC_SESSION, 1, { 0, 0 } };
-	struct hakios_apr_answer answer;
+	struct hakios_apr_answer answer = { 0 };
 	uint32_t bytes = 0;
 
-	if (!hakios_audio_dsp_memory(&mic_memory, &mic_address, &bytes) || bytes < MIC_PERIODS * 4096) {
+	memory_taken = hakios_audio_dsp_memory(&mic_memory, &mic_address, &bytes);
+	if (!memory_taken || bytes < MIC_PERIODS * 4096) {
 		say("mic: no memory the DSP can see\n");
 		return false;
 	}
-	memory_taken = true;
 	map.low = (uint32_t)mic_address;
 	map.high = (uint32_t)(mic_address >> 32);
 	map.size = MIC_PERIODS * 4096;
 	hakios_adsp_apr_events_second(mic_events);
 	if (!command("our periods for the microphone, mapped for the DSP", APR_SVC_ASM, ASM_CMD_SHARED_MEM_MAP_REGIONS, &map,
 	    sizeof(map), ASM_CMDRSP_SHARED_MEM_MAP_REGIONS, &answer)) {
+		if (unanswered) {
+			hold_dsp_path("map the microphone periods");
+		}
 		return false;
 	}
 	mic_mapped = true;
 	mic_map_handle = answer.words[0];
 	say("mic: our %u KB at %#llx are the DSP's handle %#x\n", MIC_PERIODS * 4, mic_address, mic_map_handle);
-	if (!hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, 0, ASM_STREAM_CMD_OPEN_READ_V3, &reading, sizeof(reading), APR_WAIT_MS,
-	    &answer) || answer.opcode != APR_BASIC_RSP_RESULT || answer.words[1] != 0) {
+	bool answered = hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, 0, ASM_STREAM_CMD_OPEN_READ_V3, &reading, sizeof(reading),
+	    APR_WAIT_MS, &answer);
+
+	mic_stream_open = !answered || (answer.opcode == APR_BASIC_RSP_RESULT && answer.words[1] == 0);
+	if (!answered || !mic_stream_open) {
 		say("mic: the stream, opened for reading: %s (%#x %#x)\n", "REFUSED OR NO ANSWER", answer.opcode, answer.words[1]);
 		return false;
 	}
-	mic_stream_open = true;
 	say("mic: the stream (session 2), opened for reading 16-bit linear PCM, no processing: done\n");
 	if (!hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, 0, ASM_STREAM_CMD_SET_ENCDEC_PARAM, &encoder, sizeof(encoder), APR_WAIT_MS,
 	    &answer) || answer.opcode != APR_BASIC_RSP_RESULT || answer.words[1] != 0) {
@@ -1505,8 +1533,11 @@ dsp_path_on(void)
 		return false;
 	}
 	say("mic: the stream's format: 1 channel of 16 bits at 48 kHz: done\n");
-	if (!hakios_adsp_apr(APR_SVC_ADM, MIC_PORT, 0, ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), APR_WAIT_MS, &answer) ||
-	    answer.opcode != ADM_CMDRSP_DEVICE_OPEN_V5 || answer.words[0] != 0) {
+	if (!hakios_adsp_apr(APR_SVC_ADM, MIC_PORT, 0, ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), APR_WAIT_MS, &answer)) {
+		hold_dsp_path("open the microphone device path");
+		return false;
+	}
+	if (answer.opcode != ADM_CMDRSP_DEVICE_OPEN_V5 || answer.length < 2 * sizeof(uint32_t) || answer.words[0] != 0) {
 		say("mic: a device path from the port: REFUSED OR NO ANSWER (%#x %#x)\n", answer.opcode, answer.words[0]);
 		return false;
 	}
@@ -1534,8 +1565,10 @@ dsp_port_on(void)
 	    "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator 1")) {
 		return false;
 	}
-	mic_port_on = command("the port 0xb037, started", APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
-	return mic_port_on;
+	bool started = command("the port 0xb037, started", APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+
+	mic_port_on = started || unanswered;
+	return started;
 }
 
 static void
@@ -1544,22 +1577,39 @@ dsp_off(void)
 	uint16_t stop[2] = { MIC_PORT, 0 };
 
 	if (mic_stream_open) {
-		(void)hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, 0, ASM_STREAM_CMD_CLOSE, NULL, 0, APR_WAIT_MS, NULL);
-		say("mic: the stream, closed\n");
+		struct hakios_apr_answer answer;
+
+		if (hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, 0, ASM_STREAM_CMD_CLOSE, NULL, 0, APR_WAIT_MS, &answer) &&
+		    answer.opcode == APR_BASIC_RSP_RESULT && answer.words[1] == 0) {
+			say("mic: the stream, closed\n");
+		} else {
+			hold_dsp_path("close the microphone stream");
+		}
 		mic_stream_open = false;
 	}
 	if (mic_copp_open) {
-		(void)hakios_adsp_apr(APR_SVC_ADM, (uint16_t)mic_copp, 0, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, APR_WAIT_MS, NULL);
-		say("mic: the device path, closed\n");
+		struct hakios_apr_answer answer;
+
+		if (hakios_adsp_apr(APR_SVC_ADM, (uint16_t)mic_copp, 0, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, APR_WAIT_MS, &answer) &&
+		    answer.opcode == APR_BASIC_RSP_RESULT && answer.words[1] == 0) {
+			say("mic: the device path, closed\n");
+		} else {
+			hold_dsp_path("close the microphone device path");
+		}
 		mic_copp_open = false;
 	}
 	if (mic_port_on) {
-		(void)command("the port 0xb037, stopped", APR_SVC_AFE, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
+		if (!command("the port 0xb037, stopped", APR_SVC_AFE, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL) &&
+		    unanswered) {
+			hold_dsp_path("stop the microphone port");
+		}
 		mic_port_on = false;
 	}
 	if (mic_mapped) {
-		(void)command("our periods, unmapped", APR_SVC_ASM, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &mic_map_handle,
-		    sizeof(mic_map_handle), 0, NULL);
+		if (!command("our periods, unmapped", APR_SVC_ASM, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &mic_map_handle,
+		    sizeof(mic_map_handle), 0, NULL)) {
+			hold_dsp_path("unmap the microphone periods");
+		}
 		mic_mapped = false;
 	}
 	hakios_adsp_apr_events_second(NULL);
@@ -1583,11 +1633,17 @@ dsp_off(void)
 #define RING_KEEP               1920            /* 40 ms: how far behind the DSP a reader is kept */
 #define RING_MOST               4800            /* 100 ms: more than this waiting, and the oldest is skipped */
 
+static LCK_MTX_DECLARE(mic_read_lock, &mic_lock_group);
 static int16_t *ring;
+static void *mic_node;
+static int mic_major = -1;
 static volatile uint64_t ring_written;          /* frames put into the ring since the device was made */
 static uint64_t ring_read;                      /* frames taken from it (one reader: the audio server) */
 static bool ring_primed;                        /* the reader is RING_KEEP behind; false after it ran dry */
 static uint64_t ring_skipped, ring_dry;         /* frames skipped, reads that found too little: said when Darwin stops */
+static uint32_t mic_idle_ms;
+static uint32_t darwin_closes;
+static bool voice_wanted, voice_mic_ready;
 static volatile uint32_t darwin_wants;             /* the device is open */
 static volatile bool stopping;                  /* the run ends (hakios_mic_dsp_down()) */
 
@@ -1605,45 +1661,59 @@ ring_put(const int16_t *samples, uint32_t count)
 static int
 mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
-	uint64_t written = __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE), avail, want;
+	uint64_t written, cursor, avail, want, skipped = 0;
 	int error = 0;
 
+	lck_mtx_lock(&mic_read_lock);
 	if (ring == NULL || uio_resid(uio) < 2) {
-		return 0;
+		goto out;
 	}
+	written = __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE);
+	cursor = ring_read;
 	want = (uint64_t)uio_resid(uio) / 2;
-	avail = written - ring_read;
+	avail = written - cursor;
 	if (avail > RING_MOST) {
-		ring_skipped += avail - RING_KEEP;
-		ring_read = written - RING_KEEP;
+		skipped = avail - RING_KEEP;
+		cursor = written - RING_KEEP;
 		avail = RING_KEEP;
 	}
-	if (!ring_primed) {
-		if (avail < RING_KEEP) {
-			return 0;
-		}
-		ring_primed = true;
+	if (!ring_primed && avail < RING_KEEP) {
+		goto out;
 	}
-	if (avail < want) {
-		ring_dry++;
-		ring_primed = false;
-	}
-	while (want > 0 && avail > 0 && error == 0) {
-		uint64_t at = ring_read % RING_FRAMES, n = want < avail ? want : avail;
+	bool dry = avail < want;
 
-		n = n < RING_FRAMES - at ? n : RING_FRAMES - at;
+	while (want > 0 && avail > 0) {
+		uint64_t at = cursor % RING_FRAMES, n = MIN(want, avail);
+
+		n = MIN(n, RING_FRAMES - at);
 		error = uiomove((caddr_t)&ring[at], (int)(n * 2), uio);
-		ring_read += n;
+		if (error != 0) {
+			goto out;
+		}
+		cursor += n;
 		want -= n;
 		avail -= n;
 	}
+	/* oosexgang/hakios-xnu-kernel ee3c9ffd: commit the cursor only after a successful copy. */
+	ring_read = cursor;
+	ring_skipped += skipped;
+	ring_dry += dry;
+	ring_primed = !dry;
+out:
+	lck_mtx_unlock(&mic_read_lock);
 	return error;
 }
 
 static int
 mic_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
+	if (stopping) {
+		return ENXIO;
+	}
 	darwin_wants = 1;
+	if (mic_idle_ms != 0) {
+		thread_wakeup((event_t)&darwin_wants);
+	}
 	return 0;
 }
 
@@ -1652,6 +1722,7 @@ static int
 mic_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
 	darwin_wants = 0;
+	__atomic_add_fetch(&darwin_closes, 1, __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -1672,16 +1743,16 @@ static uint32_t mic_secs = 10;
  * back): not a failure that sets `broken', so for_darwin() counts it from this.
  */
 static bool
-listen(bool for_darwin)
+listen(bool for_darwin, uint32_t close_at_start)
 {
 	uint32_t run[3] = { 0, 0, 0 }, frames = 0, seconds = 0, peak = 0, periods = 0, empty = 0;
 	int64_t sum = 0;
 	uint64_t squares = 0;
 	unsigned next = 0;
-	bool unmuted = false, settled = false;
-	uint64_t began = mach_absolute_time(), now, elapsed_ms;
+	bool unmuted = false, settled = false, tapping = false, failed = false;
+	uint64_t began = mach_absolute_time(), now, elapsed_ms, heard_ms = 0;
 
-	struct hakios_apr_answer answer;
+	struct hakios_apr_answer answer = { 0 };
 
 	read_ready = 0;
 	reads_done = read_errors = 0;
@@ -1711,21 +1782,25 @@ listen(bool for_darwin)
 		if (!settled && elapsed_ms >= 300) {            /* TX_MACRO_AMIC_HPF_DELAY_MS */
 			settled = dec1_settled();
 		}
-		if (tap && elapsed_ms >= 2000 && elapsed_ms < 3000) {
-			hakios_haptic_pretend(20000);
-		} else if (tap == 1 && elapsed_ms >= 3000) {
-			hakios_haptic_pretend(0);
-			tap = 2;
+		/* stopping ends both diagnostic and Darwin recordings before orderly DSP shutdown. */
+		if (stopping || broken || (for_darwin ?
+		    __atomic_load_n(&darwin_closes, __ATOMIC_ACQUIRE) != close_at_start : elapsed_ms >= mic_secs * 1000ull)) {
+			break;
 		}
-		/* (`stopping' ends every kind of run: hakios_mic_dsp_down() waits for mic_lock, which is held until this returns) */
-		if ((for_darwin ? !darwin_wants : elapsed_ms >= mic_secs * 1000ull) || stopping || broken) {
+		if (tap == 1 && elapsed_ms >= 2000 && elapsed_ms < 3000) {
+			hakios_haptic_pretend(20000);
+			tapping = true;
+			tap = 2;
+		} else if (tapping && elapsed_ms >= 3000) {
+			hakios_haptic_pretend(0);
+			tapping = false;
+		}
+		if (elapsed_ms - heard_ms > 1500) {
+			say("mic: NO SAMPLES for 1.5 s (%u reads, %u errors)\n", reads_done, read_errors);
+			failed = true;
 			break;
 		}
 		if (!(read_ready & (1u << next))) {
-			if (elapsed_ms > 1500 && reads_done == 0) {
-				say("mic: NO READ HAS COME BACK in 1.5 s\n");
-				return false;
-			}
 			sleep_ms(2);
 			continue;
 		}
@@ -1741,6 +1816,9 @@ listen(bool for_darwin)
 			__asm__ volatile ("dsb sy");
 			got = got > MIC_PERIOD_FRAMES ? MIC_PERIOD_FRAMES : got;
 			empty += got == 0;
+			if (got != 0) {
+				heard_ms = elapsed_ms;
+			}
 			for (uint32_t i = 0; i < got; i++) {
 				int32_t v = samples[i];
 				uint32_t a = (uint32_t)(v < 0 ? -v : v);
@@ -1765,7 +1843,11 @@ listen(bool for_darwin)
 			}
 		}
 		periods++;
-		(void)mic_read(next);
+		if (!mic_read(next)) {
+			say("mic: a read could not be sent\n");
+			failed = true;
+			break;
+		}
 		next = (next + 1) % MIC_PERIODS;
 		if (frames >= MIC_RATE) {
 			uint64_t mean_square = squares / frames;
@@ -1798,12 +1880,16 @@ listen(bool for_darwin)
 			squares = 0;
 		}
 	}
-	return true;
+	if (tapping) {
+		hakios_haptic_pretend(0);
+	}
+	return !failed && !broken;
 }
 
 static void
 undo(void)
 {
+	__atomic_store_n(&voice_mic_ready, false, __ATOMIC_RELEASE);
 	dsp_off();
 	dec1_off();
 	va_mic_off();
@@ -1816,7 +1902,7 @@ undo(void)
 
 /* Everything up to the stream's run, in a recording's order; false (and `broken') if any of it fails. */
 static bool
-path_up(void)
+path_up(bool voice)
 {
 	if (!clocks_on()) {
 		say("mic: the clocks were not all given: the blocks are not touched\n");
@@ -1849,8 +1935,21 @@ path_up(void)
 		return true;
 	}
 	/* the stream and path, the port's format and start, the codec's widgets */
-	return bolero_look() && codec_init() && dsp_path_on() && dsp_port_on() && dec1_on() && (!adc_on || adc1_on()) &&
-	       datapath_on();
+	bool ready = bolero_look() && codec_init() && (voice || dsp_path_on()) && dsp_port_on() && dec1_on() &&
+	    (!adc_on || adc1_on()) && datapath_on();
+	__atomic_store_n(&voice_mic_ready, ready, __ATOMIC_RELEASE);
+	return ready;
+}
+
+bool
+hakios_mic_voice_hold(bool hold)
+{
+	if (hold && (level != 4 || !running || stopping)) {
+		return false;
+	}
+	__atomic_store_n(&voice_wanted, hold, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&darwin_wants);
+	return hold && __atomic_load_n(&voice_mic_ready, __ATOMIC_ACQUIRE);
 }
 
 /*
@@ -1860,22 +1959,67 @@ path_up(void)
 static void
 for_darwin(void)
 {
-	int major = cdevsw_add(-1, &mic_cdevsw);
 	unsigned recordings = 0, failures = 0;
 
+	hakios_idle_arg("mic_idle", &mic_idle_ms, HAKIOS_IDLE_MIC);
+	mic_idle_ms = MIN(mic_idle_ms, 1000u);
+	mic_major = cdevsw_add(-1, &mic_cdevsw);
 	ring = kalloc_data(RING_FRAMES * sizeof(int16_t), Z_WAITOK | Z_ZERO);
-	if (ring == NULL || major < 0 ||
-	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic") == NULL) {
+	if (ring != NULL && mic_major >= 0) {
+		mic_node = devfs_make_node(makedev(mic_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic");
+	}
+	if (mic_node == NULL) {
+		if (mic_major >= 0) {
+			cdevsw_remove(mic_major, &mic_cdevsw);
+			mic_major = -1;
+		}
+		kfree_data(ring, RING_FRAMES * sizeof(int16_t));
 		say("mic: /dev/hakios-mic cannot be made\n");
 		return;
 	}
 	say("mic: THE MICROPHONE IS DARWIN'S (/dev/hakios-mic) from here on, until the run ends: it listens only while Darwin records\n");
+	if (mic_idle_ms != 0) {
+		say("mic: waits up to %u ms for Darwin to open the device (mic_idle)\n", mic_idle_ms);
+	}
 	while (!stopping) {
 		uint64_t began, ns;
+		uint32_t close_at_start;
 		bool failed, up;
 
+		if (__atomic_load_n(&voice_wanted, __ATOMIC_ACQUIRE)) {
+			lck_mtx_lock(&mic_lock);
+			if (!stopping && __atomic_load_n(&voice_wanted, __ATOMIC_ACQUIRE)) {
+				bool ready = path_up(true);
+				if (!ready) {
+					undo();
+				}
+				while (!stopping && __atomic_load_n(&voice_wanted, __ATOMIC_ACQUIRE)) {
+					sleep_ms(20);
+				}
+				if (ready) {
+					undo();
+				}
+				if (!dsp_held) {
+					broken = false;
+				}
+			}
+			lck_mtx_unlock(&mic_lock);
+			if (dsp_held) {
+				break;
+			}
+			continue;
+		}
 		if (!darwin_wants) {
-			sleep_ms(20);
+			if (mic_idle_ms != 0) {
+				assert_wait_timeout((event_t)&darwin_wants, THREAD_UNINT, mic_idle_ms, NSEC_PER_MSEC);
+				if (darwin_wants || __atomic_load_n(&voice_wanted, __ATOMIC_ACQUIRE) || stopping) {
+					clear_wait(current_thread(), THREAD_AWAKENED);
+				} else {
+					thread_block(THREAD_CONTINUE_NULL);
+				}
+			} else {
+				sleep_ms(20);
+			}
 			continue;
 		}
 		lck_mtx_lock(&mic_lock);
@@ -1883,11 +2027,18 @@ for_darwin(void)
 			lck_mtx_unlock(&mic_lock);
 			break;
 		}
+		close_at_start = __atomic_load_n(&darwin_closes, __ATOMIC_ACQUIRE);
+		if (!darwin_wants) {
+			lck_mtx_unlock(&mic_lock);
+			continue;
+		}
 		recordings++;
 		quiet = recordings > 1;
+		lck_mtx_lock(&mic_read_lock);
 		ring_primed = false;
 		ring_skipped = ring_dry = 0;
 		ring_read = __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE);
+		lck_mtx_unlock(&mic_read_lock);
 		began = mach_absolute_time();
 		say("mic: Darwin records (%u): the path up%s\n", recordings, quiet ? " (the lines that say all went well are not said again)" :
 		    "");
@@ -1895,24 +2046,32 @@ for_darwin(void)
 		 * (a bring-up or a start that fails without setting `broken' counts as a failure too: otherwise the three-recordings
 		 * limit below never applies and, while Darwin keeps the device open, the path is brought up and undone for ever)
 		 */
-		up = path_up() && listen(true);
+		up = path_up(false) && listen(true, close_at_start);
 		failed = broken || !up;
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		lck_mtx_lock(&mic_read_lock);
 		say("mic: Darwin's recording %u %s after %llu.%llu s; last: %s; %llu frames skipped as too late, %llu reads found too little\n",
 		    recordings, failed ? "BROKE OFF" : "ended", ns / NSEC_PER_SEC, ns % NSEC_PER_SEC / (NSEC_PER_SEC / 10), last_write,
 		    ring_skipped, ring_dry);
+		lck_mtx_unlock(&mic_read_lock);
 		undo();
 		lck_mtx_unlock(&mic_lock);
-		if (failed) {
+		if (dsp_held) {
+			break;
+		}
+		if (failed && !stopping) {
 			broken = false;
 			if (++failures >= 3) {
 				say("mic: three recordings broke off: the microphone stays off until the run ends\n");
 				break;
 			}
-			/* (not again until Darwin has closed the device and opened it again) */
-			while (darwin_wants && !stopping) {
+			uint64_t failed_at = mach_absolute_time();
+
+			do {
 				sleep_ms(20);
-			}
+				absolutetime_to_nanoseconds(mach_absolute_time() - failed_at, &ns);
+			} while (!stopping && (ns < NSEC_PER_SEC ||
+			    __atomic_load_n(&darwin_closes, __ATOMIC_ACQUIRE) == close_at_start));
 		}
 	}
 }
@@ -1924,10 +2083,18 @@ mic_thread(__unused void *parameter, __unused wait_result_t result)
 	    level == 2 ? "the codec brought up to answer on SoundWire, nothing of it set; then all undone" :
 	    level == 3 ? "the main microphone, as Android records from it, listened to; then all undone" :
 	    "the main microphone for Darwin (/dev/hakios-mic), up while Darwin records");
+	if (stopping) {
+		goto out;
+	}
 	if (level == 4) {
+		thread_set_thread_name(current_thread(), "mic-service");
 		for_darwin();
 	} else {
 		lck_mtx_lock(&mic_lock);
+		if (stopping) {
+			lck_mtx_unlock(&mic_lock);
+			goto out;
+		}
 		if (level == 1) {
 			touch_check("nothing yet");
 			if (clocks_on()) {
@@ -1939,8 +2106,8 @@ mic_thread(__unused void *parameter, __unused wait_result_t result)
 				say("mic: the clocks were not all given: the blocks are not touched\n");
 			}
 		} else {
-			if (path_up() && level >= 3) {
-				listen(false);
+			if (path_up(false) && level >= 3) {
+				listen(false, 0);
 			}
 			say("mic: %s; last: %s\n", broken ? "STOPPED" : level >= 3 ? "listened" : "done", last_write);
 		}
@@ -1948,8 +2115,9 @@ mic_thread(__unused void *parameter, __unused wait_result_t result)
 		touch_check("all given back");
 		lck_mtx_unlock(&mic_lock);
 	}
-	running = false;
+out:
 	say("mic: done\n");
+	running = false;
 	thread_terminate(current_thread());
 }
 
@@ -2011,9 +2179,23 @@ void
 hakios_mic_dsp_down(void)
 {
 	stopping = true;
-	if (running) {
-		lck_mtx_lock(&mic_lock);
-		undo();
-		lck_mtx_unlock(&mic_lock);
+	if (mic_idle_ms != 0) {
+		thread_wakeup((event_t)&darwin_wants);
 	}
+	/* oosexgang/hakios-xnu-kernel c09c3ca0: join the recording and its unwind while APR is still available. */
+	lck_mtx_lock(&mic_lock);
+	while (running) {
+		lck_mtx_unlock(&mic_lock);
+		sleep_ms(1);
+		lck_mtx_lock(&mic_lock);
+	}
+	if (mic_node != NULL) {
+		devfs_remove(mic_node);
+		mic_node = NULL;
+		/* Existing descriptors may still call read or close. Keep the cdevsw entry until reboot. */
+		lck_mtx_lock(&mic_read_lock);
+		kfree_data(ring, RING_FRAMES * sizeof(int16_t));
+		lck_mtx_unlock(&mic_read_lock);
+	}
+	lck_mtx_unlock(&mic_lock);
 }

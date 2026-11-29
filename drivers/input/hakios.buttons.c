@@ -16,7 +16,7 @@
  * ask for a transfer with. Reads go through the "observer" channels, which every system has for
  * every peripheral, whoever owns it.
  *
- * THIS DRIVER ONLY READS. Nothing is written to either chip, neither a register of a PMIC nor
+ * The button paths only read. They write neither a register of a PMIC nor
  * the configuration of the pin: the PMICs make the phone's supplies, and a wrong write there
  * can switch one off. The firmware reads the same keys itself (volume down and volume up choose
  * between fastboot and recovery) and has left both inputs as they are needed; the driver checks
@@ -621,7 +621,7 @@ hakios_munch_charger_look(void)
 
 /*
  * boot-arg munch_charge=1: the POCO F4's charger kept charging, as Android's qpnp-smb5 keeps it, for the fuel gauge's
- * driver every 10 s (hakios_munch_charger_keep()). Two things only, and only through channels the arbiter gives this system
+ * driver every 10 s (hakios_munch_charger_keep()). Its writes use channels the arbiter gives this system
  * (the owner is read; a block that is another system's is never written):
  *
  *  - the charger's watchdog petted (MISC 0x43 <- 1). Android sets it up (qpnp-smb5.c smb5_init_hw: bark after 16 s, bite
@@ -634,7 +634,7 @@ hakios_munch_charger_look(void)
  *    cleared, ICL_OVERRIDE_AFTER_APSD set), the battery to 1800 mA (CHGR 0x61 in 50 mA steps; the device tree's
  *    qcom,thermal-mitigation-dcp level 0). A computer's ordinary port (SDP) keeps its 500 mA. The hardware's AICL still
  *    lowers the input if the charger cannot give it. The float voltage, the termination and the temperature limits are
- *    never touched.
+ *    left to firmware. The opt-in charge limit also controls the enable bit and watchdog policy.
  *
  * Every write is read back; a write that does not read back, or a refusal, ends all writing for the run.
  */
@@ -702,6 +702,11 @@ charger_put(struct charger_block *b, uint8_t reg, uint8_t mask, uint8_t value, c
 	}
 	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
 	hakios_spmi_lock();
+	if (((rd(arb_core + ARB_CHANNEL(b->p.channel)) >> 8) & 0xfff) != b->p.id ||
+	    (rd(arb_cnfg + ARB_OWNER(b->p.channel)) & 7) != ARB_SYSTEM) {
+		hakios_spmi_unlock();
+		return false;
+	}
 	wr(b->write + CHARGER_CHANNEL_WDATA0, now);
 	wr(b->write + OBSERVER_COMMAND, CHARGER_COMMAND_WRITE | (uint32_t)reg << 4);
 	start = mach_absolute_time();
@@ -728,11 +733,25 @@ charger_put(struct charger_block *b, uint8_t reg, uint8_t mask, uint8_t value, c
 	return true;
 }
 
-void hakios_munch_charger_keep(void);
+/*
+ * dekefake/hackios-op8pro c20a282c: use the SMB5 enable bit and the PMIC watchdog.
+ * The only re-enable is of an enable bit this driver cleared. Munch keeps its own FCC limit.
+ */
+#define CHARGE_ENABLE_REG       0x42
+#define CHARGE_ENABLE_BIT       0x01
+#define CHARGE_WDOG_PET          0x43
+#define CHARGE_WDOG_CONTROL      0x51
+#define CHARGE_WDOG_TIMEOUT      0x53
+#define CHARGE_WDOG_ON_PLUGIN    (1u << 1)
+#define CHARGE_WDOG_TRIGGER_AFP  (1u << 7)
+#define CHARGE_WDOG_BITE_DISABLE (1u << 7)
+
+void hakios_munch_charger_keep(bool keep_current, bool limit, bool hold);
+
 void
-hakios_munch_charger_keep(void)
+hakios_munch_charger_keep(bool keep_current, bool limit, bool hold)
 {
-	static bool tried, usable;
+	static bool tried, stopped_by_us, watchdog_ready;
 	uint8_t apsd = 0, icl = 0, fcc = 0, input = 0, port = 0, state = 0;
 
 	if (keep_broken) {
@@ -750,21 +769,49 @@ hakios_munch_charger_keep(void)
 		if (channels == 0 || channels > ARB_MAX_CHANNELS) {
 			channels = ARB_MAX_CHANNELS;
 		}
-		usable = charger_block_open(&keep_misc, channels);
-		/* (the currents only if both the input's and the charger's blocks are ours; the watchdog alone otherwise) */
-		if (usable && charger_block_open(&keep_usbin, channels) && charger_block_open(&keep_chgr, channels)) {
-			printf("battery: munch: charge: the charger's blocks are ours: its watchdog petted, and on a charger or a "
-			    "charging port its input %u mA and the battery %u mA at most (munch_charge=1)\n", CHARGE_ICL_MA, CHARGE_FCC_MA);
-		} else if (usable) {
-			printf("battery: munch: charge: only the watchdog is petted (the current limits are not ours)\n");
+		(void)charger_block_open(&keep_misc, channels);
+		if (keep_current) {
+			(void)charger_block_open(&keep_usbin, channels);
+		}
+		if (limit || (keep_misc.write != 0 && keep_usbin.write != 0)) {
+			(void)charger_block_open(&keep_chgr, channels);
 		}
 	}
-	if (!usable) {
-		return;
+	if (limit && keep_chgr.write != 0) {
+		uint8_t enabled = 0;
+		if (spmi_read(&keep_chgr.p, CHARGE_ENABLE_REG, &enabled, 1) != NULL) {
+			return;
+		}
+		if (hold && (enabled & CHARGE_ENABLE_BIT)) {
+			if (!charger_put(&keep_chgr, CHARGE_ENABLE_REG, CHARGE_ENABLE_BIT, 0, "charging held")) {
+				return;
+			}
+			stopped_by_us = true;
+		}
+		if (!watchdog_ready && keep_misc.write != 0) {
+			/* Preserve shorter firmware timeouts if a disabling bite is already configured. */
+			uint8_t timeout;
+			if (spmi_read(&keep_misc.p, CHARGE_WDOG_TIMEOUT, &timeout, 1) != NULL) {
+				return;
+			}
+			watchdog_ready =
+			    charger_put(&keep_misc, CHARGE_WDOG_PET, 0, 1, "the watchdog petted") &&
+			    ((timeout & CHARGE_WDOG_BITE_DISABLE) ||
+			    charger_put(&keep_misc, CHARGE_WDOG_TIMEOUT, 0xff, 0xf7, "watchdog: 32 s bark, 8 s disabling bite")) &&
+			    charger_put(&keep_misc, CHARGE_WDOG_CONTROL, CHARGE_WDOG_ON_PLUGIN | CHARGE_WDOG_TRIGGER_AFP,
+			    CHARGE_WDOG_ON_PLUGIN,
+			    "watchdog enabled on plug-in");
+		}
+		if (stopped_by_us && !hold &&
+		    charger_put(&keep_chgr, CHARGE_ENABLE_REG, CHARGE_ENABLE_BIT, CHARGE_ENABLE_BIT, "charging resumed")) {
+			stopped_by_us = false;
+		}
 	}
-	/* the watchdog: a pet is a write of 1 (the register reads 0 again) */
-	(void)charger_put(&keep_misc, 0x43, 0, 0x01, "the watchdog petted");
-	if (keep_usbin.write == 0 || keep_chgr.write == 0) {
+	if (keep_misc.write != 0 && (keep_current || watchdog_ready)) {
+		(void)charger_put(&keep_misc, CHARGE_WDOG_PET, 0, 1, "the watchdog petted");
+	}
+	if (!keep_current || (limit && hold) ||
+	    keep_misc.write == 0 || keep_usbin.write == 0 || keep_chgr.write == 0) {
 		return;
 	}
 	if (spmi_read(&keep_usbin.p, REG_RT_STATUS, &input, 1) != NULL || !(input & (1u << 4)) ||

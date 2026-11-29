@@ -11,16 +11,39 @@
  *   the list       of the drivers this kernel was built with: sysctl kern.hakios.drivers, and a line in the boot log,
  *                  so that a run says what was in it (hakios.drivers.h is made by tools/hakios-config.py kernel).
  */
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/startup.h>
 #include <libkern/libkern.h>
 #include <sys/sysctl.h>
+#include <kern/kalloc.h>
 #include <sys/systm.h>
 
 #include "hakios.drivers.h"
 
 /* kern.hakios: the node every driver of this port hangs its sysctls under (it was hakios.battery.c's) */
 SYSCTL_NODE(_kern, OID_AUTO, hakios, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "redwood phone bits");
+
+/* Read-only snapshot of the scheduler's per-thread counters. */
+extern size_t hakios_kthreads_text(char *buf, size_t size);
+
+static int
+kthreads_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const size_t size = 64 * 1024;
+	char *buf = kalloc_data(size, Z_WAITOK);
+	int error;
+
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	error = SYSCTL_OUT(req, buf, hakios_kthreads_text(buf, size) + 1);
+	kfree_data(buf, size);
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, kthreads, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, kthreads_sysctl,
+    "A", "kernel threads: id, context switches, CPU time in us, priority, name");
 
 static LCK_GRP_DECLARE(hakios_platform_lock_group, "hakios-platform");
 
@@ -65,3 +88,27 @@ hakios_platform_init(void)
 	printf("hakios-kernel: %d drivers built in (%s): %s\n", HAKIOS_DRIVERS_COUNT, HAKIOS_DRIVERS_CONFIG, hakios_drivers_string);
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hakios_platform_init);
+
+#if defined(NOS_ARM_ASM)
+extern size_t hakios_psci_probe_text(char *buf, size_t size);
+
+static int
+loader_diagnostics_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp)
+	size_t size = (size_t)arg2;
+	size_t (*describe)(char *, size_t) = arg1;
+	char *buf = kalloc_data(size, Z_WAITOK | Z_ZERO);
+	int error;
+
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	error = SYSCTL_OUT(req, buf, describe(buf, size) + 1);
+	kfree_data(buf, size);
+	return error;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, psci, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    hakios_psci_probe_text, 1024, loader_diagnostics_sysctl, "A", "PSCI firmware features");
+#endif

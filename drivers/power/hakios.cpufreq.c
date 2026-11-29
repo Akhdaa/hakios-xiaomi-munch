@@ -1,4 +1,10 @@
 /*
+ * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.cpufreq.c), APSL 2.0.
+ *
+ * screen_power=1  Coordinate the Munch CPU and DDR policies with display power.
+ * screen_off_mhz=1000  Maximum CPU frequency while the display is off (subject to the allowed rows).
+ * ddr_off=1024  Display-off MC0/SH0 vote after panel sleep. Zero skips the reduction.
+ *
  * The clock speed of the processor cores the kernel runs on, on the POCO X5 Pro (redwood).
  * Only with boot-arg cpufreq=1: the addresses are this phone's.
  *
@@ -20,6 +26,7 @@
  * kept at the top: the governor below (cpugov) moves each group between its lowest row and that limit with the load.
  */
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/thread.h>
 #include <kern/locks.h>
 #include <os/atomic_private.h>
@@ -27,10 +34,47 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/board_config.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <sys/hakios.version.h>
 #include <vm/vm_kern.h>
+#if defined(GENERIC_PSCI_SMP)
+/* osfmk/arm64/psci_smp.c (its header is not visible to BSD code) */
+extern void psci_idle_start(void);
+extern size_t psci_idle_text(char *buf, size_t size);
+
+SYSCTL_DECL(_kern_hakios);
+
+static int
+cpuidle_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const size_t size = 2048;
+	char *buf = kalloc_data(size, Z_WAITOK | Z_ZERO);
+	size_t length;
+	int error;
+
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	length = psci_idle_text(buf, size);
+	error = SYSCTL_OUT(req, buf, length + 1);
+	kfree_data(buf, size);
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpuidle, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, cpuidle_sysctl, "A", "PSCI CPU suspend counters");
+#endif
+
+bool hakios_cpufreq_thermal(uint32_t domain, int step, unsigned ceiling_pct, bool *lowered);
+void hakios_cpufreq_hot(bool hot);
+bool hakios_screen_power(bool on);
+void hakios_screen_ddr_off(void);
+void hakios_screen_note_ddr_vote(uint32_t vote);
+bool hakios_screen_restore_ddr(void);
+extern int hakios_munch_rpmh_ddr_vote_locked(uint32_t vote, bool *triggered) __attribute__((weak));
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
@@ -70,7 +114,9 @@ tell(const char *format, ...)
 #define EPSS_DOMAINS            3
 #define EPSS_FREQ_TABLE         0x100           /* a word per row: [31:30] clock source, [7:0] multiple of 19.2 MHz */
 #define EPSS_TABLE_ROWS         40
-#define EPSS_PERF_STATE         0x320           /* the row that is wanted */
+#define EPSS_PERF_STATE         0x320           /* requested row, optionally a word per core */
+#define EPSS_DOMAIN_STATE       0x020           /* effective frequency in XO steps */
+#define EPSS_DCVS_CTRL          0x0b0           /* bit 0: per-core vote words */
 #define XO_KHZ                  19200
 #define ALTERNATE_KHZ           300000          /* source 0: a fixed 300 MHz */
 
@@ -101,41 +147,34 @@ domain_of(uint32_t phys_id)
 static uint32_t domain_cap_khz[EPSS_DOMAINS];
 #define PRIME_HOT_KHZ           2400000         /* the most the prime core runs at while the phone is hot */
 #define PRIME_DOMAIN            2
-static vm_offset_t prime_base;
-static uint32_t prime_row, prime_hot_row, prime_khz, prime_hot_khz;
+static uint32_t prime_hot_row;
+static bool prime_hot;
 
-/*
- * The governor (boot-arg cpugov; on by default on munch, cpugov=0 keeps every group at its top row as
- * before), made to do what the E404 kernel's configuration does on this phone (schedutil, the device
- * tree's qcom,cpufreq-table-N, no effcpu, no input boost):
- *
- *   the rows     only those whose frequency is in the device tree's qcom,cpufreq-table-N for the group
- *                (qcom-cpufreq-hw.c invalidates the others): small 883.2 to 1804.8 MHz, big 825.6 to 2419.2,
- *                prime 844.8 to 3187.2 -- under the cap (cpufreq_prime_mhz=, 2800) and the prime core's hot
- *                row while hakios_thermal.c finds the phone hot
- *   the load     each core's busy share every GOV_EVERY_MS, made frequency-invariant (times the row's speed
- *                over the group's top speed, as the scheduler's capacity is); per group the busiest core's,
- *                kept as PELT keeps a utilisation: an average that halves in GOV_HALF_LIFE_MS, but never below
- *                what was just seen (util_est: up at once, down at PELT's pace)
- *   the speed    schedutil's get_next_freq(): 1.25 x the top speed x the utilisation, the lowest allowed row at
- *                or above it; every look may change it (E404's rate_limit_us is 2000, under one look)
- */
 #define GOV_EVERY_MS            10
-#define GOV_HALF_LIFE_MS        32
 #define GOV_DECAY_256           206             /* 256 x 0.5^(10/32) */
-#define GOV_HEADROOM            125             /* percent */
+#define GOV_HEADROOM            125
 #define GOV_NOTE_SECONDS        30
-static bool gov_on;
+
+/* Explicit cpugov=1 uses the burst and input policy from xiongnemo/hakios-alioth. */
+#define GOV_ALIOTH_MS           20
+#define GOV_ALIOTH_FULL         90
+#define GOV_ALIOTH_DOWN         80
+#define GOV_ALIOTH_TOUCH        500
+#define GOV_ALIOTH_NOTE_SECONDS 60
+
+static bool gov_on, gov_input_policy;
 static vm_offset_t gov_base[EPSS_DOMAINS];
-static uint32_t gov_khz[EPSS_DOMAINS][EPSS_TABLE_ROWS], gov_now[EPSS_DOMAINS], gov_cores[EPSS_DOMAINS], gov_top_khz[EPSS_DOMAINS];
+static uint32_t gov_khz[EPSS_DOMAINS][EPSS_TABLE_ROWS], gov_top_khz[EPSS_DOMAINS];
+static uint32_t gov_top[EPSS_DOMAINS], gov_bottom[EPSS_DOMAINS], gov_now[EPSS_DOMAINS], gov_want[EPSS_DOMAINS];
+static uint32_t gov_thermal_cap[EPSS_DOMAINS], gov_vote_words[EPSS_DOMAINS];
 static bool gov_allowed[EPSS_DOMAINS][EPSS_TABLE_ROWS];
-static volatile uint32_t gov_cap[EPSS_DOMAINS];        /* the highest row allowed */
-/*
- * While the panel sleeps (the screen blanked: hakios_cpufreq_screen()), no group above these, as the POCO F4 port of
- * danya2271/ios-munch caps them (devices/poco-f4/POWER-MANAGEMENT.md): what runs then is background work.
- */
 static const uint32_t gov_screen_off_khz[EPSS_DOMAINS] = { 1171200, 1382400, 1401600 };
-static volatile bool gov_screen_off;
+static const uint32_t epss_group_cores[EPSS_DOMAINS] = { 4, 3, 1 };
+static bool gov_screen_off;
+static bool screen_policy_active, screen_policy_off;
+static uint32_t screen_off_khz;
+static LCK_GRP_DECLARE(cpufreq_lock_grp, "hakios.cpufreq");
+static LCK_SPIN_DECLARE(cpufreq_lock, &cpufreq_lock_grp);
 
 /* munch's dt cpufreq-hw node: qcom,cpufreq-table-0..2 (kHz), the frequencies E404 lets each group run at */
 static const uint32_t munch_table0[] = { 883200, 979200, 1075200, 1171200, 1248000, 1344000, 1420800, 1516800, 1612800,
@@ -163,56 +202,168 @@ gov_in_table(uint32_t domain, uint32_t khz)
 	return false;
 }
 
+/*
+ * EPSS shares the register layout with alioth. Per-core DCVS votes are applied to every word
+ * because the hardware takes their maximum. Keep Munch's device-tree rows and safety caps.
+ */
+static void
+epss_write(uint32_t domain, uint32_t row)
+{
+	for (uint32_t core = 0; core < gov_vote_words[domain]; core++) {
+		*(volatile uint32_t *)(gov_base[domain] + EPSS_PERF_STATE + 4 * core) = row;
+	}
+}
+
+static uint32_t
+epss_now_khz(vm_offset_t base)
+{
+	return XO_KHZ * (*(volatile uint32_t *)(base + EPSS_DOMAIN_STATE) & 0xff);
+}
+
+/* Highest permitted row at or under a frequency ceiling. */
+static uint32_t
+gov_ceiling_row(uint32_t domain, uint32_t row, uint32_t ceiling_khz)
+{
+	while (row > gov_bottom[domain] && (!gov_allowed[domain][row] || gov_khz[domain][row] > ceiling_khz)) {
+		row--;
+	}
+	return row;
+}
+
+/* Lowest permitted row that can meet a load estimate. */
+static uint32_t
+gov_target_row(uint32_t domain, uint64_t need_khz)
+{
+	for (uint32_t row = gov_bottom[domain]; row < gov_top[domain]; row++) {
+		if (gov_allowed[domain][row] && gov_khz[domain][row] >= need_khz) {
+			return row;
+		}
+	}
+	return gov_top[domain];
+}
+
 static void
 raise_domain(uint32_t domain, uint32_t cores)
 {
-	uint32_t top = 0, top_khz = 0, was;
-	vm_offset_t base;
+	uint32_t was, raw_top = 0, highest = 0, hwtop = 0, first = EPSS_TABLE_ROWS, last = 0;
+	vm_offset_t base = ml_io_map(EPSS_PHYS + domain * EPSS_DOMAIN_SIZE, EPSS_DOMAIN_SIZE);
 
-	base = ml_io_map(EPSS_PHYS + domain * EPSS_DOMAIN_SIZE, EPSS_DOMAIN_SIZE);
+	if (base == 0) {
+		tell("cpufreq: group %u could not be mapped\n", domain);
+		return;
+	}
 	for (uint32_t row = 0; row < EPSS_TABLE_ROWS; row++) {
 		uint32_t entry = *(volatile uint32_t *)(base + EPSS_FREQ_TABLE + 4 * row);
 		uint32_t khz = (entry >> 30) ? XO_KHZ * (entry & 0xff) : ALTERNATE_KHZ;
 
-		if (row > 0 && khz <= top_khz) {
-			break;                  /* the table ends by repeating its last row */
+		if (row > 0 && khz <= raw_top) {
+			break;
 		}
-		gov_top_khz[domain] = khz;      /* (the group's top speed, cap or not: the scale of its utilisation) */
-		if (row > 0 && domain_cap_khz[domain] != 0 && khz > domain_cap_khz[domain]) {
-			break;                  /* (the rows go up: the ones after this are faster still) */
-		}
-		top = row;
-		top_khz = khz;
+		raw_top = khz;
 		gov_khz[domain][row] = khz;
-		gov_allowed[domain][row] = gov_in_table(domain, khz);
-		if (domain == PRIME_DOMAIN && khz <= PRIME_HOT_KHZ) {
-			prime_hot_row = row;
-			prime_hot_khz = khz;
+		if ((domain_cap_khz[domain] != 0 && khz > domain_cap_khz[domain]) || !gov_in_table(domain, khz)) {
+			continue;
+		}
+		gov_allowed[domain][row] = true;
+		first = MIN(first, row);
+		last = row;
+	}
+	if (first == EPSS_TABLE_ROWS) {
+		tell("cpufreq: group %u has no usable table rows below its cap\n", domain);
+		return;
+	}
+	highest = gov_khz[domain][last];
+	gov_bottom[domain] = first;
+	gov_top_khz[domain] = raw_top;
+	gov_vote_words[domain] = hakios_soc_is("sm8250") &&
+	    (*(volatile uint32_t *)(base + EPSS_DCVS_CTRL) & 1) ? epss_group_cores[domain] : 1;
+	was = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
+
+	lck_spin_lock(&cpufreq_lock);
+	gov_base[domain] = base;
+	gov_top[domain] = gov_thermal_cap[domain] = gov_now[domain] = gov_want[domain] = last;
+	epss_write(domain, last);
+	if (domain == PRIME_DOMAIN) {
+		prime_hot_row = gov_ceiling_row(domain, last, PRIME_HOT_KHZ);
+		if (prime_hot) {
+			epss_write(domain, prime_hot_row);
+			gov_now[domain] = prime_hot_row;
 		}
 	}
-	if (domain == PRIME_DOMAIN) {
-		prime_base = base;
-		prime_row = top;
-		prime_khz = top_khz;
-	}
-	gov_base[domain] = base;
-	gov_cores[domain] = cores;
-	gov_cap[domain] = top;
-	gov_now[domain] = top;
-	was = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
-	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
+	lck_spin_unlock(&cpufreq_lock);
+
 	delay_for_interval(20, NSEC_PER_MSEC);
-	tell("cpufreq: group %u (%u of our cores): row %u -> %u of the frequency table, %u MHz%s\n", domain, cores, was, top,
-	    top_khz / 1000, domain_cap_khz[domain] != 0 ? " (limited)" : "");
+	uint32_t hardware = epss_now_khz(base);
+	tell("cpufreq: group %u (%u of our cores): row %u -> %u, %u MHz (%u MHz reported), %u vote words\n",
+	    domain, cores, was, last, highest / 1000, hardware / 1000, gov_vote_words[domain]);
+	if (hakios_soc_is("sm8250") &&
+	    PE_parse_boot_argn("cpufreq_hwtop", &hwtop, sizeof(hwtop)) && hwtop != 0 && hardware != 0 && hardware < highest) {
+		uint32_t top = gov_ceiling_row(domain, last, hardware);
+
+		lck_spin_lock(&cpufreq_lock);
+		/* Preserve any thermal reduction already applied while reading the hardware. */
+		gov_top[domain] = gov_want[domain] = top;
+		gov_thermal_cap[domain] = MIN(gov_thermal_cap[domain], top);
+		if (gov_now[domain] > top) {
+			epss_write(domain, top);
+			gov_now[domain] = top;
+		}
+		lck_spin_unlock(&cpufreq_lock);
+		tell("cpufreq: group %u limited to row %u (%u MHz) by cpufreq_hwtop\n",
+		    domain, top, gov_khz[domain][top] / 1000);
+	}
 }
 
-static void
-gov_set(uint32_t domain, uint32_t row)
+static uint32_t
+gov_apply_locked(uint32_t domain)
 {
-	if (row != gov_now[domain]) {
-		gov_now[domain] = row;
-		*(volatile uint32_t *)(gov_base[domain] + EPSS_PERF_STATE) = row;
+	uint32_t cap = gov_thermal_cap[domain];
+
+	if (domain == PRIME_DOMAIN && prime_hot) {
+		cap = MIN(cap, prime_hot_row);
 	}
+	if (screen_policy_off) {
+		cap = gov_ceiling_row(domain, cap, screen_off_khz);
+	} else if (!screen_policy_active && gov_on && gov_screen_off) {
+		cap = gov_ceiling_row(domain, cap, gov_screen_off_khz[domain]);
+	}
+	uint32_t run = MIN(gov_want[domain], cap);
+	if (run != gov_now[domain]) {
+		epss_write(domain, run);
+		gov_now[domain] = run;
+	}
+	return run;
+}
+
+/* Step through allowed rows and keep the stricter of the current and requested thermal ceilings. */
+bool
+hakios_cpufreq_thermal(uint32_t domain, int step, unsigned ceiling_pct, bool *lowered)
+{
+	*lowered = false;
+	lck_spin_lock(&cpufreq_lock);
+	if (gov_base[domain] == 0) {
+		lck_spin_unlock(&cpufreq_lock);
+		return false;
+	}
+	uint32_t before = gov_thermal_cap[domain], row = before;
+
+	while (step < 0 && row > gov_bottom[domain]) {
+		row = gov_ceiling_row(domain, row - 1, UINT32_MAX);
+		step++;
+	}
+	if (step > 0 && row < gov_top[domain]) {
+		row = gov_target_row(domain, gov_khz[domain][row] + 1);
+	}
+	uint32_t ceiling = gov_khz[domain][gov_top[domain]] * ceiling_pct / 100;
+
+	row = gov_ceiling_row(domain, row, ceiling);
+	bool limited = row < gov_top[domain];
+
+	*lowered = row < before;
+	gov_thermal_cap[domain] = row;
+	gov_apply_locked(domain);
+	lck_spin_unlock(&cpufreq_lock);
+	return limited;
 }
 
 static void
@@ -220,106 +371,138 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	static const char *const names[EPSS_DOMAINS] = { "small", "big", "prime" };
-	uint64_t idle_before[MAX_CPUS] = { 0 }, then, last_note, note_every, khz_sum[EPSS_DOMAINS] = { 0 }, samples = 0;
-	uint32_t changes = 0, at_top[EPSS_DOMAINS] = { 0 }, util[EPSS_DOMAINS] = { 0 };      /* utilisation in 1/1024 of the top */
+	uint64_t idle_before[MAX_CPUS] = { 0 }, then, last_note, note_every, touch_window, down_window;
+	uint64_t khz_time[EPSS_DOMAINS] = { 0 }, top_time[EPSS_DOMAINS] = { 0 }, bottom_time[EPSS_DOMAINS] = { 0 };
+	uint64_t down_since[EPSS_DOMAINS] = { 0 }, window_time = 0;
+	uint32_t changes = 0, util[EPSS_DOMAINS] = { 0 }, lower_max[EPSS_DOMAINS] = { 0 };
+	unsigned period = gov_input_policy ? GOV_ALIOTH_MS : GOV_EVERY_MS;
+	unsigned report_seconds = gov_input_policy ? GOV_ALIOTH_NOTE_SECONDS : GOV_NOTE_SECONDS;
 
-	nanoseconds_to_absolutetime((uint64_t)GOV_NOTE_SECONDS * NSEC_PER_SEC, &note_every);
+	nanoseconds_to_absolutetime((uint64_t)report_seconds * NSEC_PER_SEC, &note_every);
+	nanoseconds_to_absolutetime(GOV_ALIOTH_TOUCH * NSEC_PER_MSEC, &touch_window);
+	nanoseconds_to_absolutetime(GOV_ALIOTH_DOWN * NSEC_PER_MSEC, &down_window);
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
 		(void)ml_cpu_idle_time((int)i, &idle_before[i]);
 	}
 	then = last_note = mach_absolute_time();
-	tell("cpugov: schedutil as E404 has it: every %u ms, the device tree's cpufreq tables, 1.25 x the utilisation (half-life "
-	    "%u ms); cpugov=0: always the top row\n", GOV_EVERY_MS, GOV_HALF_LIFE_MS);
+	tell("cpugov: sampling every %u ms, input boost %s\n", period, gov_input_policy ? "enabled" : "off");
 	for (;;) {
-		uint32_t seen[EPSS_DOMAINS] = { 0 };
-		uint64_t now;
+		uint32_t busy_pct[EPSS_DOMAINS] = { 0 };
+		uint64_t now, span, input_at;
+		bool boost;
 
-		delay_for_interval(GOV_EVERY_MS, NSEC_PER_MSEC);
+		delay_for_interval(period, NSEC_PER_MSEC);
 		now = mach_absolute_time();
+		span = now - then;
+		if (span == 0) {
+			continue;
+		}
 		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
-			uint64_t idle = 0, busy;
-			uint32_t d = domain_of(topology->cpus[i].phys_id), invariant;
+			uint64_t idle, busy;
+			uint32_t d = domain_of(topology->cpus[i].phys_id);
 
-			if (now <= then || !ml_cpu_idle_time((int)i, &idle) || gov_top_khz[d] == 0) {
+			if (!ml_cpu_idle_time((int)i, &idle)) {
 				continue;
 			}
-			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
+			busy = span > idle - idle_before[i] ? span - (idle - idle_before[i]) : 0;
 			idle_before[i] = idle;
-			invariant = (uint32_t)(1024 * busy / (now - then) * gov_khz[d][gov_now[d]] / gov_top_khz[d]);
-			seen[d] = invariant > seen[d] ? invariant : seen[d];
+			/* Keep Munch's 1/1024 load precision for the legacy policy. */
+			busy_pct[d] = MAX(busy_pct[d], (uint32_t)(1024 * busy / span));
 		}
-		then = now;
+		input_at = gov_input_policy ? hakios_input_last_activity() : 0;
+		boost = input_at != 0 && now >= input_at && now - input_at < touch_window;
+		lck_spin_lock(&cpufreq_lock);
 		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
-			uint32_t cap = gov_cap[d], want = 0, before = gov_now[d];
+			if (gov_base[d] == 0) {
+				continue;
+			}
+			uint32_t running = gov_now[d], want;
 			uint64_t need;
 
-			if (gov_cores[d] == 0 || gov_base[d] == 0) {
-				continue;
+			khz_time[d] += (uint64_t)gov_khz[d][running] * span;
+			top_time[d] += running == gov_top[d] ? span : 0;
+			bottom_time[d] += running == gov_bottom[d] ? span : 0;
+			if (gov_input_policy) {
+				if (busy_pct[d] * 100 >= GOV_ALIOTH_FULL * 1024 || (boost && d != 0)) {
+					want = gov_top[d];
+				} else {
+					need = (uint64_t)gov_khz[d][running] * busy_pct[d] * GOV_HEADROOM / 100 / 1024;
+					want = gov_target_row(d, need);
+				}
+				if (want < gov_want[d]) {
+					if (down_since[d] == 0) {
+						down_since[d] = then;
+						lower_max[d] = want;
+					}
+					lower_max[d] = MAX(lower_max[d], want);
+					if (now - down_since[d] < down_window) {
+						continue;
+					}
+					want = lower_max[d];
+				}
+				down_since[d] = 0;
+			} else {
+				uint32_t seen = busy_pct[d] * gov_khz[d][running] / gov_top_khz[d];
+
+				util[d] = (util[d] * GOV_DECAY_256 + seen * (256 - GOV_DECAY_256)) / 256;
+				util[d] = MAX(util[d], seen);
+				need = (uint64_t)gov_top_khz[d] * util[d] * GOV_HEADROOM / 100 / 1024;
+				want = gov_target_row(d, need);
 			}
-			while (gov_screen_off && cap > 0 && gov_khz[d][cap] > gov_screen_off_khz[d]) {
-				cap--;
-			}
-			util[d] = (util[d] * GOV_DECAY_256 + seen[d] * (256 - GOV_DECAY_256)) / 256;
-			util[d] = seen[d] > util[d] ? seen[d] : util[d];
-			need = (uint64_t)gov_top_khz[d] * util[d] * GOV_HEADROOM / 100 / 1024;
-			/* the lowest allowed row at or above it; the highest allowed one under the cap if none is */
-			for (want = 0; want < cap && !(gov_allowed[d][want] && gov_khz[d][want] >= need); want++) {
-			}
-			while (want > 0 && !gov_allowed[d][want]) {
-				want--;
-			}
-			gov_set(d, want);
-			changes += gov_now[d] != before;
-			khz_sum[d] += gov_khz[d][gov_now[d]];
-			at_top[d] += gov_now[d] == cap;
+			gov_want[d] = want;
+			gov_apply_locked(d);
+			changes += gov_now[d] != running;
 		}
-		samples++;
-		if (now - last_note >= note_every && samples != 0) {
-			char line[200];
-			int at = snprintf(line, sizeof(line), "cpugov: the last %u s on average:", GOV_NOTE_SECONDS);
+		lck_spin_unlock(&cpufreq_lock);
+
+		then = now;
+		window_time += span;
+		if (now - last_note >= note_every) {
+			char line[280];
+			size_t at = snprintf(line, sizeof(line), "cpugov: over %u s:", report_seconds);
 
 			for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
-				if (gov_cores[d] != 0 && at < (int)sizeof(line) - 40) {
-					at += snprintf(line + at, sizeof(line) - at, " %s %llu MHz (%llu %% at the top),", names[d],
-					    khz_sum[d] / samples / 1000, 100ull * at_top[d] / samples);
+				if (gov_base[d] != 0 && at < sizeof(line) - 86) {
+					at += snprintf(line + at, sizeof(line) - at, " %s %llu MHz avg, %llu%% top, %llu%% bottom, %u MHz now;",
+					    names[d], khz_time[d] / window_time / 1000, 100 * top_time[d] / window_time,
+					    100 * bottom_time[d] / window_time, epss_now_khz(gov_base[d]) / 1000);
 				}
-				khz_sum[d] = 0;
-				at_top[d] = 0;
 			}
 			tell("%s %u changes\n", line, changes);
-			samples = 0;
+			bzero(khz_time, sizeof(khz_time));
+			bzero(top_time, sizeof(top_time));
+			bzero(bottom_time, sizeof(bottom_time));
+			window_time = 0;
 			changes = 0;
 			last_note = now;
 		}
 	}
 }
 
-/* From the panel's driver (devices/munch/drivers/display/hakios.munch_panel.c): the screen is blanked, or back. */
+/* From the panel's driver (devices/munch/drivers/display/munch_dsi.c): the screen is blanked, or back. */
 void
 hakios_cpufreq_screen(bool off)
 {
-	if (gov_on && gov_screen_off != off) {
-		gov_screen_off = off;
-		tell("cpugov: the screen is %s: %s\n", off ? "off" : "on", off ? "no group above 1171/1382/1401 MHz" : "the caps lifted");
+	lck_spin_lock(&cpufreq_lock);
+	gov_screen_off = off;
+	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+		if (gov_base[d] != 0) {
+			gov_apply_locked(d);
+		}
 	}
+	lck_spin_unlock(&cpufreq_lock);
 }
 
-/* From bsd/dev/hakios_thermal.c: the prime core down to where it is cool, or back up. */
+/* Keep the existing emergency prime ceiling alongside the per-group governor caps. */
 void
 hakios_cpufreq_hot(bool hot)
 {
-	if (prime_base == 0 || prime_hot_row >= prime_row) {
-		return;
+	lck_spin_lock(&cpufreq_lock);
+	prime_hot = hot;
+	if (gov_base[PRIME_DOMAIN] != 0) {
+		gov_apply_locked(PRIME_DOMAIN);
 	}
-	if (gov_on) {
-		/* (the governor keeps to it from its next look on, at most GOV_EVERY_MS from now) */
-		gov_cap[PRIME_DOMAIN] = hot ? prime_hot_row : prime_row;
-		tell("cpufreq: the prime core at most %u MHz (row %u)\n", (hot ? prime_hot_khz : prime_khz) / 1000,
-		    hot ? prime_hot_row : prime_row);
-		return;
-	}
-	*(volatile uint32_t *)(prime_base + EPSS_PERF_STATE) = hot ? prime_hot_row : prime_row;
-	tell("cpufreq: the prime core at %u MHz (row %u)\n", (hot ? prime_hot_khz : prime_khz) / 1000, hot ? prime_hot_row : prime_row);
+	lck_spin_unlock(&cpufreq_lock);
 }
 
 /*
@@ -648,6 +831,9 @@ ddr_slots(void)
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
 static bool ddr_voted;
+static uint32_t ddr_on_vote;
+/* A timed-out low vote may have reached RPMh. Restore the on vote before waking either way. */
+static bool ddr_restore_needed, ddr_off_confirmed;
 
 static uint32_t
 cmd_db_address(const char *name)
@@ -743,7 +929,16 @@ ddr_raise(void)
 		return;
 	}
 	ddr_rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
+	if (ddr_rsc == 0) {
+		tell("ddr: could not map the command slots\n");
+		return;
+	}
+	lck_mtx_lock(&hakios_rsc_lock);
 	ddr_voted = ddr_vote(vote);
+	if (ddr_voted) {
+		ddr_on_vote = vote;
+	}
+	lck_mtx_unlock(&hakios_rsc_lock);
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0, ddr_voted ? "" : ": FAILED");
 }
 
@@ -835,6 +1030,103 @@ hakios_ddr_quiesce(void)
 	tell("ddr: memory bandwidth vote %u for the loader: %s\n", rest, done ? "done" : "FAILED");
 }
 
+/* The MDP startup can establish the on vote even when ddr=2 was not requested. */
+void
+hakios_screen_note_ddr_vote(uint32_t vote)
+{
+	if (vote == 0 || vote > 0x3fff) {
+		return;
+	}
+	lck_mtx_lock(&hakios_rsc_lock);
+	ddr_on_vote = vote;
+	lck_mtx_unlock(&hakios_rsc_lock);
+}
+
+/* Also called by the panel's loader-return path, which bypasses the framebuffer. */
+bool
+hakios_screen_restore_ddr(void)
+{
+	uint32_t vote = 0;
+	int error = 0;
+
+	if (!__atomic_load_n(&ddr_restore_needed, __ATOMIC_ACQUIRE)) {
+		return true;
+	}
+	lck_mtx_lock(&hakios_rsc_lock);
+	if (__atomic_load_n(&ddr_restore_needed, __ATOMIC_RELAXED)) {
+		vote = ddr_on_vote;
+		error = hakios_munch_rpmh_ddr_vote_locked(vote, NULL);
+		if (error == 0) {
+			ddr_off_confirmed = false;
+			__atomic_store_n(&ddr_restore_needed, false, __ATOMIC_RELEASE);
+		}
+	}
+	lck_mtx_unlock(&hakios_rsc_lock);
+	if (vote != 0) {
+		tell("power: display wake DDR vote %u (error %d)\n", vote, error);
+	}
+	return error == 0;
+}
+
+/* Called with the panel lock held after successful sleep. */
+void
+hakios_screen_ddr_off(void)
+{
+	uint32_t off_vote = DDR_REST;
+	int error;
+
+	PE_parse_boot_argn("ddr_off", &off_vote, sizeof(off_vote));
+	if (off_vote == 0 || hakios_munch_rpmh_ddr_vote_locked == NULL) {
+		return;
+	}
+	lck_mtx_lock(&hakios_rsc_lock);
+	if (off_vote >= ddr_on_vote || ddr_off_confirmed) {
+		lck_mtx_unlock(&hakios_rsc_lock);
+		return;
+	}
+	bool triggered;
+
+	error = hakios_munch_rpmh_ddr_vote_locked(off_vote, &triggered);
+	if (triggered) {
+		__atomic_store_n(&ddr_restore_needed, true, __ATOMIC_RELEASE);
+	}
+	ddr_off_confirmed = error == 0;
+	lck_mtx_unlock(&hakios_rsc_lock);
+	tell("power: display off DDR vote %u (error %d)\n", off_vote, error);
+}
+
+/* Called with the framebuffer's display-power lock held. */
+bool
+hakios_screen_power(bool on)
+{
+	uint32_t mhz = 1000;
+	int rows[EPSS_DOMAINS] = { -1, -1, -1 };
+	uint32_t khz[EPSS_DOMAINS] = { 0 };
+	bool changed;
+
+	if (on && !hakios_screen_restore_ddr()) {
+		return false;
+	}
+	PE_parse_boot_argn("screen_off_mhz", &mhz, sizeof(mhz));
+	lck_spin_lock(&cpufreq_lock);
+	changed = screen_policy_off != !on;
+	screen_policy_active = true;
+	screen_policy_off = !on;
+	screen_off_khz = MIN(mhz, UINT32_MAX / 1000) * 1000;
+	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+		if (gov_base[d] != 0) {
+			rows[d] = (int)gov_apply_locked(d);
+			khz[d] = gov_khz[d][rows[d]];
+		}
+	}
+	lck_spin_unlock(&cpufreq_lock);
+	if (changed) {
+		tell("power: display %s, CPU rows %d %d %d (%u %u %u MHz)\n", on ? "on" : "off",
+		    rows[0], rows[1], rows[2], khz[0] / 1000, khz[1] / 1000, khz[2] / 1000);
+	}
+	return true;
+}
+
 void
 hakios_cpufreq_init(void)
 {
@@ -846,8 +1138,12 @@ hakios_cpufreq_init(void)
 	if (hakios_soc_is("sm8250")) {
 		uint32_t prime_mhz = 2800;
 
+#if defined(GENERIC_PSCI_SMP)
+		psci_idle_start();
+#endif
+
 		PE_parse_boot_argn("cpufreq_prime_mhz", &prime_mhz, sizeof(prime_mhz));
-		domain_cap_khz[2] = prime_mhz * 1000;
+		domain_cap_khz[PRIME_DOMAIN] = MIN(prime_mhz, UINT32_MAX / 1000) * 1000;
 		enabled = 0;                            /* (no memory bandwidth vote unless ddr=2) */
 	} else if (!hakios_soc_is("sc7280")) {
 		return;                                 /* another device's clocks are elsewhere */
@@ -885,12 +1181,19 @@ hakios_cpufreq_init(void)
 		uint32_t gov = hakios_soc_is("sm8250") ? 1 : 0;
 		thread_t thread;
 
-		PE_parse_boot_argn("cpugov", &gov, sizeof(gov));
+		bool explicit = PE_parse_boot_argn("cpugov", &gov, sizeof(gov));
+
+		gov_input_policy = explicit && gov != 0 && hakios_soc_is("sm8250");
+		lck_spin_lock(&cpufreq_lock);
 		gov_on = gov != 0;
-		if (gov_on && kernel_thread_start(gov_thread, NULL, &thread) == KERN_SUCCESS) {
+		lck_spin_unlock(&cpufreq_lock);
+		if (gov != 0 && kernel_thread_start(gov_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "cpufreq:gov_thread");
 			thread_deallocate(thread);
 		} else {
+			lck_spin_lock(&cpufreq_lock);
 			gov_on = false;
+			lck_spin_unlock(&cpufreq_lock);
 		}
 	}
 	/* membench has its own variable: when the boot-arg is absent, the cpufreq value (2 means on) must not start the benchmark */

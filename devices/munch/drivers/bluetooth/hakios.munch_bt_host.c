@@ -2,7 +2,9 @@
  * iOS 16.5's bluetoothd reaches the controller through a kernel control
  * and a Skywalk H4BC channel. The control ABI also works on the MTK port.
  */
+#include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <miscfs/devfs/devfs.h>
 #include <sys/conf.h>
@@ -26,13 +28,16 @@ extern bool munch_btsk_uuid(uuid_t out);
 extern bool munch_bt_publish(const uint8_t *address);
 bool munch_bt_host_start(const uint8_t *address);
 bool munch_bt_queue_tx(const uint8_t *bytes, unsigned length);
-unsigned munch_bt_read_tx(uint8_t *bytes);
+unsigned munch_bt_read_tx(uint8_t *bytes, bool consume);
+void munch_bt_wake_tx(void);
+wait_result_t munch_bt_wait_for_tx(uint32_t idle_ms);
 unsigned munch_bt_h4_length(const uint8_t *bytes, unsigned have);
 
 static LCK_GRP_DECLARE(bt_host_group, "munch-bt-host");
 static LCK_MTX_DECLARE(bt_tx_lock, &bt_host_group);
 static uint8_t tx_queue[8192];
 static unsigned tx_count;
+static bool worker_waiting;
 static kern_ctl_ref control;
 static bool host_ready, control_connected;
 
@@ -66,6 +71,38 @@ munch_bt_h4_length(const uint8_t *bytes, unsigned have)
 	return payload <= H4_FRAME_MAX - start ? start + payload : H4_INVALID;
 }
 
+/* Arm the worker's wait while holding the same lock as both TX producers. */
+wait_result_t
+munch_bt_wait_for_tx(uint32_t idle_ms)
+{
+	wait_result_t result = THREAD_NOT_WAITING;
+
+	lck_mtx_lock(&bt_tx_lock);
+	if (tx_count == 0) {
+		result = assert_wait_timeout((event_t)&tx_count, THREAD_UNINT, idle_ms, NSEC_PER_MSEC);
+		worker_waiting = result == THREAD_WAITING;
+	}
+	lck_mtx_unlock(&bt_tx_lock);
+	return result;
+}
+
+static void
+wake_worker_locked(void)
+{
+	if (worker_waiting) {
+		worker_waiting = false;
+		thread_wakeup((event_t)&tx_count);
+	}
+}
+
+void
+munch_bt_wake_tx(void)
+{
+	lck_mtx_lock(&bt_tx_lock);
+	wake_worker_locked();
+	lck_mtx_unlock(&bt_tx_lock);
+}
+
 bool
 munch_bt_queue_tx(const uint8_t *bytes, unsigned length)
 {
@@ -74,17 +111,19 @@ munch_bt_queue_tx(const uint8_t *bytes, unsigned length)
 	if (queued) {
 		memcpy(tx_queue + tx_count, bytes, length);
 		tx_count += length;
+		wake_worker_locked();
 	}
 	lck_mtx_unlock(&bt_tx_lock);
 	return queued;
 }
 
 unsigned
-munch_bt_read_tx(uint8_t *bytes)
+munch_bt_read_tx(uint8_t *bytes, bool consume)
 {
 	unsigned skipped = 0, length;
 
 	lck_mtx_lock(&bt_tx_lock);
+	worker_waiting = false;
 	do {
 		length = munch_bt_h4_length(tx_queue + skipped, tx_count - skipped);
 		if (length != H4_INVALID) {
@@ -95,9 +134,14 @@ munch_bt_read_tx(uint8_t *bytes)
 	if (length == H4_INVALID || length > tx_count - skipped) {
 		length = 0;
 	}
-	memcpy(bytes, tx_queue + skipped, length);
-	tx_count -= skipped + length;
-	memmove(tx_queue, tx_queue + skipped + length, tx_count);
+	/* While waiting for a wake ACK, leave the frame queued so a
+	 * disconnect can still discard the old client's commands. */
+	if (consume) {
+		memcpy(bytes, tx_queue + skipped, length);
+		skipped += length;
+	}
+	tx_count -= skipped;
+	memmove(tx_queue, tx_queue + skipped, tx_count);
 	lck_mtx_unlock(&bt_tx_lock);
 	return length;
 }
@@ -114,6 +158,9 @@ control_connect(__unused kern_ctl_ref ctl, __unused struct sockaddr_ctl *addr, _
 	lck_mtx_lock(&bt_tx_lock);
 	bool already = control_connected;
 	control_connected = true;
+	if (!already) {
+		wake_worker_locked();
+	}
 	lck_mtx_unlock(&bt_tx_lock);
 	if (already) {
 		return EBUSY;
@@ -128,6 +175,7 @@ control_disconnect(__unused kern_ctl_ref ctl, __unused uint32_t unit, __unused v
 	lck_mtx_lock(&bt_tx_lock);
 	control_connected = false;
 	tx_count = 0;
+	wake_worker_locked();
 	lck_mtx_unlock(&bt_tx_lock);
 	return 0;
 }
@@ -143,6 +191,7 @@ control_send(__unused kern_ctl_ref ctl, __unused uint32_t unit, __unused void *c
 		result = mbuf_copydata(packet, 0, length, tx_queue + tx_count);
 		if (result == 0) {
 			tx_count += (unsigned)length;
+			wake_worker_locked();
 		}
 	}
 	lck_mtx_unlock(&bt_tx_lock);

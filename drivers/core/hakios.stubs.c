@@ -31,6 +31,8 @@ void hakios_ddr_quiesce(void);
 void hakios_ufs_quiesce(void);
 void hakios_var_save_on_return(void);
 void hakios_mic_quiesce(void);
+bool hakios_battery_fresh_temperature(int *tenths);
+bool hakios_cpufreq_thermal(uint32_t domain, int step, unsigned ceiling_pct, bool *lowered);
 void HakiosWLANStart(const char *interface, const uint8_t *address);
 
 #ifndef HAKIOS_VIRTIO_INPUT
@@ -61,6 +63,7 @@ bool hakios_virtio_blk_dev(__unused dev_t dev) { return false; }
 #ifndef HAKIOS_BATTERY
 void hakios_battery_init(void) {}
 int hakios_battery_temperature(void) { return -273; }      /* "not known", as the driver says before its first reading */
+bool hakios_battery_fresh_temperature(__unused int *tenths) { return false; }
 void hakios_battery_report(__unused const struct hakios_battery_state *state) {}
 #endif
 
@@ -72,7 +75,7 @@ bool hakios_munch_amp_start(void) { return false; }
 bool hakios_munch_amp_volume(__unused uint32_t below, __unused uint32_t step_ms) { return false; }
 bool hakios_munch_amp_healthy(void) { return false; }
 void hakios_munch_amp_scale(__unused int16_t *frames, __unused uint32_t count) {}
-void hakios_munch_amp_stop(void) {}
+bool hakios_munch_amp_stop(void) { return true; }
 void hakios_munch_amp_quiesce(void) {}
 #endif
 
@@ -89,12 +92,18 @@ int hakios_munch_qrtr_send(__unused const void *data, __unused uint32_t length) 
 #ifndef HAKIOS_BUTTONS
 bool hakios_munch_charger(__unused uint8_t *input_status, __unused uint8_t *port_kind, __unused uint8_t *charger_state) { return false; }
 void hakios_munch_charger_look(void) {}
-void hakios_munch_charger_keep(void) {}
+void hakios_munch_charger_keep(__unused bool keep_current, __unused bool limit, __unused bool hold) {}
 #endif
 
 #ifndef HAKIOS_CPUFREQ
 void hakios_cpufreq_init(void) {}
 void hakios_cpufreq_hot(bool hot) { (void)hot; }      /* (the thermal driver's slowing down: nothing to slow) */
+bool
+hakios_cpufreq_thermal(__unused uint32_t domain, __unused int step, __unused unsigned ceiling_pct, bool *lowered)
+{
+	*lowered = false;
+	return false;
+}
 void hakios_ddr_quiesce(void) {}
 #endif
 

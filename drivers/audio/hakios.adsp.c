@@ -1,4 +1,10 @@
 /*
+ * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adsp.c), APSL 2.0.
+ *
+ * Ported from xiongnemo/hakios-alioth 04618fb (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adsp.c), APSL 2.0.
+ * Ported from xiongnemo/hakios-alioth b1b7c9e (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adsp.c), APSL 2.0.
+ * Ported from xiongnemo/hakios-alioth 3680df1 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adsp.c), APSL 2.0.
+ *
  * The audio DSP of the POCO X5 Pro (redwood), started, and spoken to: step 1 of sound. Every
  * address below belongs to this phone, and nothing here is touched unless a boot-arg asks for it.
  *
@@ -28,6 +34,8 @@
  *     each behind a lock both take (hakios.wifi.c); the doorbells are only counted here, and
  *     only the audio DSP's are cleared from here
  * The code is a copy, not a shared library, for now: step 1 is not to change what the Wi-Fi does.
+ *
+ * adsp_queue_repair=1  Repair data padding on an inherited 16 KiB host GLINK queue. Off by default.
  *
  * Boot-arg adsp_step=N performs steps 1 to N and stops; as with wifi_step, a step says what it is
  * about to touch before it touches it, and a step that does not find what it needs ends the
@@ -67,6 +75,8 @@
  * each announcement, default 2200: what the loader needs to note the end of the log), adsp_wait=S
  * (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back
  * to the loader when the steps are over).
+ * Boot-arg adsp_mdt_strict=1 also requires the declared hash offset to follow the segment table.
+ * Default 0 accepts Munch's split MDT offset.
  *
  * Nothing here writes a clock or changes a pin. One request goes to RPMh, as Linux makes it: the
  * DSP's two rails, LCX and LMX, at level 384 while it boots, given back when it says it has asked
@@ -76,10 +86,12 @@
  * qcom,glink/adsp, qcom,ipcc@408000, power-controller@c300000, reserved-memory), layouts from
  * Linux (see hakios.wifi.c for the files).
  */
+#include <sys/hakios.idle.h>
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <os/atomic_private.h>
 #include <mach/mach_types.h>
@@ -208,7 +220,18 @@ now_us(void)
 static void
 settle(void)
 {
-	__asm__ volatile ("dsb sy");
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/* oosexgang/hakios-xnu-kernel f400edfd: firmware log text must be printable. */
+static void
+printable(char *text, size_t size)
+{
+	for (size_t i = 0; i < size && text[i] != 0; i++) {
+		if ((unsigned char)text[i] < 0x20 || (unsigned char)text[i] > 0x7e) {
+			text[i] = '?';
+		}
+	}
 }
 
 static bool
@@ -336,7 +359,7 @@ smem_peek(uint64_t offset, void *to, uint32_t size)
 	if (smem == NULL) {
 		smem = (const volatile uint8_t *)ml_io_map_unmappable(SMEM_PHYS, SMEM_SIZE, VM_WIMG_WCOMB);
 	}
-	if (offset + size > SMEM_SIZE) {
+	if (smem == NULL || offset > SMEM_SIZE || size > SMEM_SIZE - offset) {
 		return false;
 	}
 	for (uint32_t i = 0; i < size; i++) {
@@ -370,7 +393,7 @@ smem_partition(uint16_t one, uint16_t other, uint32_t *cacheline, uint32_t *size
 	}
 	for (uint32_t i = 0; i < table.count; i++) {
 		if (!smem_peek(SMEM_SIZE - 0x1000 + sizeof(table) + i * sizeof(entry), &entry, sizeof(entry)) || entry.offset == 0 ||
-		    entry.size == 0) {
+		    entry.size < sizeof(header)) {
 			continue;
 		}
 		if (!((entry.host0 == one && entry.host1 == other) || (entry.host0 == other && entry.host1 == one))) {
@@ -388,15 +411,15 @@ smem_partition(uint16_t one, uint16_t other, uint32_t *cacheline, uint32_t *size
 }
 
 static unsigned
-smem_items(uint32_t partition, uint32_t cacheline, struct smem_item *found, unsigned max)
+smem_items(uint32_t partition, uint32_t partition_size, uint32_t cacheline, struct smem_item *found, unsigned max)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
 	uint32_t at, step_back;
 	unsigned count = 0;
 
-	if (partition == 0 || !smem_peek(partition, &header, sizeof(header)) || header.free_uncached > header.size ||
-	    header.free_cached > header.size) {
+	if (partition == 0 || !smem_peek(partition, &header, sizeof(header)) || header.size != partition_size ||
+	    header.free_uncached < sizeof(header) || header.free_uncached > header.free_cached || header.free_cached > header.size) {
 		return 0;
 	}
 	for (at = sizeof(header); at + sizeof(entry) <= header.free_uncached;) {
@@ -408,7 +431,7 @@ smem_items(uint32_t partition, uint32_t cacheline, struct smem_item *found, unsi
 		 * and an item that ends beyond its partition would send the readers out of the shared memory. Stop at it.
 		 */
 		if (entry.padding_data > entry.size ||
-		    (uint64_t)at + sizeof(entry) + entry.padding_header + entry.size > header.size) {
+		    (uint64_t)at + sizeof(entry) + entry.padding_header + entry.size > header.free_uncached) {
 			break;
 		}
 		if (count < max) {
@@ -453,7 +476,7 @@ smem_item(uint32_t item, uint32_t *size)
 	for (unsigned h = 0; h < 2; h++) {
 		uint32_t cacheline = 0, partition_size = 0;
 		uint32_t partition = smem_partition(hosts[h][0], hosts[h][1], &cacheline, &partition_size);
-		unsigned count = smem_items(partition, cacheline, found, 256);
+		unsigned count = smem_items(partition, partition_size, cacheline, found, 256);
 
 		for (unsigned i = 0; i < count && i < 256; i++) {
 			if (found[i].item == item) {
@@ -478,7 +501,7 @@ show_partition(void)
 		printf("adsp: %u: there is no partition for us and the audio DSP (0 and 2)\n", step);
 		return;
 	}
-	count = smem_items(partition, cacheline, found, 256);
+	count = smem_items(partition, size, cacheline, found, 256);
 	printf("adsp: %u: the partition for us and the audio DSP (0 and 2): at %#lx, %#x bytes, of which %#x free; %u items\n", step,
 	    SMEM_PHYS + partition, size, header.free_cached - header.free_uncached, count);
 	for (unsigned i = 0; i < count && i < 256;) {
@@ -569,7 +592,11 @@ show_words(const char *prefix, const struct smp2p *words)
 
 	line[0] = 0;
 	for (unsigned i = 0; i < words->valid && i < 16 && at < (int)sizeof(line) - 40; i++) {
-		at += snprintf(line + at, sizeof(line) - (size_t)at, " %.16s = %#x;", words->entry[i].name, words->entry[i].value);
+		char name[sizeof(words->entry[i].name)];
+
+		memcpy(name, words->entry[i].name, sizeof(name));
+		printable(name, sizeof(name));
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " %.16s = %#x;", name, words->entry[i].value);
 	}
 	printf("adsp: %u: %s: SMP2P version %u, features %#x, from processor %u to %u, flags %#x, %u of %u entries:%s\n", step, prefix,
 	    words->version & 0xff, words->version >> 8, words->local, words->remote, words->flags, words->valid, words->total, line);
@@ -587,6 +614,7 @@ show_crash_reason(void)
 	}
 	bzero(text, sizeof(text));
 	smem_peek(at, text, size < sizeof(text) - 1 ? size : sizeof(text) - 1);
+	printable(text, sizeof(text));
 	if (text[0] == 0) {
 		printf("adsp: %u: item %u, the DSP's last words (%u bytes): none\n", step, ITEM_CRASH_REASON, size);
 	} else {
@@ -1044,7 +1072,7 @@ root_file(const char *name, uint64_t *size)
 	return data;
 }
 
-static bool from_root;                  /* the image is in memory of ours (root_file()), to be given back once written */
+static bool from_root;                  /* at least one image file came from the root, for the log */
 
 /* For the sound (hakios.sound.c): a file of /fw on the root, read whole into memory of ours, and given back. */
 const uint8_t *
@@ -1075,8 +1103,9 @@ hakios_adsp_fw_free(const uint8_t *data, uint64_t size)
 /* A file of fw/ in the small image (ADSP=1 userland/build.sh puts fw-audio/ there), else of /fw on the root (above). */
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 static const uint8_t *
-image_file(const char *name, uint64_t *size)
+image_file(const char *name, uint64_t *size, bool *owned)
 {
+	*owned = false;
 	{
 		const uint8_t *data = hakios_image_file("fw", name, size, NULL);  /* (hakios.image.c) */
 
@@ -1088,7 +1117,7 @@ image_file(const char *name, uint64_t *size)
 		const uint8_t *data = root_file(name, size);
 
 		if (data != NULL) {
-			from_root = true;
+			from_root = *owned = true;
 			return data;
 		}
 	}
@@ -1109,32 +1138,31 @@ struct elf_segment {
 static struct {
 	const uint8_t *header;
 	uint64_t header_size;
+	bool header_owned;
 	struct {
 		uint32_t at;
 		uint32_t file_size, memory_size;
 		const uint8_t *file;
+		uint64_t owned_size;
 	} segment[MAX_SEGMENTS];
 	unsigned segments;
 	uint32_t size;
 } image;
 
-/* The image's files given back, if they were read into memory of ours. */
+/* oosexgang/hakios-xnu-kernel 0d123db2: track ownership and allocation size per firmware file. */
 static void
 image_forget(void)
 {
-	if (!from_root) {
-		return;
-	}
-	if (image.header != NULL) {
+	if (image.header_owned) {
 		void *data = (void *)(uintptr_t)image.header;
 
 		kfree_data(data, image.header_size);
 	}
 	for (unsigned s = 0; s < image.segments; s++) {
-		if (image.segment[s].file != NULL) {
+		if (image.segment[s].owned_size != 0) {
 			void *data = (void *)(uintptr_t)image.segment[s].file;
 
-			kfree_data(data, image.segment[s].file_size);
+			kfree_data(data, image.segment[s].owned_size);
 		}
 	}
 	bzero(&image, sizeof(image));
@@ -1147,13 +1175,15 @@ step_firmware(void)
 	struct elf_segment segment;
 	const uint8_t *header;
 	uint64_t size = 0, files = 0;
-	uint32_t count, hashes = 0, lowest = ~0u, highest = 0, base = ADSP_MEMORY;
+	uint32_t count, hash_count = 0, hash_offset = 0, hashes = 0, lowest = UINT32_MAX, base;
+	uint64_t highest = 0;
+	bool relocatable = false;
 	uint8_t first[4] = { 0 };
 
 	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
 	image_forget();
 	image.segments = 0;
-	header = image_file("adsp.mdt", &size);
+	header = image_file("adsp.mdt", &size, &image.header_owned);
 	if (header == NULL) {
 		return false;
 	}
@@ -1162,76 +1192,95 @@ step_firmware(void)
 	count = size >= 52 + 2 * 32 ? header[44] | header[45] << 8 : 0;
 	/* (a file of 1 to 4 bytes is shorter than what is compared and printed: both look only at what is there) */
 	memcpy(first, header, size < sizeof(first) ? size : sizeof(first));
-	if (size < 5 || memcmp(header, "\177ELF\1", 5) != 0 || count < 3 || count > MAX_SEGMENTS || 52 + 32 * count > size ||
+	if (size < 52 || memcmp(header, "\177ELF\1\1", 6) != 0 ||
+	    (header[28] | header[29] << 8 | header[30] << 16 | (uint32_t)header[31] << 24) != 52 || (header[42] | header[43] << 8) != sizeof(segment) || count < 3 || count > MAX_SEGMENTS || 52 + 32 * count > size ||
 	    size > PAGE_SIZE) {
 		printf("adsp: %u: fw/adsp.mdt is not such a header (%02x %02x %02x %02x, %u segments, %llu bytes)\n", step, first[0],
 		    first[1], first[2], first[3], count, size);
 		goto fail;
 	}
-	/*
-	 * A relocatable image (bit 27 of a segment's flags: munch's, linked at 0x89500000 for memory that
-	 * is at 0x8bb00000) goes where its memory is, each segment as far from the start as it is from the
-	 * image's lowest address (Linux's mdt_loader.c, mem_reloc); redwood's is linked where it is loaded.
-	 */
+	/* Use the lowest address of all loadable segments when the MDT marks any of them relocatable.
+	 * This matches the Qualcomm loader and xiongnemo/hakios-alioth. */
 	for (uint32_t i = 0; i < count; i++) {
+		uint64_t end;
+
 		memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
-		if (segment.type == 1 && !MDT_HASH(segment.flags) && segment.memory_size != 0 && MDT_RELOCATABLE(segment.flags) &&
-		    segment.paddr < base) {
-			base = segment.paddr;
+		if (MDT_HASH(segment.flags)) {
+			hash_count++;
+			hash_offset = segment.offset;
+			hashes = segment.file_size;
+			continue;
 		}
+		if (segment.type != 1 || segment.memory_size == 0) {
+			continue;
+		}
+		end = (uint64_t)segment.paddr + segment.memory_size;
+		if (segment.file_size > segment.memory_size || end > UINT32_MAX) {
+			printf("adsp: %u: invalid file or memory size in segment %u\n", step, i);
+			goto fail;
+		}
+		/* oosexgang/hakios-xnu-kernel 7948d1cf: loadable ranges must be disjoint. */
+		for (uint32_t j = 0; j < i; j++) {
+			struct elf_segment prior;
+
+			memcpy(&prior, header + 52 + 32 * j, sizeof(prior));
+			if (prior.type == 1 && !MDT_HASH(prior.flags) && prior.memory_size != 0 &&
+			    prior.paddr < end && (uint64_t)prior.paddr + prior.memory_size > segment.paddr) {
+				printf("adsp: %u: firmware segments %u and %u overlap\n", step, j, i);
+				goto fail;
+			}
+		}
+		relocatable |= MDT_RELOCATABLE(segment.flags) != 0;
+		lowest = MIN(lowest, segment.paddr);
+		highest = MAX(highest, end);
 	}
-	if (base != ADSP_MEMORY) {
+	/* Munch's split MDT declares the hash offset in the original ELF. */
+	if (hash_count != 1 || hashes == 0 || 52 + 32 * count + (uint64_t)hashes != size ||
+	    (option("adsp_mdt_strict") && hash_offset != 52 + 32 * count)) {
+		printf("adsp: %u: invalid MDT hash block (count %u, offset %#x, size %u)\n", step, hash_count, hash_offset, hashes);
+		goto fail;
+	}
+	base = relocatable ? lowest : ADSP_MEMORY;
+	if (highest == 0 || lowest < base || ((highest - base + 0xfff) & ~0xfffull) > ADSP_MEMORY_SIZE) {
+		printf("adsp: %u: image span %#x..%#llx does not fit the carveout %#x (%#x bytes)\n",
+		    step, lowest, highest, ADSP_MEMORY, ADSP_MEMORY_SIZE);
+		goto fail;
+	}
+	image.size = (uint32_t)((highest - base + 0xfff) & ~0xfffull);
+	if (relocatable && base != ADSP_MEMORY) {
 		printf("adsp: %u: the image is relocatable: linked at %#x, it goes to %#x\n", step, base, ADSP_MEMORY);
 	}
 	for (uint32_t i = 0; i < count; i++) {
 		char name[16];
 
 		memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
-		if (MDT_HASH(segment.flags)) {
-			hashes = segment.file_size;
-		}
 		if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
 			continue;
 		}
-		if (segment.paddr < base || segment.file_size > segment.memory_size ||
-		    (uint64_t)segment.paddr + segment.memory_size > (uint64_t)base + ADSP_MEMORY_SIZE) {
-			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
-			    segment.memory_size);
-			goto fail;
-		}
-		image.segment[image.segments].at = segment.paddr - base;
-		image.segment[image.segments].file_size = segment.file_size;
-		image.segment[image.segments].memory_size = segment.memory_size;
-		image.segment[image.segments].file = NULL;
+		unsigned slot = image.segments++;
+
+		image.segment[slot].at = segment.paddr - base;
+		image.segment[slot].file_size = segment.file_size;
+		image.segment[slot].memory_size = segment.memory_size;
 		if (segment.file_size != 0) {
 			uint64_t file_size = 0;
+			bool owned;
 
 			snprintf(name, sizeof(name), "adsp.b%02u", i);
-			image.segment[image.segments].file = image_file(name, &file_size);
-			if (image.segment[image.segments].file == NULL) {
+			image.segment[slot].file = image_file(name, &file_size, &owned);
+			if (image.segment[slot].file == NULL) {
 				goto fail;
 			}
+			image.segment[slot].owned_size = owned ? file_size : 0;
 			if (file_size != segment.file_size) {
 				printf("adsp: %u: fw/%s has %llu bytes, the header says %u\n", step, name, file_size, segment.file_size);
-				/* (the file is given back with the size it was allocated with, not the header's: kfree_data() needs that) */
-				image.segment[image.segments].file_size = (uint32_t)file_size;
-				image.segments++;               /* (for its file to be given back) */
 				goto fail;
 			}
 			files += file_size;
 		}
-		lowest = segment.paddr < lowest ? segment.paddr : lowest;
-		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
-		image.segments++;
-	}
-	if (image.segments == 0 || lowest != base || 52 + 32 * count + (uint64_t)hashes != size) {
-		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
-		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
-		goto fail;
 	}
 	image.header = header;
 	image.header_size = size;
-	image.size = ((highest + 0xfff) & ~0xfffu) - base;
 	printf("adsp: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
 	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image", size, hashes,
 	    image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
@@ -1273,6 +1322,7 @@ step_mailbox(void)
 static LCK_MTX_DECLARE(dsp_lock, &adsp_lock_group);     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
 static bool dsp_started;
+static bool stop_requested;             /* published under dsp_lock before draining the audio clients */
 static bool stopped_by_its_word;
 static uint32_t our_item;
 static bool smp2p_agreed, smp2p_restart_acks, smp2p_restart_acked;
@@ -1425,6 +1475,8 @@ dsp_shutdown(const char *why)
 	}
 	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
 	need(&ipcc);
+	/* oosexgang/hakios-xnu-kernel 7e66b7be: stop listening on both ADSP signals. */
+	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);
 	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
 	doorbells();
 	dsp_started = false;
@@ -1475,6 +1527,8 @@ step_header(void)
 	}
 	settle();
 	result = scm("to take the audio DSP's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP, kvtophys(page), 0, &answer);
+	/* oosexgang/hakios-xnu-kernel 05931b65: TrustZone has consumed the header when the call returns. */
+	kmem_free(kernel_map, page, PAGE_SIZE);
 	if (result != 0 || answer != 0) {
 		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
@@ -1494,7 +1548,6 @@ step_header(void)
 /* ---- step 5: the image, in the DSP's memory --------------------------------------------------------- */
 
 static bool image_written;
-#define ROUND8(n)               (((n) + 7u) & ~7u)
 
 static uint64_t
 segment_word(unsigned s, uint32_t at)
@@ -1507,49 +1560,65 @@ segment_word(unsigned s, uint32_t at)
 	return word;
 }
 
+static uint8_t
+segment_byte(unsigned s, uint32_t at)
+{
+	return at < image.segment[s].file_size ? image.segment[s].file[at] : 0;
+}
+
 static bool
 step_image(void)
 {
-	volatile uint64_t *dsp_memory;
+	volatile uint8_t *dsp_memory;
 	uint64_t written = 0, cleared = 0, wrong = 0;
 
 	if (image.segments == 0) {
 		return false;
 	}
-	printf("adsp: step %u: put the image's segments into the audio DSP's memory (%#x, %u MB: memory of nobody's until "
-	    "TrustZone starts the DSP), with zeroes where a segment is longer than its file, and read them back\n", step,
-	    ADSP_MEMORY, ADSP_MEMORY_SIZE >> 20);
-	announce("(the image, as just said)");
-	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
+	announce("put the image's segments into the audio DSP's reserved memory, with zeroes where a segment is longer than its "
+	    "file, and read them back");
+	dsp_memory = (volatile uint8_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
+	if (dsp_memory == NULL) {
+		return false;
+	}
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
+		uint32_t at = image.segment[s].at, i = 0, size = image.segment[s].memory_size;
 
-		/*
-		 * A segment may end anywhere (munch's last one is 0x8c bytes): it is written to the next multiple
-		 * of eight, the rest of that word zeroes, as long as that stays in the DSP's memory.
-		 */
-		if ((image.segment[s].at & 7) || image.segment[s].at + ROUND8(image.segment[s].memory_size) > ADSP_MEMORY_SIZE) {
-			printf("adsp: %u: a segment that does not begin at a multiple of eight bytes, or ends past the memory: not written\n",
-			    step);
-			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
-			return false;
+		/* Keep exact segment boundaries, as in xiongnemo/hakios-alioth. */
+		while (i < size && ((at + i) & 7)) {
+			dsp_memory[at + i] = segment_byte(s, i);
+			i++;
 		}
-		for (uint32_t i = 0; i < ROUND8(image.segment[s].memory_size); i += 8) {
-			to[i / 8] = segment_word(s, i);
+		for (; i + 8 <= size; i += 8) {
+			volatile uint64_t *to = (volatile uint64_t *)(dsp_memory + at + i);
+
+			*to = segment_word(s, i);
+		}
+		for (; i < size; i++) {
+			dsp_memory[at + i] = segment_byte(s, i);
 		}
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
 	}
 	settle();
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
+		uint32_t at = image.segment[s].at, i = 0, size = image.segment[s].memory_size;
 
-		for (uint32_t i = 0; i < ROUND8(image.segment[s].memory_size); i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
+		while (i < size && ((at + i) & 7)) {
+			wrong += dsp_memory[at + i] != segment_byte(s, i);
+			i++;
+		}
+		for (; i + 8 <= size; i += 8) {
+			volatile uint64_t *from = (volatile uint64_t *)(dsp_memory + at + i);
+
+			wrong += *from != segment_word(s, i);
+		}
+		for (; i < size; i++) {
+			wrong += dsp_memory[at + i] != segment_byte(s, i);
 		}
 	}
-	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
+	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu bytes differ\n", step,
 	    image.segments, written, cleared, wrong);
 	settle();
 	ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
@@ -1566,7 +1635,7 @@ static struct block smem_lock = { "shared memory's lock", 0x01f43000, 0x1000 };
 
 /* Our item made in the partition, as Linux's qcom_smem_alloc_private() makes one (hakios.wifi.c: our_item_make()). */
 static bool
-item_make(uint32_t partition, uint32_t item, uint32_t item_size, uint32_t padding)
+item_make(uint32_t partition, uint32_t partition_size, uint32_t item, uint32_t item_size, uint32_t padding)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
@@ -1592,24 +1661,26 @@ item_make(uint32_t partition, uint32_t item, uint32_t item_size, uint32_t paddin
 		lck_mtx_unlock(&hakios_smem_alloc_lock);
 		return false;
 	}
-	if (!smem_peek(partition, &header, sizeof(header)) || header.free_uncached > header.free_cached ||
+	if ((partition & 7u) || !smem_peek(partition, &header, sizeof(header)) || memcmp(header.magic, "$PRT", 4) != 0 ||
+	    header.size != partition_size || header.free_uncached < sizeof(header) || header.free_uncached > header.free_cached ||
 	    header.free_cached > header.size) {
 		printf("adsp: %u: the partition's marks make no sense: nothing is written\n", step);
 		goto out;
 	}
 	for (at = sizeof(header); at < header.free_uncached;) {
-		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == item ||
-		    entry.size > header.size) {
+		if ((at & 7u) || header.free_uncached - at < sizeof(entry) || !smem_peek(partition + at, &entry, sizeof(entry)) ||
+		    entry.canary != SMEM_CANARY || entry.item == item || entry.padding_data > entry.size ||
+		    (uint64_t)at + sizeof(entry) + entry.padding_header + entry.size > header.free_uncached) {
 			break;
 		}
 		at += sizeof(entry) + entry.padding_header + entry.size;
 	}
-	if (at != header.free_uncached) {
+	if (at != header.free_uncached || (at & 7u)) {
 		printf("adsp: %u: the partition's entries do not end at its mark (+%#x, the mark is +%#x), or the item has appeared: "
 		    "nothing is written\n", step, at, header.free_uncached);
 		goto out;
 	}
-	if (at + need_bytes > header.free_cached) {
+	if (need_bytes > header.free_cached - at) {
 		printf("adsp: %u: no room: %u bytes wanted, %u free: nothing is written\n", step, need_bytes, header.free_cached - at);
 		goto out;
 	}
@@ -1630,11 +1701,85 @@ out:
 
 /* Our SMP2P item (429). */
 static bool
-our_item_make(uint32_t partition)
+our_item_make(uint32_t partition, uint32_t partition_size)
 {
 	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u;
 
-	return item_make(partition, ITEM_SMP2P_OURS, item_size, item_size - (uint32_t)sizeof(struct smp2p));
+	return item_make(partition, partition_size, ITEM_SMP2P_OURS, item_size, item_size - (uint32_t)sizeof(struct smp2p));
+}
+
+/* Repair a malformed old entry only when its allocation is exactly the requested size. */
+static bool
+smem_private_item_repair_padding(uint32_t partition, uint32_t partition_size, uint32_t item,
+    uint32_t bytes, uint32_t queue)
+{
+	struct smem_partition header;
+	struct smem_entry entry, inherited;
+	const uint32_t item_size = (bytes + 7) & ~7u, expected_padding = item_size - bytes;
+	uint32_t owner = ~0u, at, target = 0;
+	bool repaired = false;
+
+	lck_mtx_lock(&hakios_smem_alloc_lock);
+	need(&smem_lock);
+	for (uint32_t ms = 0; ms <= 1000; ms++) {
+		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
+		owner = rd(smem_lock.base + LOCK_OWNER);
+		if (owner == LOCK_US) {
+			break;
+		}
+		sleep_ms(1);
+	}
+	if (owner != LOCK_US) {
+		printf("adsp: %u: cannot inspect item %u: shared-memory lock stays with processor %u\n", step, item, owner);
+		goto out;
+	}
+	if ((partition & 7u) || !smem_peek(partition, &header, sizeof(header)) || memcmp(header.magic, "$PRT", 4) != 0 ||
+	    !((header.host0 == SMEM_US && header.host1 == SMEM_ADSP) || (header.host1 == SMEM_US && header.host0 == SMEM_ADSP)) ||
+	    header.size != partition_size || header.free_uncached < sizeof(header) || header.free_uncached > header.free_cached ||
+	    header.free_cached > header.size) {
+		printf("adsp: %u: cannot inspect item %u: the partition's marks make no sense\n", step, item);
+		goto out;
+	}
+	for (at = sizeof(header); at < header.free_uncached;) {
+		if ((at & 7u) || header.free_uncached - at < sizeof(entry) ||
+		    !smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY ||
+		    entry.padding_data > entry.size ||
+		    (uint64_t)at + sizeof(entry) + entry.padding_header + entry.size > header.free_uncached) {
+			goto invalid;
+		}
+		if (entry.item == item) {
+			if (target != 0 || partition + at + sizeof(entry) != queue ||
+			    entry.size != item_size || entry.padding_header != 0) {
+				printf("adsp: %u: item %u cannot be repaired safely: allocation %u bytes, padding %u/%u\n", step, item,
+				    entry.size, entry.padding_header, entry.padding_data);
+				goto out;
+			}
+			target = at;
+			inherited = entry;
+		}
+		at += sizeof(entry) + entry.padding_header + entry.size;
+	}
+	if (target == 0) {
+		printf("adsp: %u: item %u was not found in this private partition to repair\n", step, item);
+		goto out;
+	}
+	if (inherited.padding_data != expected_padding) {
+		printf("adsp: %u: correcting item %u padding from %u to %u bytes; its allocation remains %u bytes\n", step,
+		    item, inherited.padding_data, expected_padding, inherited.size);
+		smem_poke(partition + target + __offsetof(struct smem_entry, padding_data),
+		    expected_padding | (uint32_t)inherited.padding_header << 16);
+		settle();
+	}
+	repaired = true;
+	goto out;
+invalid:
+	printf("adsp: %u: cannot inspect item %u: malformed uncached allocation\n", step, item);
+out:
+	if (owner == LOCK_US) {
+		wr(smem_lock.base + LOCK_OWNER, 0);
+	}
+	lck_mtx_unlock(&hakios_smem_alloc_lock);
+	return repaired;
 }
 
 static void glink_reset(void);
@@ -1657,7 +1802,7 @@ step_our_item(void)
 		printf("adsp: %u: item %u is there, at %#lx: a kernel before this one made it, and it is used again\n", step,
 		    ITEM_SMP2P_OURS, SMEM_PHYS + our_item);
 	} else {
-		if (!our_item_make(partition)) {
+		if (!our_item_make(partition, size)) {
 			return false;
 		}
 		our_item = our_item_find();
@@ -1724,6 +1869,11 @@ step_start(void)
 	have = dsp_words(&last);
 	announce("listen for the audio DSP's doorbells, ask RPMh for its rails, tell the always-on processor that its image is "
 	    "loaded, and ask TrustZone to authenticate the image and let the DSP out of reset");
+	lck_mtx_lock(&dsp_lock);
+	if (stop_requested) {
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
 	need(&ipcc);
 	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
 		put(&ipcc, "heard", IPCC_CLEAR, rang);
@@ -1731,7 +1881,6 @@ step_start(void)
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
 	bzero(&doorbell, sizeof(doorbell));
-	lck_mtx_lock(&dsp_lock);
 	if (!rails(384)) {
 		lck_mtx_unlock(&dsp_lock);
 		return false;
@@ -1853,6 +2002,8 @@ step_start(void)
 #define GLINK_THEIR_TAIL        8
 #define GLINK_THEIR_HEAD        12
 #define GLINK_RESERVE           16
+#define GLINK_CONTROL_ROOM      48              /* OPEN_ACK plus OPEN with a padded name */
+#define GLINK_PACKET_LIMIT      64
 
 enum {
 	GLINK_VERSION = 0, GLINK_VERSION_ACK = 1, GLINK_OPEN = 2, GLINK_CLOSE = 3, GLINK_OPEN_ACK = 4, GLINK_INTENT = 5,
@@ -1879,7 +2030,10 @@ struct glink_packet {
  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
  */
-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNELS };
+/* dekefake/hackios-op8pro 37f3812 (APSL 2.0): MHI satellite control on ADSP GLINK. */
+enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_SAT, CHANNELS };
+static uint32_t satellite_enabled;
+extern void hakios_munch_sat_input(const void *, uint32_t) __attribute__((weak));
 
 struct glink_channel {
 	const char *name;
@@ -1889,7 +2043,8 @@ struct glink_channel {
 	} intents[3];
 	uint32_t theirs;                        /* the DSP's number for it; 0: it has not opened it */
 	bool asked, acknowledged, open;         /* our open sent; acknowledged; both ways done and our intents told */
-	bool request_answered, request_granted; /* our last request for an intent */
+	bool request_pending, request_granted;
+	uint32_t requests, request_size, openings;
 	struct {
 		uint32_t id, size;
 		bool there, in_use;
@@ -1897,8 +2052,9 @@ struct glink_channel {
 	struct {
 		uint32_t size, fill;
 		uint8_t *data;
+		bool offered, dropping;
 	} our_intents[24];                      /* what the DSP may send into; an intent's number is its place here + 1 */
-	uint32_t our_intent_count;
+	uint32_t seeded, queued;
 	struct glink_packet *first, *last;      /* received, in order */
 };
 
@@ -1917,6 +2073,7 @@ static struct {
 		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
 		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
+		[CHANNEL_SAT] = { .name = "mhi_sat", .ours = 4, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
 	},
 };
 
@@ -1936,9 +2093,11 @@ glink_find(void)
 {
 	uint32_t size = 0;
 
+	glink.ours = glink.theirs = glink.ours_size = glink.theirs_size = 0;
 	glink.descriptor = smem_item(ITEM_GLINK_DESCRIPTOR, &size);
 	/* (the descriptor and both queues are read and written without further checks: all three must lie inside the SMEM window) */
-	if (glink.descriptor == 0 || size != 32 || (uint64_t)glink.descriptor + size > SMEM_SIZE) {
+	if (glink.descriptor == 0 || (glink.descriptor & 3u) || size != 32 || (uint64_t)glink.descriptor + size > SMEM_SIZE) {
+		glink.descriptor = 0;
 		return false;
 	}
 	glink.ours = smem_item(ITEM_GLINK_OUR_QUEUE, &glink.ours_size);
@@ -1954,7 +2113,7 @@ glink_reset(void)
 	uint32_t size = 0, descriptor = smem_item(ITEM_GLINK_DESCRIPTOR, &size);
 
 	/* (and inside the SMEM window: the words below are read and written without a bounds check) */
-	if (descriptor == 0 || size != 32 || (uint64_t)descriptor + size > SMEM_SIZE) {
+	if (descriptor == 0 || (descriptor & 3u) || size != 32 || (uint64_t)descriptor + size > SMEM_SIZE) {
 		printf("adsp: %u: GLINK's descriptor (item %u) is not there: nothing to reset\n", step, ITEM_GLINK_DESCRIPTOR);
 		return;
 	}
@@ -1974,7 +2133,9 @@ glink_waiting(void)
 {
 	uint32_t head = smem_word(glink.descriptor + GLINK_THEIR_HEAD), tail = smem_word(glink.descriptor + GLINK_THEIR_TAIL);
 
-	if (head >= glink.theirs_size || tail >= glink.theirs_size) {
+	/* oosexgang/hakios-xnu-kernel 5db56865: observe the producer's head before its payload. */
+	settle();
+	if (head >= glink.theirs_size || tail >= glink.theirs_size || ((head | tail) & 7) != 0) {
 		return 0;
 	}
 	return head >= tail ? head - tail : glink.theirs_size - tail + head;
@@ -1993,6 +2154,7 @@ glink_peek(void *to, uint32_t offset, uint32_t count)
 static void
 glink_advance(uint32_t count)
 {
+	settle();
 	smem_poke(glink.descriptor + GLINK_THEIR_TAIL, (smem_word(glink.descriptor + GLINK_THEIR_TAIL) + count) % glink.theirs_size);
 }
 
@@ -2001,24 +2163,42 @@ glink_room(void)
 {
 	uint32_t head = smem_word(glink.descriptor + GLINK_OUR_HEAD), tail = smem_word(glink.descriptor + GLINK_OUR_TAIL), room;
 
-	if (head >= glink.ours_size || tail >= glink.ours_size) {
+	if (head >= glink.ours_size || tail >= glink.ours_size || ((head | tail) & 7) != 0) {
 		return 0;
 	}
 	room = tail <= head ? glink.ours_size - head + tail : tail - head;
 	return room < GLINK_RESERVE ? 0 : room - GLINK_RESERVE;
 }
 
+/* After ten quiet polls, wait for an outbound message or the next DSP check. */
+#define LINK_QUIET 10
+static uint32_t link_idle_ms;
+static uint32_t link_kick;
+static uint32_t link_lazy;       /* Kicks eligible for the short tail, protected by glink_lock. */
+
+static void
+link_wake(void)
+{
+	if (link_idle_ms != 0) {
+		__atomic_add_fetch(&link_kick, 1, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&link_kick);
+	}
+}
+
 static bool
-glink_put(const void *first, uint32_t first_length, const void *second, uint32_t second_length)
+glink_put(const void *first, uint32_t first_length, const void *second, uint32_t second_length, bool short_tail)
 {
 	volatile uint8_t *queue = (volatile uint8_t *)(uintptr_t)smem + glink.ours;
-	uint32_t head = smem_word(glink.descriptor + GLINK_OUR_HEAD), length = first_length + second_length;
-	uint32_t padded = (length + 7) & ~7u;
+	uint32_t head = smem_word(glink.descriptor + GLINK_OUR_HEAD);
+	/* oosexgang/hakios-xnu-kernel f5940bde: add and align lengths before narrowing. */
+	uint64_t length = (uint64_t)first_length + second_length;
+	uint64_t padded = (length + 7) & ~7ull;
 
 	if (!glink.up || glink_room() < padded) {
 		return false;
 	}
-	for (uint32_t i = 0; i < padded; i++) {
+	settle();
+	for (uint32_t i = 0; i < (uint32_t)padded; i++) {
 		queue[(head + i) % glink.ours_size] = i < first_length ? ((const uint8_t *)first)[i] :
 		    i < length ? ((const uint8_t *)second)[i - first_length] : 0;
 	}
@@ -2027,6 +2207,10 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	settle();
 	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
 	glink.said++;
+	if (short_tail && link_idle_ms != 0) {
+		link_lazy++;
+	}
+	link_wake();
 	return true;
 }
 
@@ -2041,42 +2225,103 @@ glink_name(unsigned command)
 	return command < sizeof(names) / sizeof(names[0]) ? names[command] : "?";
 }
 
-static void
+static bool
 glink_say(unsigned command, uint32_t param1, uint32_t param2, const void *more, uint32_t more_length)
 {
 	struct glink_message message = { .command = (uint16_t)command, .param1 = (uint16_t)param1, .param2 = param2 };
-	bool sent = glink_put(&message, sizeof(message), more, more_length);
+	/* Keep the full tail for a host sender waiting for the DSP to supply an intent. */
+	bool sent = glink_put(&message, sizeof(message), more, more_length, command != GLINK_INTENT_REQUEST);
 
 	if (glink.trace > 0 || !sent) {
 		glink.trace -= glink.trace > 0;
 		printf("adsp: glink: > %s %u %#x%s\n", glink_name(command), param1, param2, sent ? "" : ": NO ROOM IN OUR QUEUE, not sent");
 	}
+	return sent;
 }
 
 static bool
 glink_offer(struct glink_channel *channel, uint32_t size)
 {
-	uint32_t words[2] = { size, channel->our_intent_count + 1 }, i = channel->our_intent_count;
+	unsigned i;
 
-	if (i >= sizeof(channel->our_intents) / sizeof(channel->our_intents[0]) || size == 0 || size > 0x10000) {
+	if (size == 0 || size > 0x10000 || glink_room() < 16) {
 		return false;
 	}
-	if (channel->our_intents[i].data == NULL || channel->our_intents[i].size != size) {
-		/* (a buffer of another size from an earlier run is given back first: replacing the pointer would leak it) */
-		if (channel->our_intents[i].data != NULL) {
-			kfree_data(channel->our_intents[i].data, channel->our_intents[i].size);
-			channel->our_intents[i].data = NULL;
+	for (i = 0; i < sizeof(channel->our_intents) / sizeof(channel->our_intents[0]); i++) {
+		if (!channel->our_intents[i].offered) {
+			break;
 		}
-		channel->our_intents[i].data = kalloc_data(size, Z_WAITOK | Z_ZERO);
+	}
+	if (i == sizeof(channel->our_intents) / sizeof(channel->our_intents[0])) {
+		return false;
+	}
+	/* oosexgang/hakios-xnu-kernel 6dfe0372: return the old allocation at its original size. */
+	if (channel->our_intents[i].data != NULL && channel->our_intents[i].size != size) {
+		kfree_data(channel->our_intents[i].data, channel->our_intents[i].size);
 	}
 	if (channel->our_intents[i].data == NULL) {
+		channel->our_intents[i].data = kalloc_data(size, Z_WAITOK | Z_ZERO);
+		channel->our_intents[i].size = size;
+	}
+	uint32_t words[2] = { size, i + 1 };
+
+	if (channel->our_intents[i].data == NULL || !glink_say(GLINK_INTENT, channel->ours, 1, words, sizeof(words))) {
 		return false;
 	}
-	channel->our_intents[i].size = size;
-	channel->our_intents[i].fill = 0;
-	channel->our_intent_count++;
-	glink_say(GLINK_INTENT, channel->ours, 1, words, sizeof(words));
+	channel->our_intents[i].offered = true;
 	return true;
+}
+
+static void
+glink_seed(struct glink_channel *channel)
+{
+	uint32_t end = 0;
+
+	if (!channel->open) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(channel->intents) / sizeof(channel->intents[0]); i++) {
+		end += channel->intents[i].count;
+		while (channel->seeded < end) {
+			if (!glink_offer(channel, channel->intents[i].size)) {
+				return;
+			}
+			channel->seeded++;
+		}
+	}
+}
+
+static void
+glink_clear_channel(struct glink_channel *channel)
+{
+	struct glink_packet *packet;
+
+	channel->open = channel->asked = channel->acknowledged = false;
+	channel->theirs = channel->seeded = channel->queued = 0;
+	channel->request_pending = channel->request_granted = false;
+	bzero(channel->their_intents, sizeof(channel->their_intents));
+	while ((packet = channel->first) != NULL) {
+		channel->first = packet->next;
+		kfree_data(packet, sizeof(*packet) + packet->length);
+	}
+	channel->last = NULL;
+	for (unsigned i = 0; i < sizeof(channel->our_intents) / sizeof(channel->our_intents[0]); i++) {
+		if (channel->our_intents[i].data != NULL) {
+			kfree_data(channel->our_intents[i].data, channel->our_intents[i].size);
+		}
+	}
+	bzero(channel->our_intents, sizeof(channel->our_intents));
+}
+
+static void
+glink_data_done(struct glink_channel *channel, uint32_t intent)
+{
+	bool reuse = (glink.features & GLINK_INTENT_REUSE) != 0;
+
+	glink_say(reuse ? GLINK_DONE_REUSE : GLINK_DONE, channel->ours, intent + 1, NULL, 0);
+	channel->our_intents[intent].fill = 0;
+	channel->our_intents[intent].dropping = false;
+	channel->our_intents[intent].offered = reuse;
 }
 
 /* Everything the DSP has put into its queue, taken out and acted on (Linux's qcom_glink_native_rx()). With glink_lock held. */
@@ -2088,7 +2333,10 @@ glink_pump(void)
 	uint32_t words[4];
 	char name[33];
 
-	while (glink.up && !glink.broken) {
+	for (unsigned messages = 0; messages < 256 && glink.up && !glink.broken; messages++) {
+		for (unsigned c = 0; c < CHANNELS; c++) {
+			glink_seed(&glink.channel[c]);
+		}
 		uint32_t waiting = glink_waiting(), length;
 		/*
 		 * The length is worked out in 64 bits: the DSP writes the fields it comes from, and in 32 bits a value such as
@@ -2122,6 +2370,32 @@ glink_pump(void)
 		if (waiting < length) {
 			return;
 		}
+		/*
+		 * Keep the request in RX until its control replies fit. Reserve room before writes
+		 * that consume an intent, so queue pressure cannot strand the intent.
+		 * oosexgang/hakios-xnu-kernel 7a8c76e1.
+		 */
+		switch (message.command) {
+		case GLINK_OPEN:
+			if (glink_room() < GLINK_CONTROL_ROOM) {
+				return;
+			}
+			break;
+		case GLINK_CLOSE:
+		case GLINK_INTENT_REQUEST:
+			if (glink_room() < 24) {
+				return;
+			}
+			break;
+		case GLINK_VERSION:
+		case GLINK_VERSION_ACK:
+		case GLINK_DATA:
+		case GLINK_DATA_MORE:
+			if (glink_room() < 8) {
+				return;
+			}
+			break;
+		}
 		glink.heard++;
 		if (glink.trace > 0 && message.command != GLINK_DATA && message.command != GLINK_DATA_MORE &&
 		    message.command != GLINK_INTENT && message.command != GLINK_DONE_REUSE) {
@@ -2151,11 +2425,12 @@ glink_pump(void)
 			glink_advance(length);
 			channel = NULL;
 			for (unsigned c = 0; c < CHANNELS; c++) {
-				if (strcmp(name, glink.channel[c].name) == 0) {
+				if ((c != CHANNEL_SAT || satellite_enabled == 1) && strcmp(name, glink.channel[c].name) == 0) {
 					channel = &glink.channel[c];
 				}
 			}
 			if (channel == NULL) {
+				printable(name, sizeof(name));
 				printf("adsp: glink: the DSP opens \"%s\" as its channel %u: left unanswered, nobody here speaks it\n", name,
 				    message.param1);
 				for (unsigned i = 0; i < 4; i++) {
@@ -2175,8 +2450,7 @@ glink_pump(void)
 
 				bzero(name, sizeof(name));
 				strlcpy(name, channel->name, sizeof(name));
-				glink_say(GLINK_OPEN, channel->ours, size, name, (size + 7) & ~7u);
-				channel->asked = true;
+				channel->asked = glink_say(GLINK_OPEN, channel->ours, size, name, size);
 			}
 			break;
 		case GLINK_OPEN_ACK:
@@ -2190,15 +2464,23 @@ glink_pump(void)
 		case GLINK_INTENT:
 			channel = glink_theirs(message.param1);
 			for (uint32_t i = 0; channel != NULL && i < message.param2; i++) {
+				int slot = -1;
+
 				glink_peek(words, 8 + 8 * i, 8);
+				/* oosexgang/hakios-xnu-kernel f400edfd: an existing ID wins over a free slot. */
 				for (unsigned n = 0; n < sizeof(channel->their_intents) / sizeof(channel->their_intents[0]); n++) {
-					if (!channel->their_intents[n].there || channel->their_intents[n].id == words[1]) {
-						channel->their_intents[n].there = true;
-						channel->their_intents[n].in_use = false;
-						channel->their_intents[n].size = words[0];
-						channel->their_intents[n].id = words[1];
+					if (channel->their_intents[n].there && channel->their_intents[n].id == words[1]) {
+						slot = (int)n;
 						break;
 					}
+					if (!channel->their_intents[n].there && slot < 0) {
+						slot = (int)n;
+					}
+				}
+				if (slot >= 0) {
+					channel->their_intents[slot].there = true;
+					channel->their_intents[slot].size = words[0];
+					channel->their_intents[slot].id = words[1];
 				}
 			}
 			glink_advance(length);
@@ -2217,18 +2499,17 @@ glink_pump(void)
 		case GLINK_INTENT_REQUEST:
 			glink_advance(length);
 			if ((channel = glink_theirs(message.param1)) != NULL) {
-				bool granted = glink_offer(channel, message.param2);
+				bool granted = channel->open && glink_offer(channel, message.param2);
 
 				glink_say(GLINK_INTENT_REQUEST_ACK, channel->ours, granted, NULL, 0);
 			}
 			break;
 		case GLINK_INTENT_REQUEST_ACK:
 			glink_advance(length);
-			for (unsigned c = 0; c < CHANNELS; c++) {
-				if (message.param1 == glink.channel[c].theirs || message.param1 == glink.channel[c].ours) {
-					glink.channel[c].request_answered = true;
-					glink.channel[c].request_granted = message.param2 != 0;
-				}
+			/* oosexgang/hakios-xnu-kernel f400edfd: the DSP replies with its own channel ID. */
+			if ((channel = glink_theirs(message.param1)) != NULL && channel->request_pending) {
+				channel->request_pending = false;
+				channel->request_granted = message.param2 != 0;
 			}
 			break;
 		case GLINK_DATA:
@@ -2236,32 +2517,40 @@ glink_pump(void)
 			uint32_t intent = message.param2 - 1;
 
 			channel = glink_theirs(message.param1);
-			if (channel == NULL || intent >= channel->our_intent_count ||
-			    words[0] > channel->our_intents[intent].size - channel->our_intents[intent].fill) {
-				printf("adsp: glink: < data of %u bytes on channel %u for intent %u: NOT OURS OR TOO MUCH, dropped\n", words[0],
-				    message.param1, message.param2);
+			if (channel == NULL || intent >= sizeof(channel->our_intents) / sizeof(channel->our_intents[0]) ||
+			    !channel->our_intents[intent].offered) {
 				glink_advance(length);
 				break;
 			}
-			glink_peek(channel->our_intents[intent].data + channel->our_intents[intent].fill, 16, words[0]);
-			channel->our_intents[intent].fill += words[0];
+			/* oosexgang/hakios-xnu-kernel 5db56865: discard the whole packet and return its intent. */
+			if (channel->our_intents[intent].dropping ||
+			    (uint64_t)words[0] + words[1] > channel->our_intents[intent].size - channel->our_intents[intent].fill) {
+				channel->our_intents[intent].dropping = true;
+			} else {
+				glink_peek(channel->our_intents[intent].data + channel->our_intents[intent].fill, 16, words[0]);
+				channel->our_intents[intent].fill += words[0];
+			}
 			glink_advance(length);
 			if (words[1] == 0) {
-				struct glink_packet *packet = kalloc_data(sizeof(*packet) + channel->our_intents[intent].fill, Z_WAITOK);
+				uint32_t fill = channel->our_intents[intent].fill;
+				struct glink_packet *packet = NULL;
 
+				if (!channel->our_intents[intent].dropping && channel->queued < GLINK_PACKET_LIMIT) {
+					packet = kalloc_data(sizeof(*packet) + fill, Z_WAITOK);
+				}
 				if (packet != NULL) {
 					packet->next = NULL;
-					packet->length = channel->our_intents[intent].fill;
-					memcpy(packet->data, channel->our_intents[intent].data, packet->length);
+					packet->length = fill;
+					memcpy(packet->data, channel->our_intents[intent].data, fill);
 					if (channel->last != NULL) {
 						channel->last->next = packet;
 					} else {
 						channel->first = packet;
 					}
 					channel->last = packet;
+					channel->queued++;
 				}
-				channel->our_intents[intent].fill = 0;
-				glink_say(GLINK_DONE_REUSE, channel->ours, message.param2, NULL, 0);
+				glink_data_done(channel, intent);
 			}
 			break;
 		}
@@ -2274,8 +2563,10 @@ glink_pump(void)
 			glink_say(GLINK_CLOSE_ACK, message.param1, 0, NULL, 0);
 			if ((channel = glink_theirs(message.param1)) != NULL) {
 				printf("adsp: glink: THE DSP CLOSES \"%s\"\n", channel->name);
-				channel->open = false;
-				channel->theirs = 0;
+				if (channel->asked) {
+					glink_say(GLINK_CLOSE, channel->ours, 0, NULL, 0);
+				}
+				glink_clear_channel(channel);
 			}
 			break;
 		case GLINK_CLOSE_ACK:
@@ -2292,13 +2583,10 @@ glink_pump(void)
 			channel = &glink.channel[c];
 			if (channel->theirs != 0 && channel->acknowledged && !channel->open) {
 				channel->open = true;
+				channel->openings++;
 				printf("adsp: glink: THE CHANNEL \"%s\" IS OPEN both ways (ours %u, the DSP's %u); telling the DSP our intents\n",
 				    channel->name, channel->ours, channel->theirs);
-				for (unsigned i = 0; i < 3; i++) {
-					for (unsigned n = 0; n < channel->intents[i].count; n++) {
-						glink_offer(channel, channel->intents[i].size);
-					}
-				}
+				glink_seed(channel);
 			}
 		}
 	}
@@ -2306,23 +2594,26 @@ glink_pump(void)
 
 /* One whole message to the DSP on a channel; waits up to five seconds for an intent of the DSP's that it fits. */
 static int
-glink_send(struct glink_channel *channel, const void *data, uint32_t length)
+glink_send(struct glink_channel *channel, const void *data, uint32_t length, bool unwaited)
 {
 	struct {
 		struct glink_message message;
 		uint32_t size, left;
 	} header = { { GLINK_DATA, (uint16_t)channel->ours, 0 }, length, 0 };
-	bool asked = false, fits;
+	uint32_t request = 0, opening;
+	bool fits;
 	int found = -1;
 
 	lck_mtx_lock(&glink_lock);
-	if (glink.up && length + sizeof(header) + 8 > glink.ours_size - GLINK_RESERVE) {
+	opening = channel->openings;
+	if (glink.up && (((uint64_t)length + sizeof(header) + 7) & ~7ull) + GLINK_CONTROL_ROOM >
+	    glink.ours_size - GLINK_RESERVE) {
 		lck_mtx_unlock(&glink_lock);
 		return EMSGSIZE;
 	}
 	for (unsigned waited = 0;; waited++) {
 		glink_pump();
-		if (!glink.up || !channel->open || glink.broken) {
+		if (!glink.up || !channel->open || glink.broken || channel->openings != opening) {
 			lck_mtx_unlock(&glink_lock);
 			return ENOTCONN;
 		}
@@ -2338,15 +2629,28 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 				found = (int)n;
 			}
 		}
-		if (found >= 0 && glink_room() >= ((length + sizeof(header) + 7) & ~7u)) {
+		if (found >= 0 && glink_room() >= ((length + sizeof(header) + 7) & ~7u) + GLINK_CONTROL_ROOM) {
 			break;
 		}
-		if (!fits && !asked) {
-			channel->request_answered = false;
-			glink_say(GLINK_INTENT_REQUEST, channel->ours, length, NULL, 0);
-			asked = true;
+		if (request != 0 && !channel->request_pending &&
+		    (request != channel->requests || channel->request_size < length)) {
+			request = 0;
 		}
-		if (waited >= 5000 || (!fits && asked && channel->request_answered && !channel->request_granted)) {
+		if (!fits && request == 0) {
+			if (channel->request_pending) {
+				request = channel->requests;
+			} else if (glink_room() >= 8 + GLINK_CONTROL_ROOM &&
+			    glink_say(GLINK_INTENT_REQUEST, channel->ours, length, NULL, 0)) {
+				if (++channel->requests == 0) {
+					channel->requests++;
+				}
+				request = channel->requests;
+				channel->request_size = length;
+				channel->request_pending = true;
+			}
+		}
+		if (waited >= 5000 || (!fits && request != 0 && request == channel->requests &&
+		    !channel->request_pending && !channel->request_granted)) {
 			lck_mtx_unlock(&glink_lock);
 			return found < 0 ? ENOBUFS : EAGAIN;
 		}
@@ -2354,11 +2658,34 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 		sleep_ms(1);
 		lck_mtx_lock(&glink_lock);
 	}
-	channel->their_intents[found].in_use = true;
 	header.message.param2 = channel->their_intents[found].id;
-	glink_put(&header, sizeof(header), data, length);
+	bool sent = glink_put(&header, sizeof(header), data, length, unwaited);
+
+	channel->their_intents[found].in_use = sent;
 	lck_mtx_unlock(&glink_lock);
-	return 0;
+	return sent ? 0 : EAGAIN;
+}
+
+bool
+hakios_adsp_sat_ready(void)
+{
+	lck_mtx_lock(&glink_lock);
+	bool ready = satellite_enabled == 1 && glink.up && !glink.broken && glink.channel[CHANNEL_SAT].open;
+	lck_mtx_unlock(&glink_lock);
+	return ready;
+}
+
+int
+hakios_adsp_sat_send(const void *data, uint32_t length)
+{
+	return glink_send(&glink.channel[CHANNEL_SAT], data, length, false);
+}
+
+bool
+hakios_adsp_sat_range(uint64_t physical, uint64_t bytes)
+{
+	return physical >= ADSP_MEMORY && physical - ADSP_MEMORY < ADSP_MEMORY_SIZE &&
+	       bytes != 0 && bytes <= ADSP_MEMORY_SIZE - (physical - ADSP_MEMORY);
 }
 
 /* ---- QRTR: hello, and the services the DSP tells of (hakios.wifi.c, without ports of our own yet) ---- */
@@ -2381,6 +2708,7 @@ static struct {
 	bool there;
 } qrtr_servers[64];
 static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups;
+static uint32_t qrtr_opening, qrtr_hello_answered;
 
 static int
 qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
@@ -2401,7 +2729,7 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	packet->to_node = to_node;
 	packet->to_port = to_port;
 	memcpy(packet + 1, data, length);
-	error = glink_send(&glink.channel[CHANNEL_QRTR], packet, (uint32_t)sizeof(*packet) + padded);
+	error = glink_send(&glink.channel[CHANNEL_QRTR], packet, (uint32_t)sizeof(*packet) + padded, false);
 	kfree_data(packet, sizeof(*packet) + padded);
 	qrtr_out += error == 0;
 	return error;
@@ -2415,10 +2743,14 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 
 	switch (control->command) {
 	case QRTR_HELLO:
-		if (qrtr_hellos++ != 0) {
+		qrtr_hellos++;
+		if (qrtr_opening == qrtr_hello_answered) {
 			break;
 		}
 		error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
+		if (error == 0) {
+			qrtr_hello_answered = qrtr_opening;
+		}
 		printf("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
 		break;
 	case QRTR_NEW_SERVER:
@@ -2536,6 +2868,7 @@ qrtr_input(const uint8_t *data, uint32_t length)
 #define APR_MSG_TYPE_SEQ_CMD            2
 #define APR_HDR_FIELD(type, bytes)      ((uint16_t)((type) << 8 | ((bytes) / 4) << 4))      /* version 0 */
 #define APR_BASIC_RSP_RESULT            0x000110e8u
+#define APR_BASIC_RSP_ACCEPTED          0x000100beu
 #define AVCS_GET_VERSIONS               0x00012905u
 #define AVCS_GET_VERSIONS_RSP           0x00012906u
 #define AVCS_CMD_ADSP_EVENT_GET_STATE   0x0001290cu
@@ -2550,14 +2883,12 @@ struct apr_header {
 	uint32_t token, opcode;
 };
 
-static struct {
-	uint32_t opcode, token, length;
-	uint32_t words[64];
-	volatile bool there;
-} apr_answer;
+static struct hakios_apr_answer apr_answer;
+/* oosexgang/hakios-xnu-kernel fcf45b6c, 7d0a1c85: publish only the first matching reply. */
+static LCK_MTX_DECLARE(apr_reply_lock, &adsp_lock_group);
+static uint32_t apr_waited_for, apr_waited_opcode;
 static uint32_t apr_in, apr_out, apr_next_token = 1;
 static bool audio_up;                   /* the core service has said that the audio services are up (step 11) */
-static uint32_t apr_waited_for;         /* the token a question waits for the answer to; 0: none */
 static hakios_apr_events_t apr_events; /* the sound's (hakios.sound.c): what nobody waits for */
 static hakios_apr_events_t apr_events_second;  /* the microphones' (hakios.mic.c) */
 static LCK_MTX_DECLARE(apr_lock, &adsp_lock_group);     /* one question at a time */
@@ -2590,8 +2921,24 @@ apr_input(const uint8_t *data, uint32_t length)
 	}
 	payload = (header.size < length ? header.size : length) - header_length;
 	apr_in++;
-	if (header.token != apr_waited_for || apr_waited_for == 0) {
-		hakios_apr_events_t events = apr_events;
+	lck_mtx_lock(&apr_reply_lock);
+	if (header.token != 0 && header.token == apr_waited_for) {
+		if (apr_answer.token == 0 &&
+		    !(satellite_enabled == 1 && header.from_service >= 9 && header.from_service <= 11 &&
+		    header.opcode == APR_BASIC_RSP_ACCEPTED) &&
+		    (header.opcode != APR_BASIC_RSP_RESULT ||
+		    (payload >= 2 * sizeof(uint32_t) && memcmp(data + header_length, &apr_waited_opcode, sizeof(apr_waited_opcode)) == 0))) {
+			bzero(apr_answer.words, sizeof(apr_answer.words));
+			apr_answer.length = MIN(payload, sizeof(apr_answer.words));
+			memcpy(apr_answer.words, data + header_length, apr_answer.length);
+			apr_answer.opcode = header.opcode;
+			apr_answer.port = header.from_port;
+			apr_answer.token = header.token;
+		}
+		lck_mtx_unlock(&apr_reply_lock);
+	} else {
+		lck_mtx_unlock(&apr_reply_lock);
+		hakios_apr_events_t events = os_atomic_load(&apr_events, acquire);
 		uint32_t words[64];
 
 		bzero(words, sizeof(words));
@@ -2600,7 +2947,7 @@ apr_input(const uint8_t *data, uint32_t length)
 		    payload < sizeof(words) ? payload : sizeof(words))) {
 			return;
 		}
-		events = apr_events_second;
+		events = os_atomic_load(&apr_events_second, acquire);
 		if (events != NULL && events(header.from_service, header.from_port, header.opcode, header.token, words,
 		    payload < sizeof(words) ? payload : sizeof(words))) {
 			return;
@@ -2614,18 +2961,11 @@ apr_input(const uint8_t *data, uint32_t length)
 		    "%#x %#x\n", header.from_service, header.from_domain, header.from_port, header.to_service, header.to_domain,
 		    header.to_port, header.opcode, header.token, payload, w[0], w[1], w[2], w[3]);
 	}
-	bzero(apr_answer.words, sizeof(apr_answer.words));
-	memcpy(apr_answer.words, data + header_length, payload < sizeof(apr_answer.words) ? payload : sizeof(apr_answer.words));
-	apr_answer.length = payload;
-	apr_answer.opcode = header.opcode;
-	apr_answer.token = header.token;
-	/* (released: the thread that waits must not see "there" before the words and the token above, as with battmgr's answers) */
-	os_atomic_store(&apr_answer.there, true, release);
 }
 
 /*
  * A command to one of the DSP's services (and its answer waited for, with ms): true when it was
- * sent and, if waited for, answered; the answer is in apr_answer and, if asked for, in *answer.
+ * sent and, if waited for, answered. The reply is copied to *answer when supplied.
  * The port is the service's own numbering of what the command is for (ASM: session << 8 | stream).
  */
 bool
@@ -2637,7 +2977,7 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 	bool answered = false;
 	int error;
 
-	if (length > sizeof(packet) - sizeof(*header) || !glink.channel[CHANNEL_APR].open) {
+	if (length > sizeof(packet) - sizeof(*header)) {
 		return false;
 	}
 	bzero(packet, sizeof(packet));
@@ -2656,7 +2996,7 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 	if (ms == 0) {
 		/* (sent and not waited for: what comes back is the events' handler's) */
 		header->token = token;
-		error = glink_send(&glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length);
+		error = glink_send(&glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length, true);
 		apr_out += error == 0;
 		return error == 0;
 	}
@@ -2668,28 +3008,32 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 		}
 	}
 	header->token = token;
-	apr_answer.there = false;
+	lck_mtx_lock(&apr_reply_lock);
+	apr_answer.token = 0;
+	apr_waited_opcode = opcode;
 	apr_waited_for = token;
-	error = glink_send(&glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length);
+	lck_mtx_unlock(&apr_reply_lock);
+	error = glink_send(&glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length, false);
 	if (error != 0) {
 		printf("adsp: apr: > opcode %#x to service %u: NOT SENT (%d)\n", opcode, service, error);
 	} else {
 		apr_out++;
 		for (uint32_t waited = 0; waited < ms && !answered; waited++) {
-			if (os_atomic_load(&apr_answer.there, acquire) && apr_answer.token == token) {
-				answered = true;
-				if (answer != NULL) {
-					answer->opcode = apr_answer.opcode;
-					answer->token = apr_answer.token;
-					answer->length = apr_answer.length;
-					memcpy(answer->words, apr_answer.words, sizeof(answer->words));
-				}
+			lck_mtx_lock(&apr_reply_lock);
+			answered = apr_answer.token == token;
+			if (answered && answer != NULL) {
+				*answer = apr_answer;
+			}
+			lck_mtx_unlock(&apr_reply_lock);
+			if (answered) {
 				break;
 			}
 			sleep_ms(1);
 		}
 	}
+	lck_mtx_lock(&apr_reply_lock);
 	apr_waited_for = 0;
+	lck_mtx_unlock(&apr_reply_lock);
 	lck_mtx_unlock(&apr_lock);
 	return answered;
 }
@@ -2697,20 +3041,13 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 void
 hakios_adsp_apr_events(hakios_apr_events_t handler)
 {
-	apr_events = handler;
+	os_atomic_store(&apr_events, handler, release);
 }
 
 void
 hakios_adsp_apr_events_second(hakios_apr_events_t handler)
 {
-	apr_events_second = handler;
-}
-
-/* A command to one of the DSP's services, and its answer waited for: true, and the answer in apr_answer, if it came. */
-static bool
-apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, uint32_t ms)
-{
-	return hakios_adsp_apr(service, 0, 0, opcode, payload, length, ms, NULL);
+	os_atomic_store(&apr_events_second, handler, release);
 }
 
 /* ---- the battery manager, on the channel PMIC_RTR_ADSP_APPS ------------------------------------------ */
@@ -2803,7 +3140,7 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, 0 } };
 	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
 
-	if (glink_send(&glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
+	if (glink_send(&glink.channel[CHANNEL_PMIC], &q, sizeof(q), false) != 0) {
 		return false;
 	}
 	for (unsigned ms = 0; ms < 1000; ms++) {
@@ -2953,26 +3290,69 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct smp2p words, last;
 	struct glink_packet *packet;
 	bool gave_up = false;
+	uint32_t quiet = 0, kicks = 0, rings = doorbell.glink + doorbell.smp2p, heard = 0;
+	uint32_t follow = 0, lazies = 0;
 
+	thread_set_thread_name(current_thread(), "adsp-glink");
+	if (link_idle_ms != 0) {
+		printf("adsp: link: checks every %u ms after %u quiet polls (glink_idle)\n", link_idle_ms, LINK_QUIET);
+		/*
+		 * glink_follow=N  Fast polls after DSP traffic and unwaited APR sends, with glink_idle enabled.
+		 * Zero keeps the full tail, as do waited commands and changes in the DSP state words.
+		 */
+		if (hakios_idle_arg("glink_follow", &follow, HAKIOS_IDLE_FOLLOW) && follow != 0) {
+			follow = MIN(follow, LINK_QUIET);
+			lck_mtx_lock(&glink_lock);
+			kicks = __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE);
+			lazies = link_lazy;
+			lck_mtx_unlock(&glink_lock);
+			printf("adsp: link: %u quick polls after DSP traffic, %u after host commands (glink_follow)\n",
+			    follow, LINK_QUIET);
+		}
+	}
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
-		sleep_us(1000);
+		bool busy = false, ours = false;
+
+		if (link_idle_ms != 0 && quiet >= LINK_QUIET) {
+			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, link_idle_ms, NSEC_PER_MSEC);
+			if (!link_wanted || __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE) != kicks) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+			if (!link_wanted) {
+				break;
+			}
+		} else {
+			sleep_us(1000);
+		}
 		doorbells();
-		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+		bool have_words = dsp_words(&words);
+
+		if (have_words && memcmp(&words, &last, sizeof(words)) != 0) {
+			busy = ours = true;
 			last = words;
 			dsp_listen(&words);
-			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
-				gave_up = true;
-				printf("adsp: link: THE AUDIO DSP SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
-				show_crash_reason();
-			}
 		}
-		for (;;) {
+		if (have_words && (dsp_state(&words) & DSP_FATAL) && !gave_up) {
+			/* oosexgang/hakios-xnu-kernel f400edfd: a fatal DSP cannot service an intent. */
+			lck_mtx_lock(&glink_lock);
+			glink.broken = true;
+			lck_mtx_unlock(&glink_lock);
+			gave_up = true;
+			printf("adsp: link: THE AUDIO DSP SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
+			show_crash_reason();
+		}
+		while (link_wanted) {
 			unsigned from = CHANNELS;
+			uint32_t opening = 0;
 
 			lck_mtx_lock(&glink_lock);
 			glink_pump();
+			busy |= glink.heard != heard;
+			heard = glink.heard;
 			packet = NULL;
 			for (unsigned c = 0; c < CHANNELS && packet == NULL; c++) {
 				struct glink_channel *channel = &glink.channel[c];
@@ -2980,6 +3360,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				if ((packet = channel->first) != NULL) {
 					channel->first = packet->next;
 					channel->last = channel->first == NULL ? NULL : channel->last;
+					channel->queued--;
+					opening = channel->openings;
 					from = c;
 				}
 			}
@@ -2988,13 +3370,49 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				break;
 			}
 			if (from == CHANNEL_QRTR) {
+				if (opening != qrtr_opening) {
+					qrtr_opening = opening;
+					qrtr_peer = 0;
+					bzero(qrtr_servers, sizeof(qrtr_servers));
+				}
 				qrtr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_PMIC) {
 				battmgr_input(packet->data, packet->length);
+			} else if (from == CHANNEL_SAT) {
+				if (satellite_enabled == 1 && hakios_munch_sat_input != NULL) {
+					hakios_munch_sat_input(packet->data, packet->length);
+				}
 			} else {
 				apr_input(packet->data, packet->length);
 			}
+			busy = true;
 			kfree_data(packet, sizeof(*packet) + packet->length);
+		}
+		if (link_idle_ms != 0) {
+			uint32_t next_rings = doorbell.glink + doorbell.smp2p;
+			uint32_t next_kicks;
+
+			if (follow != 0) {
+				/* Take both counts together so an unwaited send only offsets its own kick. */
+				lck_mtx_lock(&glink_lock);
+				next_kicks = __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE);
+				ours |= next_kicks - kicks > link_lazy - lazies;
+				lazies = link_lazy;
+				lck_mtx_unlock(&glink_lock);
+			} else {
+				next_kicks = __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE);
+			}
+			busy |= next_kicks != kicks || next_rings != rings;
+			kicks = next_kicks;
+			rings = next_rings;
+			if (!busy) {
+				quiet = MIN(quiet + 1, LINK_QUIET);
+			} else if (follow == 0 || ours) {
+				quiet = 0;
+			} else {
+				/* Preserve any longer fast-poll window already in progress. */
+				quiet = MIN(quiet, LINK_QUIET - follow);
+			}
 		}
 	}
 	link_runs = false;
@@ -3004,40 +3422,22 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 static void
 link_stop(void)
 {
-	struct glink_packet *packet;
-
+	lck_mtx_lock(&glink_lock);
+	glink.up = false;                       /* cancel sends before waiting for their worker */
+	lck_mtx_unlock(&glink_lock);
 	if (link_runs) {
 		link_wanted = false;
-		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
+		link_wake();
+		while (link_runs) {
 			sleep_ms(1);
 		}
-		printf("adsp: link: %s; GLINK said %u and heard %u messages, QRTR sent %u and received %u datagrams, APR %u and %u "
-		    "packets; its doorbells heard: GLINK %u, SMP2P %u\n", link_runs ? "THE THREAD DOES NOT END" : "down", glink.said,
+		printf("adsp: link: down; GLINK said %u and heard %u messages, QRTR sent %u and received %u datagrams, APR %u and %u "
+		    "packets; its doorbells heard: GLINK %u, SMP2P %u\n", glink.said,
 		    glink.heard, qrtr_out, qrtr_in, apr_out, apr_in, doorbell.glink, doorbell.smp2p);
 	}
 	lck_mtx_lock(&glink_lock);
-	glink.up = false;
 	for (unsigned c = 0; c < CHANNELS; c++) {
-		struct glink_channel *channel = &glink.channel[c];
-
-		channel->open = false;
-		while ((packet = channel->first) != NULL) {
-			channel->first = packet->next;
-			kfree_data(packet, sizeof(*packet) + packet->length);
-		}
-		channel->last = NULL;
-		/*
-		 * The buffers we offered the DSP are given back too, so that they do not stay allocated for good: only
-		 * glink_pump() uses them, under this lock, and it does nothing while glink.up is false.
-		 */
-		for (unsigned i = 0; i < sizeof(channel->our_intents) / sizeof(channel->our_intents[0]); i++) {
-			if (channel->our_intents[i].data != NULL) {
-				kfree_data(channel->our_intents[i].data, channel->our_intents[i].size);
-				channel->our_intents[i].data = NULL;
-			}
-			channel->our_intents[i].size = channel->our_intents[i].fill = 0;
-		}
-		channel->our_intent_count = 0;
+		glink_clear_channel(&glink.channel[c]);
 	}
 	lck_mtx_unlock(&glink_lock);
 	bzero(qrtr_servers, sizeof(qrtr_servers));
@@ -3051,21 +3451,44 @@ step_queues(void)
 {
 	struct glink_message message;
 	uint32_t head, tail;
+	bool found, repair = option("adsp_queue_repair");
 
 	announce("find GLINK's descriptor and the two queues, and read what the audio DSP has put into its own");
-	if (!glink_find() && glink.descriptor != 0 && glink.ours == 0 && glink.theirs != 0) {
+	found = glink_find();
+
+	if (glink.descriptor != 0 && glink.theirs != 0 && glink.theirs_size >= 1024 && !(glink.theirs_size & 7u) &&
+	    (uint64_t)glink.theirs + glink.theirs_size <= SMEM_SIZE &&
+	    (glink.ours == 0 || (repair && glink.ours_size != GLINK_OUR_QUEUE_SIZE))) {
 		/*
-		 * The DSP has made the descriptor and its own queue, and ours is for us to make: Linux's
-		 * qcom_glink_smem_register() allocates it, 16 KB, once the DSP is up (munch's, from a cold start).
+		 * Once the DSP has made the descriptor and its queue, make our 16 KiB queue on a
+		 * cold start or check the padding of an inherited allocation when requested.
 		 */
 		uint32_t cacheline = 0, size = 0, partition = smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &size);
 
-		printf("adsp: %u: our queue (item %u) is not there: it is ours to make, 16 KB\n", step, ITEM_GLINK_OUR_QUEUE);
-		if (partition == 0 || !item_make(partition, ITEM_GLINK_OUR_QUEUE, GLINK_OUR_QUEUE_SIZE, 0)) {
+		if (partition == 0) {
+			return false;
+		}
+		if (glink.ours == 0) {
+			printf("adsp: %u: our queue (item %u) is not there: it is ours to make, 16 KB\n", step, ITEM_GLINK_OUR_QUEUE);
+			if (!item_make(partition, size, ITEM_GLINK_OUR_QUEUE, GLINK_OUR_QUEUE_SIZE, 0)) {
+				return false;
+			}
+		} else {
+			printf("adsp: %u: GLINK's host queue (item %u) reads as %u bytes; checking its private allocation\n",
+			    step, ITEM_GLINK_OUR_QUEUE, glink.ours_size);
+			if (!smem_private_item_repair_padding(partition, size, ITEM_GLINK_OUR_QUEUE, GLINK_OUR_QUEUE_SIZE,
+			    glink.ours)) {
+				return false;
+			}
+		}
+		found = glink_find();
+		if (!found || glink.ours_size != GLINK_OUR_QUEUE_SIZE) {
+			printf("adsp: %u: GLINK's host queue (item %u) did not read back at 16384 bytes (size %u)\n",
+			    step, ITEM_GLINK_OUR_QUEUE, glink.ours_size);
 			return false;
 		}
 	}
-	if (!glink_find()) {
+	if (!found || (repair && glink.ours_size != GLINK_OUR_QUEUE_SIZE)) {
 		printf("adsp: %u: GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
 		    "the DSP's %#x of %u)\n", step, glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
 		return false;
@@ -3081,7 +3504,11 @@ step_queues(void)
 
 		glink_peek(&message, at, sizeof(message));
 		if (message.command == GLINK_OPEN) {
-			glink_peek(name, at + 8, message.param2 < 32 ? message.param2 : 32);
+			if (message.param2 > head - at - sizeof(message)) {
+				break;
+			}
+			glink_peek(name, at + 8, MIN(message.param2, 32u));
+			printable(name, sizeof(name));
 			length += message.param2;
 		}
 		printf("adsp: %u:   in the DSP's queue at %#x: %s %u %#x %s\n", step, at, glink_name(message.command), message.param1,
@@ -3102,39 +3529,54 @@ step_link(void)
 	thread_t thread;
 	uint64_t began;
 
-	if (!dsp_started || glink.descriptor == 0) {
+	/* oosexgang/hakios-xnu-kernel 3e34b64e: wait for the previous link worker to exit before restarting. */
+	if (glink.descriptor == 0) {
 		return false;
 	}
 	announce("take up GLINK with the audio DSP: our version, then whatever its messages call for; a thread of ours listens "
 	    "from here on, every millisecond");
+	lck_mtx_lock(&dsp_lock);
+	if (!dsp_started || stop_requested || link_runs) {
+		lck_mtx_unlock(&dsp_lock);
+		return false;
+	}
 	snprintf(last_write, sizeof(last_write), "step %u took up GLINK", step);
 	lck_mtx_lock(&glink_lock);
+	satellite_enabled = 0;
+	uint32_t call_control = 0;
+	PE_parse_boot_argn("munch_modem_voice", &call_control, sizeof(call_control));
+	char flash_root[32];
+	if (call_control == 1 && hakios_munch_sat_input != NULL &&
+	    !PE_parse_boot_arg_str("root_apfs", flash_root, sizeof(flash_root))) {
+		PE_parse_boot_argn("munch_modem_voice_audio", &satellite_enabled, sizeof(satellite_enabled));
+	}
 	glink.features = GLINK_INTENT_REUSE;
 	glink.agreed = glink.broken = false;
 	glink.said = glink.heard = 0;
 	for (unsigned c = 0; c < CHANNELS; c++) {
 		struct glink_channel *channel = &glink.channel[c];
 
-		channel->asked = channel->acknowledged = channel->open = false;
-		channel->theirs = channel->our_intent_count = 0;
-		bzero(channel->their_intents, sizeof(channel->their_intents));
+		glink_clear_channel(channel);
 	}
 	apr_in = apr_out = 0;
 	audio_up = false;
 	bzero(glink.others, sizeof(glink.others));
 	glink.trace = 60;
 	glink.up = true;
-	qrtr_hellos = qrtr_in = qrtr_out = qrtr_lookups = 0;
+	qrtr_hellos = qrtr_in = qrtr_out = qrtr_lookups = qrtr_opening = qrtr_hello_answered = 0;
 	doorbell.since = began = now_us();
 	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
 	lck_mtx_unlock(&glink_lock);
 	link_wanted = link_runs = true;
+	hakios_idle_arg("glink_idle", &link_idle_ms, HAKIOS_IDLE_GLINK);
 	if (kernel_thread_start(link_thread, NULL, &thread) != KERN_SUCCESS) {
 		link_wanted = link_runs = false;
+		lck_mtx_unlock(&dsp_lock);
 		printf("adsp: %u: no thread\n", step);
 		return false;
 	}
 	thread_deallocate(thread);
+	lck_mtx_unlock(&dsp_lock);
 	for (unsigned ms = 0; ms < 5000 && !glink.channel[CHANNEL_QRTR].open && !glink.broken; ms++) {
 		sleep_ms(1);
 	}
@@ -3176,6 +3618,7 @@ static bool
 step_apr(void)
 {
 	uint32_t wait_seconds = 10, asked = 0, state = 0;
+	struct hakios_apr_answer answer = { 0 };
 	uint64_t began = now_us();
 
 	PE_parse_boot_argn("adsp_apr_wait", &wait_seconds, sizeof(wait_seconds));
@@ -3190,9 +3633,9 @@ step_apr(void)
 	}
 	while (now_us() - began < wait_seconds * 1000000ull) {
 		asked++;
-		if (apr_ask(APR_SVC_ADSP_CORE, AVCS_CMD_ADSP_EVENT_GET_STATE, NULL, 0, 500) &&
-		    apr_answer.opcode == AVCS_CMDRSP_ADSP_EVENT_GET_STATE) {
-			state = apr_answer.words[0];
+		if (hakios_adsp_apr(APR_SVC_ADSP_CORE, 0, 0, AVCS_CMD_ADSP_EVENT_GET_STATE, NULL, 0, 500, &answer) &&
+		    answer.opcode == AVCS_CMDRSP_ADSP_EVENT_GET_STATE && answer.length >= sizeof(uint32_t)) {
+			state = answer.words[0];
 			if (state == 1) {
 				break;
 			}
@@ -3202,16 +3645,16 @@ step_apr(void)
 	audio_up = state == 1;
 	printf("adsp: %u: %s after %llu ms and %u questions (the last answer: opcode %#x, %u bytes, %#x)\n", step, state == 1 ?
 	    "THE AUDIO SERVICES ARE UP" : "THE AUDIO SERVICES DO NOT SAY THEY ARE UP", (now_us() - began) / 1000, asked,
-	    apr_answer.opcode, apr_answer.length, apr_answer.words[0]);
-	if (apr_ask(APR_SVC_ADSP_CORE, AVCS_GET_VERSIONS, NULL, 0, 1000)) {
+	    answer.opcode, answer.length, answer.words[0]);
+	if (hakios_adsp_apr(APR_SVC_ADSP_CORE, 0, 0, AVCS_GET_VERSIONS, NULL, 0, 1000, &answer)) {
 		char line[400];
 		int at = 0;
 
-		for (uint32_t i = 0; i < apr_answer.length / 4 && i < 64 && at < (int)sizeof(line) - 12; i++) {
-			at += snprintf(line + at, sizeof(line) - (size_t)at, " %#x", apr_answer.words[i]);
+		for (uint32_t i = 0; i < answer.length / 4 && i < 64 && at < (int)sizeof(line) - 12; i++) {
+			at += snprintf(line + at, sizeof(line) - (size_t)at, " %#x", answer.words[i]);
 		}
-		printf("adsp: %u: the services and their versions (opcode %#x, %u bytes):%s\n", step, apr_answer.opcode,
-		    apr_answer.length, line);
+		printf("adsp: %u: the services and their versions (opcode %#x, %u bytes):%s\n", step, answer.opcode,
+		    answer.length, line);
 	} else {
 		printf("adsp: %u: no answer to the question of the services' versions\n", step);
 	}
@@ -3243,6 +3686,10 @@ steps_over(uint32_t done)
 void
 hakios_adsp_stop(void)
 {
+	/* Serialize with startup before draining clients while the link still carries APR. */
+	lck_mtx_lock(&dsp_lock);
+	stop_requested = true;
+	lck_mtx_unlock(&dsp_lock);
 	battmgr_stop();
 	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	hakios_mic_dsp_down();                 /* and what the microphones' path has asked for */
@@ -3290,6 +3737,7 @@ run_steps(void)
 		printf("adsp: step %u: done\n", step);
 		done = step;
 	}
+	image_forget();
 	step = done;
 	new_from = STEPS + 1;
 	steps_over(done);
@@ -3310,7 +3758,8 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		services += qrtr_servers[i].there;
 	}
-	if (step == STEPS && dsp_started) {
+	lck_mtx_lock(&dsp_lock);
+	if (step == STEPS && dsp_started && !stop_requested) {
 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, hakios.sound.c) */
@@ -3322,6 +3771,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);
 	}
+	lck_mtx_unlock(&dsp_lock);
 	thread_terminate(current_thread());
 }
 
@@ -3353,6 +3803,7 @@ hakios_adsp_init(void)
 		}
 		adsp_memory = 0x8bb00000u;
 		adsp_memory_size = 0x02500000u;
+
 	} else if (!hakios_soc_is("sc7280")) {
 		printf("adsp: adsp=1 and adsp_step=N are for the phone's audio DSP, and this is not the phone\n");
 		return;

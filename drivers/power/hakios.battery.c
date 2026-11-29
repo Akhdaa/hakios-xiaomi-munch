@@ -8,6 +8,7 @@
  * Charger limits and JEITA protection therefore remain firmware-owned.
  */
 #include <kern/clock.h>
+#include <os/atomic_private.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -43,6 +44,26 @@ static int battery_soc_percent = -1, battery_voltage_mv = -1, battery_current_ma
 static int battery_temperature_c = -273, battery_present, battery_charger_present;
 static int battery_charging, battery_soc_estimated, battery_charger_action = -1;
 static uint64_t battery_updates, battery_failures;
+/* Publish the timestamp and signed hundredths of a degree together for the thermal poller. */
+static uint64_t battery_thermal_sample;
+bool hakios_battery_fresh_temperature(int *tenths);
+
+bool
+hakios_battery_fresh_temperature(int *tenths)
+{
+	uint64_t sample = os_atomic_load(&battery_thermal_sample, relaxed), now;
+
+	if (sample == 0) {
+		return false;
+	}
+	uint64_t seconds = (sample >> 16) - 1;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	if (now / NSEC_PER_SEC - seconds >= 30) {
+		return false;
+	}
+	*tenths = (int16_t)sample / 10;
+	return true;
+}
 
 /* for others in the kernel (the flashlight's thermal guard): -273 while it is not known */
 int
@@ -140,6 +161,15 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	battery_current_ma = b->current_ua / 1000;
 	/* (in 64 bits for the same reason: an overflow here would make a hot battery read as cold) */
 	battery_temperature_c = (int)(((int64_t)b->temperature_hundredths + 50) / 100);
+	uint64_t sample = 0;
+
+	if (b->present && b->temperature_hundredths >= -4000 && b->temperature_hundredths <= 12000) {
+		uint64_t now;
+
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+		sample = ((now / NSEC_PER_SEC + 1) << 16) | (uint16_t)b->temperature_hundredths;
+	}
+	os_atomic_store(&battery_thermal_sample, sample, relaxed);
 	battery_present = b->present != 0;
 	battery_charger_present = b->external != 0;
 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */

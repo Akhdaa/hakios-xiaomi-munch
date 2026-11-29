@@ -1,0 +1,8 @@
+standard bsd/dev/hakios.usb.c
+	help    SM8250 USB device controller diagnostics and gadget modes (munch)
+
+standard bsd/dev/hakios.dwc3.c
+	help    Synopsys DWC3 USB device core
+
+standard iokit/Kernel/hakios.usbmux.cpp iokitcpp
+	help    USB mux host notifications for lockdownd

@@ -1,5 +1,6 @@
 /*
  * /dev/hakios-touch: a queue of touch samples (see sys/hakios.input.h).
+ * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.input.c), APSL 2.0.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -60,6 +61,15 @@ latency_lines(void)
 static LCK_GRP_DECLARE(touch_lck_grp, "hakios-touch");
 static LCK_MTX_DECLARE(touch_lock, &touch_lck_grp);
 static struct hakios_touch touch_queue[TOUCH_QUEUE];
+/* xiongnemo/hakios-alioth: hardware input time for GPU boost and idle refresh. */
+static uint64_t input_activity;
+
+uint64_t
+hakios_input_activity(void)
+{
+	return __atomic_load_n(&input_activity, __ATOMIC_RELAXED);
+}
+
 static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
 
 /*
@@ -169,6 +179,8 @@ touch_feel_add(uint32_t type, uint32_t finger, uint64_t now)
  * press is posted -- what a hand would do. The screen's state is the display driver's (hakios_input_screen()).
  */
 static uint64_t last_activity;          /* mach_absolute_time() of the last touch or key from a driver */
+/* Activity for the CPU governor, adapted from xiongnemo/hakios-alioth. */
+static uint64_t boost_activity;
 static volatile bool screen_on = true;
 static int autolock_seconds;
 static thread_call_t autolock_call;
@@ -178,6 +190,12 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, autolock, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLF
     "lock the screen after this many seconds without a touch or a key (0: never); SpringBoard's library keeps it");
 
 static void touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver);
+
+uint64_t
+hakios_input_last_activity(void)
+{
+	return __atomic_load_n(&boost_activity, __ATOMIC_ACQUIRE);
+}
 
 void
 hakios_input_screen(bool on)
@@ -214,21 +232,17 @@ autolock_check(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	thread_call_enter_delayed(autolock_call, deadline);
 }
 
+/* Queue a sample at delivery time. The caller holds touch_lock. */
 static void
-touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+touch_enqueue(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
 	struct hakios_touch *t;
 
-	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
 	}
 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
 	t->time = mach_absolute_time();
-	if (from_driver) {
-		touch_feel_add(type, finger, t->time);
-		last_activity = t->time;
-	}
 	if (latency_lines()) {
 		uint64_t ns;
 
@@ -239,9 +253,144 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	t->finger = finger;
 	t->x = x > 65535 ? 65535 : x;
 	t->y = y > 65535 ? 65535 : y;
-	if (from_driver) {
-		count_fingers(type, finger);
+}
+
+/*
+ * touch_sync=1 keeps the latest move for each finger until touch_sync_lead
+ * microseconds before the next TE. Down and up deliver any held move first.
+ */
+#define TOUCH_FINGERS   10
+static uint32_t touch_sync_lead = 2500;
+static struct { bool held; uint32_t x, y; } touch_held[TOUCH_FINGERS];
+static thread_call_t touch_sync_call;
+static uint64_t touch_sync_deadline;
+
+extern uint64_t hakios_display_next_te(uint64_t now, uint64_t *period) __attribute__((weak));
+extern void hakios_display_touch_activity(void) __attribute__((weak));
+void hakios_touch_sync_reset(void);
+
+/* The caller holds touch_lock. TOUCH_FINGERS selects all contacts. */
+static bool
+touch_release(uint32_t finger)
+{
+	bool any = false;
+
+	for (uint32_t f = 0; f < TOUCH_FINGERS; f++) {
+		if (touch_held[f].held && (f == finger || finger == TOUCH_FINGERS)) {
+			touch_held[f].held = false;
+			touch_enqueue(HAKIOS_TOUCH_MOVE, f, touch_held[f].x, touch_held[f].y);
+			any = true;
+		}
 	}
+	return any;
+}
+
+static void
+touch_sync_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	bool any = false;
+
+	lck_mtx_lock(&touch_lock);
+	/* A cancelled callback can still be returning when a new deadline is armed. */
+	if (touch_sync_deadline != 0 && mach_absolute_time() >= touch_sync_deadline) {
+		touch_sync_deadline = 0;
+		any = touch_release(TOUCH_FINGERS);
+	} else if (touch_sync_deadline != 0) {
+		/*
+		 * Called before the deadline (timer leeway or a racing re-arm): arm it again. Doing nothing here left the
+		 * deadline set, so touch_hold() never armed another one and held moves waited for the next touch -- the
+		 * slider sat still for 230-350 ms, then jumped (run9).
+		 */
+		thread_call_enter_delayed_with_leeway(touch_sync_call, NULL, touch_sync_deadline, 0,
+		    THREAD_CALL_DELAY_LEEWAY | THREAD_CALL_DELAY_USER_CRITICAL);
+	}
+	lck_mtx_unlock(&touch_lock);
+	if (any) {
+		wakeup(&touch_queue);
+	}
+}
+
+void
+hakios_touch_sync_reset(void)
+{
+	bool any;
+
+	lck_mtx_lock(&touch_lock);
+	if (touch_sync_deadline != 0) {
+		thread_call_cancel(touch_sync_call);
+		touch_sync_deadline = 0;
+	}
+	any = touch_release(TOUCH_FINGERS);
+	lck_mtx_unlock(&touch_lock);
+	if (any) {
+		wakeup(&touch_queue);
+	}
+}
+
+/* The caller holds touch_lock. Without a current TE, deliver the move immediately. */
+static bool
+touch_hold(uint32_t finger, uint32_t x, uint32_t y, uint64_t now)
+{
+	uint64_t te, period, lead, deadline;
+
+	if (touch_sync_call == NULL || finger >= TOUCH_FINGERS ||
+	    (te = hakios_display_next_te(now, &period)) == 0) {
+		return false;
+	}
+	/*
+	 * A deadline more than a frame in the past means its call was lost: deliver what is held, and this move
+	 * too (the caller queues it and wakes the reader), instead of holding more behind a call that never comes.
+	 */
+	if (touch_sync_deadline != 0 && now > touch_sync_deadline + period) {
+		thread_call_cancel(touch_sync_call);
+		touch_sync_deadline = 0;
+		touch_release(TOUCH_FINGERS);
+		return false;
+	}
+	touch_held[finger].held = true;
+	touch_held[finger].x = x;
+	touch_held[finger].y = y;
+	if (touch_sync_deadline == 0) {
+		nanoseconds_to_absolutetime((uint64_t)touch_sync_lead * NSEC_PER_USEC, &lead);
+		deadline = te - MIN(lead, period - 1);
+		if (deadline <= now) {
+			deadline += period;
+		}
+		touch_sync_deadline = deadline;
+		thread_call_enter_delayed_with_leeway(touch_sync_call, NULL, deadline, 0,
+		    THREAD_CALL_DELAY_LEEWAY | THREAD_CALL_DELAY_USER_CRITICAL);
+	}
+	return true;
+}
+
+static void
+touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+{
+	lck_mtx_lock(&touch_lock);
+	uint64_t now = mach_absolute_time();
+
+	if (from_driver) {
+		__atomic_store_n(&input_activity, now, __ATOMIC_RELAXED);
+		touch_feel_add(type, finger, now);
+		last_activity = now;
+		if (type == HAKIOS_TOUCH_DOWN || type == HAKIOS_TOUCH_MOVE || type == HAKIOS_BUTTON_DOWN) {
+			__atomic_store_n(&boost_activity, now, __ATOMIC_RELEASE);
+		}
+		count_fingers(type, finger);
+		if (touch_sync_call != NULL && hakios_display_touch_activity != NULL &&
+		    (type == HAKIOS_TOUCH_DOWN || type == HAKIOS_TOUCH_MOVE)) {
+			hakios_display_touch_activity();
+		}
+	}
+	if (type == HAKIOS_TOUCH_MOVE && touch_hold(finger, x, y, now)) {
+		lck_mtx_unlock(&touch_lock);
+		return;
+	}
+	if (touch_sync_call != NULL && finger < TOUCH_FINGERS &&
+	    (type == HAKIOS_TOUCH_MOVE || type == HAKIOS_TOUCH_DOWN || type == HAKIOS_TOUCH_UP)) {
+		touch_release(finger);
+	}
+	touch_enqueue(type, finger, x, y);
 	lck_mtx_unlock(&touch_lock);
 	wakeup(&touch_queue);
 }
@@ -342,6 +491,14 @@ hakios_input_init(void)
 
 		PE_parse_boot_argn("touch_exit", &touch_exit, sizeof(touch_exit));
 		exit_call = touch_exit != 0 ? thread_call_allocate(exit_hold_elapsed, NULL) : NULL;
+	}
+	uint32_t sync = 0;
+
+	PE_parse_boot_argn("touch_sync", &sync, sizeof(sync));
+	if (sync != 0 && hakios_display_next_te != NULL) {
+		PE_parse_boot_argn("touch_sync_lead", &touch_sync_lead, sizeof(touch_sync_lead));
+		touch_sync_call = thread_call_allocate_with_options(touch_sync_elapsed, NULL,
+		    THREAD_CALL_PRIORITY_USER, THREAD_CALL_OPTIONS_ONCE);
 	}
 	last_activity = mach_absolute_time();
 	autolock_call = thread_call_allocate(autolock_check, NULL);

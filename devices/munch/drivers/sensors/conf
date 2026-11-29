@@ -2,5 +2,6 @@
 
 driver MUNCH_SLPI
 	file    bsd/dev/hakios.munch_slpi.c
+	file    iokit/Kernel/hakios.sensors.cpp
 	help    the POCO F4's sensor DSP (SLPI), from xiongnemo/hakios-alioth's hakios.slpi.c: slpi=1 starts it and answers its
 	help    FastRPC file requests from /redwood/fw/sensors (fw-sensors/sensors); kern.hakios.als_millilux, orientation, accel, gyro

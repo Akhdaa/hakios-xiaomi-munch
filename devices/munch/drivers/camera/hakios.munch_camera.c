@@ -414,7 +414,9 @@ pm8008_put(uint8_t address, uint16_t reg, uint8_t value)
 static bool
 clocks_up(void)
 {
-	gcc_map = ml_io_map(GCC_PHYS, 0x10000);
+	if (gcc_map == 0) {
+		gcc_map = ml_io_map(GCC_PHYS, 0x10000);
+	}
 	found_ahb = rd(gcc_map + GCC_CAMERA_AHB_CBCR);
 	wr(gcc_map + GCC_CAMERA_AHB_CBCR, found_ahb | 1);
 	wait_ms(1);
@@ -422,7 +424,9 @@ clocks_up(void)
 		say("munch-cam: camera_ahb does not come on (%#x)\n", rd(gcc_map + GCC_CAMERA_AHB_CBCR));
 		return false;
 	}
-	camcc_map = ml_io_map(CAMCC_PHYS, CAMCC_SIZE);
+	if (camcc_map == 0) {
+		camcc_map = ml_io_map(CAMCC_PHYS, CAMCC_SIZE);
+	}
 	found_gdsc_clk = rd(camcc_map + CAMCC_GDSC_CBCR);
 	wr(camcc_map + CAMCC_GDSC_CBCR, found_gdsc_clk | 1);
 	found_gdsc = rd(camcc_map + CAMCC_TITAN_TOP_GDSCR);
@@ -1154,6 +1158,8 @@ struct cam_header {                     /* what tools/camraw.py reads */
 };
 
 static vm_offset_t frames, smmu, smmu_second, smmu_context, page_tables;
+/* Permanent io_map entries are reused across sessions (dekefake/hackios-op8pro 37384ff). */
+static vm_offset_t smmu_context_maps[256];
 static uint64_t frames_bytes;
 static uint32_t smmu_match[IFE_MATCHES] = { ~0u, ~0u, ~0u, ~0u }, smmu_old_smr[IFE_MATCHES], smmu_old_s2cr[IFE_MATCHES];
 static uint32_t smmu_matches, smmu_set, smmu_context_n, smmu_pages_size, smmu_pages, page_table_pages;
@@ -1240,8 +1246,18 @@ smmu_find(void)
 		smmu_matches = 0;
 		return false;
 	}
-	smmu_second = ml_io_map(SMMU_PHYS + smmu_pages_size, 0x1000);
-	smmu_context = ml_io_map(SMMU_PHYS + (uint64_t)(smmu_pages + smmu_context_n) * smmu_pages_size, 0x1000);
+	if (smmu_second == 0) {
+		smmu_second = ml_io_map(SMMU_PHYS + smmu_pages_size, 0x1000);
+	}
+	if (smmu_context_maps[smmu_context_n] == 0) {
+		smmu_context_maps[smmu_context_n] = ml_io_map(SMMU_PHYS +
+		    (uint64_t)(smmu_pages + smmu_context_n) * smmu_pages_size, 0x1000);
+	}
+	smmu_context = smmu_context_maps[smmu_context_n];
+	if (smmu_second == 0 || smmu_context == 0) {
+		smmu_matches = 0;
+		return false;
+	}
 	if (rd(smmu_context + SMMU_CB_SCTLR) & 1) {
 		say("munch-cam: SMMU context %u is switched on although no stream uses it: somebody's\n", smmu_context_n);
 		smmu_matches = 0;
@@ -1554,6 +1570,13 @@ csid_config(bool tpg, uint32_t rx)
 {
 	uint32_t cfg0 = (tpg ? TPG_VC : 0) << 22 | RAW10_DT << 16 | 0xfu << 12 | 1u << 2 | 3u;
 
+	if (!tpg) {
+		/* cam_phy_base adds to the CSID mux index, as in xiongnemo/hakios-alioth (default 0). */
+		uint32_t base = 0, phy_mask = 7u << 20;
+
+		PE_parse_boot_argn("cam_phy_base", &base, sizeof(base));
+		rx = (rx & ~phy_mask) | ((rx + ((base & 7) << 20)) & phy_mask);
+	}
 	if (!blk_put(csid, "CSID", CSID_CSI2_RX_CFG0, rx, true) ||
 	    !blk_put(csid, "CSID", CSID_CSI2_RX_CFG1, 1u << 6 | 1u, true)) {
 		return false;
@@ -1809,7 +1832,15 @@ static bool
 sensor_phy_up(unsigned phy, bool cphy, unsigned settle, uint64_t bits_per_lane)
 {
 	static const uint8_t irq_masks[11] = { 0xff, 0xff, 0xfb, 0xff, 0x7f, 0xff, 0xff, 0xef, 0xff, 0xff, 0xff };
-	csiphy = ml_io_map(0x0ac6a000UL + 0x2000 * phy, 0x2000);
+	static vm_offset_t phy_maps[5];
+
+	if (phy >= sizeof(phy_maps) / sizeof(phy_maps[0])) {
+		return false;
+	}
+	if (phy_maps[phy] == 0) {
+		phy_maps[phy] = ml_io_map(0x0ac6a000UL + 0x2000 * phy, 0x2000);
+	}
+	csiphy = phy_maps[phy];
 	if (csiphy == 0) {
 		return false;
 	}
@@ -1905,8 +1936,12 @@ sensor_stream_start(struct bus *bus, bool front, uint32_t stride, uint32_t heigh
 	    !wide_write_table(bus, at, end, "tpgoff")) {
 		return false;
 	}
-	csid = ml_io_map(CSID_PHYS, 0x1000);
-	ife = ml_io_map(IFE_PHYS, 0x2200);
+	if (csid == 0) {
+		csid = ml_io_map(CSID_PHYS, 0x1000);
+	}
+	if (ife == 0) {
+		ife = ml_io_map(IFE_PHYS, 0x2200);
+	}
 	if (!pll0_up() || !titan_clocks_up() || !smmu_up() || !csid_reset() ||
 	    !csid_config(false, (lanes - 1) | lane_map << 4 | phy << 20 | (uint32_t)!front << 24) ||
 	    !ife_config(stride, height, address)) {
@@ -1917,7 +1952,12 @@ sensor_stream_start(struct bus *bus, bool front, uint32_t stride, uint32_t heigh
 		goto fail;
 	}
 	wide_phy_vote = true;
-	refgen = ml_io_map(0x088e7000UL, 0x1000);
+	static vm_offset_t refgen_map;
+
+	if (refgen_map == 0) {
+		refgen_map = ml_io_map(0x088e7000UL, 0x1000);
+	}
+	refgen = refgen_map;
 	if (refgen == 0) {
 		goto fail;
 	}
@@ -2172,8 +2212,12 @@ hakios_munch_camera_stream_start(vm_offset_t buffer, uint64_t size, uint32_t str
 	if ((sensor != 1 && !front) || size < (uint64_t)stride * height || leaving) {
 		return false;
 	}
-	tlmm_north = ml_io_map(TLMM_NORTH_PHYS, TLMM_TILE_SIZE);
-	tlmm_south = ml_io_map(TLMM_SOUTH_PHYS, TLMM_TILE_SIZE);
+	if (tlmm_north == 0) {
+		tlmm_north = ml_io_map(TLMM_NORTH_PHYS, TLMM_TILE_SIZE);
+	}
+	if (tlmm_south == 0) {
+		tlmm_south = ml_io_map(TLMM_SOUTH_PHYS, TLMM_TILE_SIZE);
+	}
 	if (tlmm_north == 0 || tlmm_south == 0) {
 		return false;
 	}
@@ -2284,8 +2328,12 @@ capture_tpg(void)
 		return;
 	}
 	frames_header(TPG_WIDTH, TPG_HEIGHT, TPG_STRIDE, 0, "CSID TPG");
-	csid = ml_io_map(CSID_PHYS, 0x1000);
-	ife = ml_io_map(IFE_PHYS, 0x2200);
+	if (csid == 0) {
+		csid = ml_io_map(CSID_PHYS, 0x1000);
+	}
+	if (ife == 0) {
+		ife = ml_io_map(IFE_PHYS, 0x2200);
+	}
 	titan_base_up = true;           /* (whatever clocks_up() got as far as, clocks_down() puts back) */
 	if (!clocks_up() || !pll0_up() || !titan_clocks_up() || !smmu_up() || !csid_reset() || !csid_config(true, 3 | 0x3210u << 4) || !ife_config(TPG_STRIDE, TPG_HEIGHT, FRAME_ADDRESSES + CAM_HEADER_BYTES)) {
 		say("munch-cam: Titan not brought up: everything taken back\n");
@@ -2357,8 +2405,12 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 		(void)frames_alloc(WIDE_STRIDE, WIDE_HEIGHT, 1);
 	}
 	delay_for_interval(15, NSEC_PER_SEC);
-	tlmm_north = ml_io_map(TLMM_NORTH_PHYS, TLMM_TILE_SIZE);
-	tlmm_south = ml_io_map(TLMM_SOUTH_PHYS, TLMM_TILE_SIZE);
+	if (tlmm_north == 0) {
+		tlmm_north = ml_io_map(TLMM_NORTH_PHYS, TLMM_TILE_SIZE);
+	}
+	if (tlmm_south == 0) {
+		tlmm_south = ml_io_map(TLMM_SOUTH_PHYS, TLMM_TILE_SIZE);
+	}
 	say("munch-cam: a look at the cameras as the boot chain left them (munch_cam=1)\n");
 	look_clocks();
 	show_pin(95, "the macro's MCLK1");

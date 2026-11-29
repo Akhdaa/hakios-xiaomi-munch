@@ -22,6 +22,7 @@
  * 11 and 12 attach to it and answer it as hexagonrpcd does, from fw/sensors/ (since made by hand, not by
  * mk-slpi.py any more).
  */
+#include <sys/hakios.idle.h>
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -1218,6 +1219,8 @@ step_mailbox(void)
 static LCK_MTX_DECLARE(dsp_lock, &slpi_lock_group);     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
 static bool dsp_started;
+/* Atomic and latched for this boot, including on the lock-free panic shutdown path. */
+static bool see_orientation_lost;
 static bool stopped_by_its_word;
 static uint32_t our_item;
 static bool smp2p_agreed, smp2p_restart_acks, smp2p_restart_acked;
@@ -1360,6 +1363,7 @@ dsp_shutdown(const char *why)
 	uint64_t answer = ~0ull;
 	int32_t result;
 
+	__atomic_store_n(&see_orientation_lost, true, __ATOMIC_RELEASE);
 	printf("slpi: %u: %s: the sensor DSP is asked to stop, then TrustZone to shut it down\n", step, why);
 	if (!leaving) {
 		link_stop();
@@ -1869,6 +1873,7 @@ step_start(void)
 				lck_mtx_unlock(&dsp_lock);
 			}
 			if (state & DSP_FATAL) {
+				__atomic_store_n(&see_orientation_lost, true, __ATOMIC_RELEASE);
 				printf("slpi: %u: THE SENSOR DSP SAYS IT HAS GIVEN UP\n", step);
 				show_crash_reason();
 				break;
@@ -2073,6 +2078,20 @@ glink_room(void)
 	return room < GLINK_RESERVE ? 0 : room - GLINK_RESERVE;
 }
 
+/* After ten quiet polls, wait for an outbound message or the next DSP check. */
+#define LINK_QUIET 10
+static uint32_t link_idle_ms;
+static uint32_t link_kick;
+
+static void
+link_wake(void)
+{
+	if (link_idle_ms != 0) {
+		__atomic_add_fetch(&link_kick, 1, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&link_kick);
+	}
+}
+
 static bool
 glink_put(const void *first, uint32_t first_length, const void *second, uint32_t second_length)
 {
@@ -2092,6 +2111,7 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	settle();
 	wr(ipcc.base + IPCC_SEND, IPCC_SLPI << 16 | IPCC_GLINK);
 	glink.said++;
+	link_wake();
 	return true;
 }
 
@@ -3856,17 +3876,37 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct smp2p words, last;
 	struct glink_packet *packet;
 	bool gave_up = false;
+	uint32_t quiet = 0, kicks = 0, rings = doorbell.glink + doorbell.smp2p, heard = 0;
 
+	thread_set_thread_name(current_thread(), "slpi-glink");
+	if (link_idle_ms != 0) {
+		printf("slpi: link: checks every %u ms after %u quiet polls (glink_idle)\n", link_idle_ms, LINK_QUIET);
+	}
 	bzero(&last, sizeof(last));
-	dsp_words(&last);
 	while (link_wanted) {
-		sleep_us(1000);
+		bool busy = false;
+
+		if (link_idle_ms != 0 && quiet >= LINK_QUIET) {
+			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, link_idle_ms, NSEC_PER_MSEC);
+			if (!link_wanted || __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE) != kicks) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+			if (!link_wanted) {
+				break;
+			}
+		} else {
+			sleep_us(1000);
+		}
 		doorbells();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
+			busy = true;
 			last = words;
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
 				gave_up = true;
+				__atomic_store_n(&see_orientation_lost, true, __ATOMIC_RELEASE);
 				printf("slpi: link: THE SENSOR DSP SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
 				show_crash_reason();
 			}
@@ -3876,6 +3916,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 
 			lck_mtx_lock(&glink_lock);
 			glink_pump();
+			busy |= glink.heard != heard;
+			heard = glink.heard;
 			packet = NULL;
 			for (unsigned c = 0; c < CHANNELS && packet == NULL; c++) {
 				struct glink_channel *channel = &glink.channel[c];
@@ -3895,7 +3937,17 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			} else if (from == CHANNEL_FASTRPC) {
 				rpc_input(packet->data, packet->length);
 			}
+			busy = true;
 			kfree_data(packet, sizeof(*packet) + packet->length);
+		}
+		if (link_idle_ms != 0) {
+			uint32_t next_kicks = __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE);
+			uint32_t next_rings = doorbell.glink + doorbell.smp2p;
+
+			busy |= next_kicks != kicks || next_rings != rings;
+			kicks = next_kicks;
+			rings = next_rings;
+			quiet = busy ? 0 : MIN(quiet + 1, LINK_QUIET);
 		}
 	}
 	link_runs = false;
@@ -3910,6 +3962,7 @@ link_stop(void)
 	rpc_end();                      /* (a call of ours that waits for an answer, next2 above all, gives up) */
 	if (link_runs) {
 		link_wanted = false;
+		link_wake();
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}
@@ -4005,6 +4058,7 @@ step_link(void)
 	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
 	lck_mtx_unlock(&glink_lock);
 	link_wanted = link_runs = true;
+	hakios_idle_arg("glink_idle", &link_idle_ms, HAKIOS_IDLE_GLINK);
 	if (kernel_thread_start(link_thread, NULL, &thread) != KERN_SUCCESS) {
 		link_wanted = link_runs = false;
 		printf("slpi: %u: no thread\n", step);
@@ -4236,16 +4290,15 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, als_events, CTLFLAG_RD | CTLFLAG_LOCKED, &see
  */
 #define SEE_MSG_ORIENT_EVENT    776
 static int see_orientation, see_orient_events;
-SYSCTL_INT(_kern_hakios, OID_AUTO, orientation, CTLFLAG_RD | CTLFLAG_LOCKED, &see_orientation, 0,
-    "the device's orientation, a UIDeviceOrientation (the sensor DSP's device_orient; 0: not known)");
+static LCK_MTX_DECLARE(see_samples_lock, &slpi_lock_group);
+static uint64_t see_accel_last;          /* starts when the controller first requests the heartbeat */
 SYSCTL_INT(_kern_hakios, OID_AUTO, orient_events, CTLFLAG_RD | CTLFLAG_LOCKED, &see_orient_events, 0,
     "how many orientations it has said so far");
 
 /*
- * Sensors for applications, each streaming only while somebody wants it: whoever does writes kern.hakios.NAME_lease
- * (any value) at least every 3 s, and see_control() switches the sensor on at its rate and off 3 s after the last
- * lease. The last reading is kern.hakios.NAME, struct hakios_rotv: the floats' bits as they came (the kernel does
- * no floating point). src/inject_ui.c makes the compass and CoreMotion of them.
+ * Applications renew kern.hakios.NAME_lease every 3 s to keep a stream on. The accelerometer also serves as the
+ * orientation heartbeat. kern.hakios.NAME and NAME_sample expose the last reading as struct hakios_rotv, with
+ * the AP receipt time in NAME_sample only. The floats are copied as bits for src/inject_motion.c.
  *   rotv    the device's rotation in the world: Qualcomm's "rotv" (the accelerometer, gyroscope and magnetometer
  *           fused and calibrated on the DSP; "geomag_rv", without the gyroscope, where there is no rotv) -- a
  *           quaternion x, y, z, w that turns the device's axes into east, north and up, as Android's rotation vector
@@ -4262,9 +4315,10 @@ struct hakios_rotv {
 	uint32_t value[6];              /* their bits: x, y, z (w, and an accuracy in radians, for a rotation) */
 	int32_t status;                 /* sns_std_sensor_sample_status: 0 unreliable, 1 low, 2 medium, 3 high; -1 none */
 	uint32_t on;                    /* the sensor is switched on */
-	uint64_t timestamp;             /* the DSP's, in its ticks */
+	uint64_t timestamp;             /* mach_absolute_time on receipt, zero in the legacy sysctls */
 };
 
+enum { SEE_ROTV, SEE_ACCEL, SEE_GYRO };
 static struct see_stream {
 	const char *name;               /* its sysctls' */
 	const char *types[2];           /* SEE's data types for it, the first that is there */
@@ -4272,22 +4326,77 @@ static struct see_stream {
 	uint64_t suid[2];
 	volatile bool named;
 	uint32_t shown;
-	volatile uint64_t lease_until;  /* now_us() */
+	uint64_t lease_until;           /* now_us(), accessed atomically */
 	struct hakios_rotv data;
 } streams[] = {
-	{ .name = "rotation", .types = { "rotv", "geomag_rv" }, .hz = 20, .data = { .status = -1 } },
-	{ .name = "accelerometer", .types = { "accel", NULL }, .hz = 50, .data = { .status = -1 } },
-	{ .name = "gyroscope", .types = { "gyro", NULL }, .hz = 50, .data = { .status = -1 } },
+	[SEE_ROTV] = { .name = "rotation", .types = { "rotv", "geomag_rv" }, .hz = 20, .data = { .status = -1 } },
+	[SEE_ACCEL] = { .name = "accelerometer", .types = { "accel", NULL }, .hz = 50, .data = { .status = -1 } },
+	[SEE_GYRO] = { .name = "gyroscope", .types = { "gyro", NULL }, .hz = 50, .data = { .status = -1 } },
 };
 #define STREAMS                 (sizeof(streams) / sizeof(streams[0]))
 
-static uint64_t now_us(void);
+/* oosexgang/hakios-xnu-kernel f56928e1: withdraw orientation for the rest of the run on sensor loss.
+ * device_orient reports on change, so check the periodic accelerometer under see_samples_lock.
+ */
+/*
+ * Boot-arg orient_heartbeat=1: the 2-second accelerometer heartbeat above (it keeps the 50 Hz stream on without an app
+ * lease and latches orientation unknown after a gap). Off by default on munch: a healthy run keeps its idle power and a
+ * short gap cannot stop auto-rotate for the rest of the run. DSP fatal/shutdown still withdraws orientation either way.
+ */
+static bool
+see_heartbeat_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		uint32_t value = 0;
+
+		PE_parse_boot_argn("orient_heartbeat", &value, sizeof(value));
+		on = value == 1;
+	}
+	return on == 1;
+}
+
+static void
+see_check_heartbeat(uint64_t now)
+{
+	uint64_t age;
+
+	if (see_heartbeat_on() && see_accel_last != 0 && now >= see_accel_last) {
+		absolutetime_to_nanoseconds(now - see_accel_last, &age);
+		if (age >= 2ull * NSEC_PER_SEC) {
+			__atomic_store_n(&see_orientation_lost, true, __ATOMIC_RELEASE);
+		}
+	}
+}
 
 static int
-stream_sysctl(__unused struct sysctl_oid *oidp, void *arg1, __unused int arg2, struct sysctl_req *req)
+orientation_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	struct hakios_rotv copy = ((struct see_stream *)arg1)->data;
+	int orientation;
 
+	lck_mtx_lock(&see_samples_lock);
+	see_check_heartbeat(mach_absolute_time());
+	orientation = __atomic_load_n(&see_orientation_lost, __ATOMIC_ACQUIRE) ? 0 :
+	    __atomic_load_n(&see_orientation, __ATOMIC_RELAXED);
+	lck_mtx_unlock(&see_samples_lock);
+	return SYSCTL_OUT(req, &orientation, sizeof(orientation));
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, orientation, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, orientation_sysctl,
+    "I", "the device's orientation as a UIDeviceOrientation (0: unknown)");
+
+static int
+stream_sysctl(__unused struct sysctl_oid *oidp, void *arg1, int stamped, struct sysctl_req *req)
+{
+	struct hakios_rotv copy;
+
+	lck_mtx_lock(&see_samples_lock);
+	copy = ((struct see_stream *)arg1)->data;
+	lck_mtx_unlock(&see_samples_lock);
+	if (!stamped) {
+		copy.timestamp = 0;
+	}
 	return SYSCTL_OUT(req, &copy, sizeof(copy));
 }
 
@@ -4295,10 +4404,11 @@ static int
 stream_lease_sysctl(struct sysctl_oid *oidp, void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	struct see_stream *s = arg1;
-	int leased = s->lease_until > now_us(), error = sysctl_handle_int(oidp, &leased, 0, req);
+	int leased = __atomic_load_n(&s->lease_until, __ATOMIC_RELAXED) > now_us();
+	int error = sysctl_handle_int(oidp, &leased, 0, req);
 
 	if (error == 0 && req->newptr != USER_ADDR_NULL) {
-		s->lease_until = now_us() + STREAM_LEASE_US;
+		__atomic_store_n(&s->lease_until, now_us() + STREAM_LEASE_US, __ATOMIC_RELAXED);
 	}
 	return error;
 }
@@ -4315,6 +4425,12 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gyro, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_
     "S,hakios_rotv", "the gyroscope, rad/s about the device's axes (struct hakios_rotv)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gyro_lease, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &streams[2], 0,
     stream_lease_sysctl, "I", "write anything to want the gyroscope for 3 s more");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, rotv_sample, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, &streams[SEE_ROTV], 1, stream_sysctl,
+    "S,hakios_rotv", "the latest rotation sample with its AP receipt time");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, accel_sample, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, &streams[SEE_ACCEL], 1, stream_sysctl,
+    "S,hakios_rotv", "the latest accelerometer sample with its AP receipt time");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gyro_sample, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, &streams[SEE_GYRO], 1, stream_sysctl,
+    "S,hakios_rotv", "the latest gyroscope sample with its AP receipt time");
 
 static struct {
 	uint32_t node, port;            /* the service's */
@@ -4530,9 +4646,37 @@ see_stream_of(uint64_t low, uint64_t high)
 	return NULL;
 }
 
+/* oosexgang/hakios-xnu-kernel 6ebc2f59: publish sequence, AP receipt time and values together. */
+static void
+see_publish_sample(struct see_stream *st, const uint32_t value[6], uint32_t count, int32_t status, uint64_t received)
+{
+	bool show;
+
+	lck_mtx_lock(&see_samples_lock);
+	if (st == &streams[SEE_ACCEL] && see_accel_last != 0 && received >= see_accel_last && count >= 3 &&
+	    (value[0] & 0x7f800000) != 0x7f800000 && (value[1] & 0x7f800000) != 0x7f800000 &&
+	    (value[2] & 0x7f800000) != 0x7f800000) {
+		/* A late reading must not hide a gap between orientation polls. */
+		see_check_heartbeat(received);
+		see_accel_last = received;
+	}
+	memcpy(st->data.value, value, sizeof(st->data.value));
+	st->data.count = count;
+	st->data.status = status;
+	st->data.timestamp = received;
+	st->data.sequence++;
+	show = st->shown++ < 4;
+	lck_mtx_unlock(&see_samples_lock);
+	if (show) {
+		tell("slpi: see: the %s: %u floats %08x %08x %08x %08x, status %d\n", st->name, count, value[0], value[1],
+		    value[2], value[3], status);
+	}
+}
+
 static void
 see_event(const uint8_t *data, uint32_t length)
 {
+	uint64_t received = mach_absolute_time();
 	struct pb_field f, e, g;
 	uint32_t at = 0;
 	uint64_t from_low = 0, from_high = 0;   /* the sensor the events are from (field 1, before them) */
@@ -4624,16 +4768,18 @@ see_event(const uint8_t *data, uint32_t length)
 			static const int orientation[4] = { 1, 3, 2, 4 };
 			uint32_t pat = 0;
 			int64_t state = -1;
+			int value;
 
 			while (pb_next(payload, payload_length, &pat, &g)) {
 				if (g.number == 1 && g.wire == 0) {
 					state = (int64_t)g.value;     /* (an enum: -1 is ten bytes of varint, all ones) */
 				}
 			}
-			see_orientation = state >= 0 && state < 4 ? orientation[state] : 0;
+			value = state >= 0 && state < 4 ? orientation[state] : 0;
+			__atomic_store_n(&see_orientation, value, __ATOMIC_RELAXED);
 			see_orient_events++;
 			if (see_orient_events <= 40) {
-				printf("slpi: see: THE ORIENTATION: state %lld, so UIDeviceOrientation %d\n", state, see_orientation);
+				printf("slpi: see: THE ORIENTATION: state %lld, so UIDeviceOrientation %d\n", state, value);
 			}
 		} else if (msg_id == SEE_MSG_SENSOR_EVENT && payload != NULL && see_stream_of(from_low, from_high) != NULL) {
 			/* sns_std_sensor_event { repeated float data = 1 (packed or not); status = 2 } */
@@ -4653,15 +4799,7 @@ see_event(const uint8_t *data, uint32_t length)
 					status = (int32_t)g.value;
 				}
 			}
-			memcpy(st->data.value, value, sizeof(value));
-			st->data.count = n;
-			st->data.status = status;
-			__asm__ volatile ("dmb ish" ::: "memory");
-			st->data.sequence++;
-			if (st->shown++ < 4) {
-				tell("slpi: see: the %s: %u floats %08x %08x %08x %08x, status %d\n", st->name, n, value[0], value[1],
-				    value[2], value[3], status);
-			}
+			see_publish_sample(st, value, n, status, received);
 		} else if (msg_id == SEE_MSG_SENSOR_EVENT && payload != NULL) {
 			uint32_t pat = 0, first = 0, floats = 0;
 
@@ -4816,7 +4954,7 @@ see_orient_on(void)
 		sleep_ms(1);
 	}
 	printf("slpi: %u: the orientation is on (sysctl kern.hakios.orientation): %d, after %d events in the first 3 s\n", step,
-	    see_orientation, see_orient_events);
+	    __atomic_load_n(&see_orientation, __ATOMIC_RELAXED), see_orient_events);
 }
 
 /* A whole number as a float's bits (1 .. 2^24), without the FPU: 2^exponent times 1.fraction. */
@@ -4867,8 +5005,8 @@ see_streams_lookup(void)
 
 /*
  * After the steps, while the DSP stays on (this thread, which made the requests of the steps: the link's thread
- * takes the answers): the rotation vector switched on while it is leased, off when it is not, checked five
- * times a second.
+ * takes the answers): check application leases five times a second. Keep the accelerometer running
+ * while it serves as the orientation heartbeat.
  */
 static void
 see_control(void)
@@ -4876,7 +5014,19 @@ see_control(void)
 	while (dsp_started && !leaving) {
 		for (unsigned k = 0; k < STREAMS; k++) {
 			struct see_stream *st = &streams[k];
-			bool want = now_us() < st->lease_until;
+			bool want = now_us() < __atomic_load_n(&st->lease_until, __ATOMIC_RELAXED);
+
+			if (k == SEE_ACCEL && see_heartbeat_on()) {
+				lck_mtx_lock(&see_samples_lock);
+				uint64_t now = mach_absolute_time();
+
+				if (see_accel_last == 0) {
+					see_accel_last = now;
+				}
+				see_check_heartbeat(now);
+				lck_mtx_unlock(&see_samples_lock);
+				want |= !__atomic_load_n(&see_orientation_lost, __ATOMIC_ACQUIRE);
+			}
 
 			if (st->named && want != (st->data.on != 0)) {
 				uint8_t rate[5] = { 0x0d };     /* sns_std_sensor_config { float sample_rate = 1 } */
@@ -4887,8 +5037,10 @@ see_control(void)
 				error = want ? see_request(st->suid[0], st->suid[1], SEE_MSG_STREAM, rate, sizeof(rate)) :
 				    see_request(st->suid[0], st->suid[1], SEE_MSG_DISABLE, NULL, 0);
 				if (error == 0 && see_wait_answer()) {
+					lck_mtx_lock(&see_samples_lock);
 					st->data.on = want;
 					st->shown = 0;
+					lck_mtx_unlock(&see_samples_lock);
 					tell("slpi: the %s %s, %u readings a second\n", st->name, want ? "on" : "off", want ? st->hz : 0);
 				} else {
 					tell("slpi: the %s NOT SWITCHED %s (%d, result %u, error %u)\n", st->name, want ? "ON" : "OFF", error,
@@ -5083,17 +5235,6 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned waited = 0; waited < 300 && rootvnode == NULLVP; waited++) {
 		sleep_ms(200);
 	}
-	/*
-	 * The light sensor in the registry for MobileGestalt (iokit/Kernel/hakios.sensors.cpp) before launchd has started
-	 * anybody who asks -- its readings come once the DSP is up, some 20 s on.
-	 */
-	{
-		/* (munch: iokit/Kernel/hakios.sensors.cpp, the registry's light sensor for Auto-Brightness, is not built yet:
-		 * the readings still come through kern.hakios.als_millilux; ENOSYS says it is not there) */
-		int error = ENOSYS;
-
-		tell("slpi: the light sensor %s in the registry for the system (%d)\n", error == 0 ? "is" : "IS NOT", error);
-	}
 	run_steps();
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		services += qrtr_servers[i].there;
@@ -5132,6 +5273,12 @@ hakios_slpi_init(void)
 	slpi_memory = HAKIOS_SLPI_MEMORY;
 	slpi_memory_size = HAKIOS_SLPI_SIZE;
 	if (last_step == 0) {
+		extern int hakios_als_publish(void);
+		int error = hakios_als_publish();
+
+		if (error != 0) {
+			tell("slpi: could not publish the light sensor (%d)\n", error);
+		}
 		/* all of it, on a thread of its own, and left up */
 		last_step = STEPS;
 		keep = true;

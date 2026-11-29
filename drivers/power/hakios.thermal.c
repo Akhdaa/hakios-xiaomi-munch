@@ -1,6 +1,9 @@
 /*
  * The SoC's temperature sensors: sysctl kern.hakios.thermal_*, a line in the log, and a stop for a phone that is
- * getting too hot to be left alone. Only with boot-arg thermal=1.
+ * getting too hot to be left alone. Munch enables it with cpufreq by default, and thermal=0 turns it off.
+ *
+ * Munch's per-group caps, battery pressure and thermal_hold are adapted from xiongnemo/hakios-alioth.
+ * They run alongside Munch's prime, GPU, and emergency trips and use Munch's TSENS mapping.
  *
  * What is here. The chip has two blocks of temperature sensors ("TSENS", dt: tsens@c222000 and tsens@c223000,
  * compatible qcom,tsens26xx, which Linux's tsens-v2.c drives): 15 sensors in the first (the CPU cores, the CPU
@@ -27,10 +30,10 @@
  *     hottest sensor crosses a multiple of 5 degrees upwards from 60;
  *   - the slowing down, on the POCO F4: from thermal_slow degrees (default 90) the prime core goes back to its old limit
  *     of 2361 MHz and stays there until the hottest sensor is under thermal_slow - 10 (hakios_cpufreq_hot()). That limit
- *     is what the phone ran at for days; cpufreq_prime_mhz above it is what this is here for. Nothing else is slowed:
- *     the GPU runs at its one speed, and for that the stop is the protection;
+ *     is what the phone ran at for days; cpufreq_prime_mhz above it is what this is here for. GPU throttling
+ *     uses the same trip, and a per-group CPU cap accounts for local, package and battery temperature;
  *   - the stop: when the hottest valid sensor reads at least thermal_stop degrees three times in a row (default
- *     105; thermal_stop=0 turns the stop off), it says so and hands control back to the boot loader the way
+ *     105; thermal_stop=0 turns the stop off) over at least two seconds on Munch, it says so and hands control back to the boot loader the way
  *     "xl stop" does (the GPU, Wi-Fi and audio DSP given back first). The vendor slows the big cores at 110 degrees and the
  *     GPU at 95 on the F4; a hot phone is hot for minutes after.
  *
@@ -40,8 +43,10 @@
  * thermal=1 must not be given there: it has no such blocks, and a load from an address it does not map faults.
  *
  * Boot-args:
- *   thermal=1          read the sensors
- *   thermal_poll=<ms>  how often (200 to 60000; 2000)
+ *   thermal=1          read the sensors and apply caps (implicit with cpufreq on Munch)
+ *   thermal=2          monitor sensors and emergency trips without setting performance caps
+ *   thermal_poll=<ms>  how often (200 to 60000; 250 on Munch, 2000 otherwise)
+ *   thermal_hold=<s>   time below the moderate threshold plus margin before returning to nominal (0 to 60; 0)
  *   thermal_log=<s>    a summary line this often (0: only on a rise; 60)
  *   thermal_stop=<C>   stop the run at this temperature (0: never; 105)
  *   thermal_slow=<C>   slow the prime core from this temperature (0: never; 90)
@@ -60,11 +65,14 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
 extern void loader_return(void);
+extern void hakios_munch_torch_stop(void) __attribute__((weak));
 extern void hakios_var_save_on_return(void);
 extern void hakios_adreno_stop(void);
 extern void hakios_wifi_stop(void);
 extern void hakios_adsp_stop(void);
 extern void hakios_cpufreq_hot(bool hot);
+extern bool hakios_cpufreq_thermal(uint32_t domain, int step, unsigned ceiling_pct, bool *lowered);
+extern bool hakios_battery_fresh_temperature(int *tenths);
 extern void hakios_adreno_hot(bool hot);
 
 SYSCTL_DECL(_kern_hakios);
@@ -91,6 +99,11 @@ say(const char *format, ...)
 #define TM_VALID                (1u << 21)
 #define TEMP_MIN_TENTHS         (-400)
 #define TEMP_MAX_TENTHS         1600
+#define TSENS_TRIES             4
+#define THERMAL_DOMAINS         3
+#define THERMAL_BATTERY_WARM    450
+#define THERMAL_BATTERY_HOT     500
+#define THERMAL_BATTERY_DANGER  580
 
 /* made by tools/dt-thermal.py from the phone's device tree: name, block, sensor, slow down at, gives up at (millidegrees) */
 struct sensor_info {
@@ -171,12 +184,14 @@ static int32_t tenths[MAX_SENSORS];                /* the last good reading; INT
 static uint32_t poll_ms = 2000, log_seconds = 60, stop_celsius = 105, slow_celsius = 90;
 static uint64_t last_log, reads;
 static int strikes, last_step;
-static bool stopping, slowed;
+static bool stopping, slowed, thermal_control, munch_thermal;
+static uint32_t thermal_hold;
+static uint64_t blind_since, cool_since[THERMAL_DOMAINS], calm_since, critical_since;
 
 static int thermal_max_mc = -273000;
 static char thermal_hottest[16] = "";
 static char thermal_list[MAX_SENSORS * 16 + 8];
-static int thermal_reads_value, thermal_running, thermal_pressure;
+static int thermal_reads_value, thermal_running, thermal_pressure, thermal_throttles;
 
 SYSCTL_INT(_kern_hakios, OID_AUTO, thermal_max_mc, CTLFLAG_RD | CTLFLAG_LOCKED, &thermal_max_mc, 0,
     "the hottest valid temperature sensor of the SoC, in millidegrees (-273000: none read)");
@@ -188,7 +203,9 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, thermal_reads, CTLFLAG_RD | CTLFLAG_LOCKED, &
 SYSCTL_STRING(_kern_hakios, OID_AUTO, thermal, CTLFLAG_RD | CTLFLAG_LOCKED, thermal_list, 0, "the same, for thermald show");
 SYSCTL_INT(_kern_hakios, OID_AUTO, thermal_running, CTLFLAG_RD | CTLFLAG_LOCKED, &thermal_running, 0, "1: the sensors are being read");
 SYSCTL_INT(_kern_hakios, OID_AUTO, thermal_pressure, CTLFLAG_RD | CTLFLAG_LOCKED, &thermal_pressure, 0,
-    "iOS's scale: 0 nominal, 1 moderate, 2 heavy, 3 trapping");
+    "iOS's scale: 0 nominal, 1 moderate, 2 heavy, 3 trapping, 4 sleeping");
+SYSCTL_INT(_kern_hakios, OID_AUTO, thermal_throttles, CTLFLAG_RD | CTLFLAG_LOCKED, &thermal_throttles, 0,
+    "number of reductions to a CPU group's thermal cap");
 
 /* For other drivers (a GPU or modem that wants to back off): the hottest temperature, in millidegrees; -273000: not read. */
 int
@@ -207,19 +224,156 @@ text_of(char *out, size_t size, int32_t tenth)
 	snprintf(out, size, "%s%d.%d", (tenth < 0 && whole == 0) ? "-" : "", whole, frac < 0 ? -frac : frac);
 }
 
+static int32_t
+read_sensor(const struct sensor_info *sensor)
+{
+	vm_offset_t addr = tm_va[sensor->tm == REFERENCE_TM0 ? 0 : 1] + TM_STATUS(sensor->number);
+
+	for (unsigned attempt = 0; attempt < TSENS_TRIES; attempt++) {
+		uint32_t status = *(volatile uint32_t *)addr;
+		int32_t value = (int32_t)(status << 20) >> 20;
+
+		if ((status & TM_VALID) && value >= TEMP_MIN_TENTHS && value <= TEMP_MAX_TENTHS) {
+			return value;
+		}
+	}
+	return INT32_MIN;
+}
+
+/* TSENS0 sensors 5 and 6 measure the shared CPU package. */
+static int
+cpu_domain(const struct sensor_info *sensor)
+{
+	if (sensor->tm != REFERENCE_TM0 || sensor->number == 0 || sensor->number > 14) {
+		return -1;
+	}
+	if (sensor->number <= 4) {
+		return 0;
+	}
+	if (sensor->number <= 6) {
+		return -1;
+	}
+	return sensor->number <= 12 ? 1 : 2;
+}
+
+static uint64_t
+elapsed_ns(uint64_t now, uint64_t since)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(now - since, &ns);
+	return ns;
+}
+
+static int
+munch_thermal_step(const int32_t *sample, int32_t hottest, uint64_t now, int level)
+{
+	int excess[THERMAL_DOMAINS] = { INT32_MIN, INT32_MIN, INT32_MIN };
+	int package = INT32_MIN, worst, battery = INT32_MIN;
+	bool cpu_seen = false, limited = false;
+	static bool has_reported[MAX_SENSORS], was_missing;
+	bool missing = false;
+
+	/* oosexgang/hakios-xnu-kernel 5d5b7e3c: intermittent TSENS loss must not relax EPSS caps. */
+	for (unsigned i = 0; i < nsensors; i++) {
+		if (sample[i] == INT32_MIN) {
+			missing |= has_reported[i];
+			continue;
+		}
+		has_reported[i] = true;
+		int domain = cpu_domain(&sensors[i]);
+		bool cpu = sensors[i].tm == REFERENCE_TM0 && sensors[i].number >= 1 && sensors[i].number <= 14;
+		int over = sample[i] - MIN(sensors[i].slow_mc / 100, cpu ? 950 : 1000);
+
+		cpu_seen |= cpu;
+		if (domain >= 0) {
+			excess[domain] = MAX(excess[domain], over);
+		} else {
+			package = MAX(package, over);
+		}
+	}
+	if (missing && !was_missing) {
+		say("thermal: a previously readable sensor is missing; holding frequency caps\n");
+	}
+	was_missing = missing;
+	if (cpu_seen) {
+		blind_since = 0;
+	} else if (blind_since == 0) {
+		blind_since = now;
+	}
+	bool blind = blind_since != 0 && elapsed_ns(now, blind_since) >= 5 * NSEC_PER_SEC;
+	bool critical = stop_celsius != 0 && hottest >= (int)stop_celsius * 10;
+	bool hot_battery = hakios_battery_fresh_temperature(&battery) && battery >= THERMAL_BATTERY_HOT;
+	unsigned ceiling = critical || (hot_battery && battery >= THERMAL_BATTERY_DANGER) ? 0 :
+	    hot_battery || blind ? 50 : 100;
+
+	worst = package;
+	for (unsigned d = 0; d < THERMAL_DOMAINS; d++) {
+		int over = MAX(excess[d], package), step = 0;
+		bool lowered;
+		worst = MAX(worst, over);
+		if (!thermal_control) {
+			continue;
+		}
+		if (over >= 0 || ceiling < 100 || !cpu_seen || missing) {
+			step = over >= 50 ? -3 : over >= 0 ? -1 : 0;
+			cool_since[d] = 0;
+		} else if (over < -50) {
+			if (cool_since[d] == 0) {
+				cool_since[d] = now;
+			} else if (elapsed_ns(now, cool_since[d]) >= NSEC_PER_SEC) {
+				step = 1;
+				cool_since[d] = now;
+			}
+		} else {
+			cool_since[d] = 0;
+		}
+		limited |= hakios_cpufreq_thermal(d, step, ceiling, &lowered);
+		if (lowered) {
+			thermal_throttles++;
+		}
+	}
+
+	if (critical) {
+		level = 4;
+	} else if (battery >= THERMAL_BATTERY_DANGER) {
+		level = MAX(level, 3);
+	} else if (hot_battery || blind || limited || worst >= 0) {
+		level = MAX(level, 2);
+	} else if (battery >= THERMAL_BATTERY_WARM || worst >= -100) {
+		level = MAX(level, 1);
+	}
+
+	if (thermal_hold != 0 && level == 0 && thermal_pressure > 0) {
+		bool calm = cpu_seen && worst < -130 && hottest < 770 && battery < THERMAL_BATTERY_WARM - 30;
+
+		if (!calm) {
+			calm_since = 0;
+		} else if (calm_since == 0) {
+			calm_since = now;
+		}
+		if (calm_since == 0 || elapsed_ns(now, calm_since) < thermal_hold * NSEC_PER_SEC) {
+			level = 1;
+		}
+	} else {
+		calm_since = 0;
+	}
+	return level;
+}
+
 static void
 look(void)
 {
-	int32_t hottest = INT32_MIN;
+	int32_t hottest = INT32_MIN, sample[MAX_SENSORS];
 	unsigned hot = 0, good = 0;
+	uint64_t now = mach_absolute_time(), seconds;
 	char list[sizeof(thermal_list)], one[16];
 
 	list[0] = 0;
 	for (unsigned i = 0; i < nsensors; i++) {
-		uint32_t status = *(volatile uint32_t *)(tm_va[sensors[i].tm == REFERENCE_TM0 ? 0 : 1] + TM_STATUS(sensors[i].number));
-		int32_t value = (int32_t)(status << 20) >> 20;
+		int32_t value = sample[i] = read_sensor(&sensors[i]);
 
-		if (!(status & TM_VALID) || value < TEMP_MIN_TENTHS || value > TEMP_MAX_TENTHS) {
+		if (value == INT32_MIN) {
 			continue;
 		}
 		tenths[i] = value;
@@ -238,14 +392,23 @@ look(void)
 	}
 	reads++;
 	thermal_reads_value = (int)reads;
+	int level = hottest >= 1000 ? 3 : hottest >= 900 ? 2 : hottest >= 800 ? 1 : 0;
+
+	if (munch_thermal) {
+		level = munch_thermal_step(sample, hottest, now, level);
+	}
 	if (good == 0) {
+		/* Missing samples do not count toward the emergency trip or lower a published pressure. */
+		strikes = 0;
+		critical_since = 0;
+		thermal_pressure = MAX(thermal_pressure, level);
 		return;
 	}
+	thermal_pressure = level;
 	strlcpy(thermal_list, list, sizeof(thermal_list));
 	strlcpy(thermal_hottest, sensors[hot].name, sizeof(thermal_hottest));
 	thermal_max_mc = hottest * 100;
 
-	uint64_t now = mach_absolute_time(), seconds;
 	int step = hottest >= 600 ? hottest / 50 : 0;           /* a step each 5 degrees from 60 */
 
 	absolutetime_to_nanoseconds(now - last_log, &seconds);
@@ -256,8 +419,7 @@ look(void)
 		last_log = now;
 	}
 	last_step = step;
-	thermal_pressure = hottest >= 1000 ? 3 : hottest >= 900 ? 2 : hottest >= 800 ? 1 : 0;
-	if (slow_celsius != 0 && !slowed && hottest >= (int32_t)slow_celsius * 10) {
+	if (thermal_control && slow_celsius != 0 && !slowed && hottest >= (int32_t)slow_celsius * 10) {
 		slowed = true;
 		text_of(one, sizeof(one), hottest);
 		say("thermal: %s reads %s C, at or above thermal_slow=%u: the prime core is slowed\n", sensors[hot].name, one, slow_celsius);
@@ -272,15 +434,22 @@ look(void)
 	}
 
 	if (stop_celsius != 0 && hottest >= (int32_t)stop_celsius * 10) {
+		if (strikes == 0) {
+			critical_since = now;
+		}
 		strikes++;
 	} else {
 		strikes = 0;
+		critical_since = 0;
 	}
-	if (strikes >= 3 && !stopping) {
+	if (strikes >= 3 && (!munch_thermal || elapsed_ns(now, critical_since) >= 2 * NSEC_PER_SEC) && !stopping) {
 		stopping = true;
 		text_of(one, sizeof(one), hottest);
-		say("\n--- thermal: %s reads %s C, at or above thermal_stop=%u three times in a row: back to the loader ---\n",
+		say("\n--- thermal: %s reads %s C, at or above thermal_stop=%u during the emergency confirmation window: back to the loader ---\n",
 		    sensors[hot].name, one, stop_celsius);
+		if (hakios_munch_torch_stop != NULL) {
+			hakios_munch_torch_stop();
+		}
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
 		hakios_wifi_stop();
@@ -303,14 +472,23 @@ __startup_func
 static void
 thermal_init(void)
 {
-	uint32_t enabled = 0, value;
+	uint32_t mode = 0, cpufreq = 0, value;
 
-	if (!PE_parse_boot_argn("thermal", &enabled, sizeof(enabled)) || !enabled) {
+	munch_thermal = hakios_soc_is("sm8250");
+	if (munch_thermal && PE_parse_boot_argn("cpufreq", &cpufreq, sizeof(cpufreq)) && cpufreq != 0) {
+		mode = 1;
+	}
+	PE_parse_boot_argn("thermal", &mode, sizeof(mode));
+	if (mode == 0) {
 		return;
 	}
-	if (hakios_soc_is("sm8250")) {
+	thermal_control = mode != 2;
+	if (munch_thermal) {
 		sensors = sensors_sm8250;
 		nsensors = sizeof(sensors_sm8250) / sizeof(sensors_sm8250[0]);
+		poll_ms = 250;
+		PE_parse_boot_argn("thermal_hold", &thermal_hold, sizeof(thermal_hold));
+		thermal_hold = MIN(thermal_hold, 60);
 	} else if (!hakios_soc_is("sc7280")) {
 		return;                                 /* (another device's sensors are elsewhere, or there are none) */
 	}
