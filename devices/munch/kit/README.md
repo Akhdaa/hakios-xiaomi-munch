@@ -78,5 +78,7 @@ calibration. On a Windows drive under WSL, restrict access to your account with 
 - Only the POCO F4 (`munch`). Another phone is refused before anything is done to it.
 - Tested on HyperOS `OS4.0.24.0` firmware. The memory regions XBL leaves can move between firmware versions; if the
   kernel stops early on another version, say which one in an issue.
-- A boot can reset back to Android in its first seconds. The cause is not known: start it again.
+- A boot that resets back to Android in its first seconds has not been seen since kit 1.2 (the likely cause, in the camera's SMMU code, is
+  fixed). If it happens, say so in an issue with what you were doing.
+- The modem is not started by the kit: no calls, SMS or mobile data.
 - iOS runs from RAM: settings and data are gone after a reboot.

@@ -7,8 +7,8 @@ Adreno 650, UFS. Apple's open-source Darwin kernel (XNU, xnu-8796.121.2) with an
 It runs from RAM: the phone is started with `fastboot boot`, nothing is flashed, no partition is written, and a
 reboot gives the phone back to Android. This is a research bench with known defects, not a daily system.
 
-**This branch.** `SM8250-AC` holds the port: HakiOS's tree with the device under `devices/munch/` and the changes
-the port needed in the common tree. `main` is upstream as it was forked.
+`main` holds the port: HakiOS's tree with the device under `devices/munch/` and the changes the port needed in the
+common tree.
 
 ## What works
 
@@ -18,20 +18,20 @@ the port needed in the common tree. `main` is upstream as it was forked.
 | Part | State | In short |
 |---|---|---|
 | Boot | works | Mu-Silicium UEFI and the loader by `fastboot boot`; the system image uploaded to RAM (about 100 s); several kernels per loader session |
-| Display | works | 1080 x 2400 at 120 Hz (`panel_hz=120 fb_hz=120 fb_back=1 fb_bl_ramp=1`, the kit's default; `PANEL_HZ=60` for 60 Hz), run on one phone; physical brightness from Settings and Control Center, smooth over the whole slider |
+| Display | works | 1080 x 2400 at 120 Hz (`panel_hz=120 fb_hz=120 fb_back=1`, the kit's default; `PANEL_HZ=60` for 60 Hz), run on one phone; physical brightness from Settings and Control Center, smooth over the whole slider and kept after a lock; Night Shift (shown at 65 %, `fb_night`) |
 | Touch | works | FocalTech FT3658U on SPI, 10 fingers |
 | Buttons | works | power and volume |
 | CPU | works | all 8 cores; each group's clock follows its load (`cpugov`, schedutil-like with the device tree's frequency tables); lower caps with the screen off |
 | GPU | works | Adreno 650 through Mesa (OpenGL ES), the default; clock follows the load between 305 and 670 MHz (`gpu_dcvs`). System Check's GPU tab: 82 of 83 on the first run after boot (`scenekit.default` is short of 30 frames a second), 83 of 83 when run again |
 | Metal | partial | with `metal=1` installed apps get a Metal device through Mesa (adapted from [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)); System Check's Metal tab (its 98 tests, built from source at 580e9ec): 94 pass, 3 skipped, 1 fails by design (`metal.services`). The desktop stays on OpenGL ES |
 | Wi-Fi | works | QCA6390 on PCIe 0 with the phone's own firmware; joins a network from Settings |
-| Bluetooth | works | QCA6390 on QUP0 SE6, on by default (`munch_bt=4`, bluetoothd and BlueTool in the standard image); earbuds pair and connect from Settings and play A2DP (AAC-LC) |
+| Bluetooth | works | QCA6390 on QUP0 SE6, on by default (`munch_bt=4`, bluetoothd and BlueTool in the standard image); earbuds and speakers pair and connect from Settings and play A2DP; the kit takes iOS's audio plug-in for it from your own IPSW |
 | Sound | works | both speakers (TFA9874) through the audio DSP |
 | Microphone | works | WCD938x ADC1 over SoundWire into decimator 0 (`mic=4`): Voice Memos records |
-| Camera | partial | OV64B40 wide and IMX596 front preview in Camera.app; the OV8856 ultra-wide is not started |
-| Flashlight | works | from Control Center, with its levels (`munch_torch=3`) |
+| Camera | partial | OV64B40 wide and IMX596 front preview in Camera.app, switching between the two works; the PLL's rails are voted for at the munch Android kernel's levels; the OV8856 ultra-wide is not started |
+| Flashlight | works | from Control Center, with its levels (`munch_torch=3`), without a time limit; a fault, 45 °C at the battery or the PMIC's alarm puts it out |
 | Haptics | works | Awinic AW86927 |
-| Sensors | works | the sensor DSP (`slpi=1`): ambient light, accelerometer, gyroscope, compass and rotation; the screen turns, and CoreMotion and the compass answer System Check and Compass. Auto-Brightness not yet |
+| Sensors | works | the sensor DSP (`slpi=1`): ambient light, accelerometer, gyroscope, compass and rotation; the screen turns, and CoreMotion and the compass answer System Check and Compass. Auto-Brightness drives the panel; the slider does not follow it, as on hakios-alioth |
 | Battery | works | level, voltage, current and temperature in the status bar; charges with `munch_charge=1` (charger watchdog petted, input 1500 mA, battery 1800 mA): 55 to 58 % in about 5 minutes on a wall charger; slow from a computer's port (500 mA) |
 | Auto-Lock | works | follows the Settings timeout; no dimming before the lock |
 | Thermal | partial | 25 sensors read; the prime core and the GPU slowed when hot; the stop at 105 °C not yet seen |
@@ -44,6 +44,11 @@ the port needed in the common tree. `main` is upstream as it was forked.
 
 Known problems: the music panel on the lock screen flickers (MediaRemoteUI crashes and is started again); a tear
 line can show while things move fast.
+
+Early reset: a system before commit 23eb6c1 could reset to Android about 6 to 12 seconds after the kernel started, in
+some boots only. The likely cause is the camera giving back SMMU match registers that another driver (the sound or the
+sensors' DSP) had taken since. With the fix 21 boots on 30 November, watched for 5 minutes each, all stayed up, some of
+them in the very order in which an earlier one had reset.
 
 ## What is here
 
@@ -132,7 +137,10 @@ Documentation of the port: [t.me/ProjectIseng](https://t.me/ProjectIseng) (Teleg
 ## Credits
 
 [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel) and its team (the kernel port, loader, common drivers,
-user space and hakios-metal), [Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) (UEFI), Mesa
+user space and hakios-metal), [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth) (the POCO F3 / K40
+port: GPU, Metal, display and camera code this port is adapted from),
+[dekefake/hackios-op8pro](https://github.com/dekefake/hackios-op8pro) (the OnePlus 8 Pro port: X55, MHI and Sahara),
+[Mu-Silicium](https://github.com/Project-Silicium/Mu-Silicium) (UEFI), Mesa
 (freedreno, ir3), Apple's open-source releases (xnu and friends), and Qualcomm's and Xiaomi's published Linux
 kernel sources for the hardware details.
 

@@ -4,31 +4,33 @@ HakiOS on the Xiaomi POCO F4: the XNU kernel with the iOS 16.5 user space, start
 `fastboot boot`. Nothing is flashed and no partition of the phone is written; a reboot brings Android back
 as it was. This is a bring-up for people who want to work on it, not a system for daily use.
 
-Status as of 11 November 2026 (Metal updated 18 November). "Works" means seen working on the phone, not only built.
+Status as of 30 November 2026. "Works" means seen working on the phone, not only built.
 
 ## What works
 
 | Part | State | Notes |
 |---|---|---|
 | Boot | works | Mu-Silicium UEFI and the loader by `fastboot boot`, the system image uploaded to RAM (about 100 s for 2.5 GB); several kernels in one loader session without uploading again |
-| Display | works | 1080 x 2400 at 60 Hz, with the camera hole kept black. Settings and Control Center change the physical DCS brightness with `panel=2 fb_backlight=1` and rebuilt userland. The normal range is 1–2047. The panel sleeps when blanked and wakes with the power key |
+| Display | works | 1080 x 2400 at 120 Hz by default in the kit (`panel_hz=120 fb_hz=120 fb_back=1`; `PANEL_HZ=60` for 60 Hz), with the camera hole kept black. The MDP runs at 400 MHz with MMCX, MC0 and SH0 voted through RPMh. Settings and Control Center change the physical brightness, smooth over the whole slider (11 bits). The panel switches to 120 Hz once early in the kernel's start, which can show as one flicker. The brightness comes back after a lock. Night Shift works; `fb_night=N` shows N percent of its tint (65 by default). It sleeps when blanked and wakes with the power key |
 | Touch | works | FocalTech FT3658U on SPI, 10 fingers |
 | Buttons | works | power and volume |
 | CPU | works | all 8 cores; each group's clock follows its load (`cpugov`, like schedutil with the device tree's frequency tables): idle 883 / 825 / 844 MHz, up to 1804 / 2419 / 2745 MHz; lower caps while the screen is off |
-| GPU | works | Adreno 650 through Mesa (OpenGL ES); the clock follows the load between 305 and 670 MHz (`gpu_dcvs`). The Metal backend passed copy/fill, compute and a sysmem offscreen triangle. Isolated Metal.framework copy/fill, compute and offscreen render passed |
-| Metal desktop | experimental | With `metal_driver=hakios metal=1` the CoreAnimation desktop draws through Metal on the A650 in a RAM test (17 November). Shader linkage no longer refuses pipelines and backboardd stays up. Each display surface is drawn into a driver-owned target and copied whole at each commit; by the owner's eyes this removed the duplicated/offset rows and black bands while moving. `metal_blit=0` turns that copy off. On 18 November, with a stage cache seeded on the host (`metal_cache=0` off), a damaged-region copy (`metal_damage=0` off) and `gpu_anim_floor=587`, the owner found it smoother but still a bit choppy. Reachability still shows a wrong (pink) area at the top; being fixed. Stand-ins now keep the same effect (`metal_ca_nearest=old` gives the old rule back). The real cameras (OV64B40, IMX596) and Bluetooth (460800 baud, a headset connected) work alongside Metal. GMEM and UBWC are off (`metal_noubwc=1`) |
+| GPU | works | Adreno 650 through Mesa (OpenGL ES), the default; the clock follows the load between 305 and 670 MHz (`gpu_dcvs`). System Check's GPU tab: 82 of 83 on the first run after boot (`scenekit.default` is short of 30 frames a second), 83 of 83 when run again |
+| Metal desktop | off | the desktop stays on OpenGL ES. With `metal=1` installed apps get a Metal device through Mesa (adapted from [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)); System Check's Metal tab (98 tests, built from source at 580e9ec): 94 pass, 3 skipped, 1 fails by design (`metal.services`) |
 | Wi-Fi | works | QCA6390 on PCIe 0 with the phone's own firmware; joins a network from Settings |
 | Sound | works | both speakers (TFA9874) through the audio DSP |
 | Haptics | works | Awinic AW86927 |
+| Sensors | works | the sensor DSP (`slpi=1`): ambient light, accelerometer, gyroscope, compass and rotation; CoreMotion and Compass answer. Auto-Brightness drives the panel (`AppleARMBacklight` and the light code are hakios-alioth's); the slider does not follow it, as there. `bl_auto_pct` scales it |
 | Battery | works | level, voltage, current and temperature from the fuel gauge, shown in the status bar. Charging works with `munch_charge=1` (19 November, RAM test): the PM8150B charger's watchdog is petted (its bite stopped charging before), and on a wall charger or charging port the input limit goes to 1500 mA and the battery current to 1800 mA, only through the charger channels this system owns. On a wall charger the level rose from 55 to 58 % in about 5 minutes; from a computer's port (500 mA) it charges slowly. `munch_charger_look=1` prints the charger's registers once, read only |
 | Auto-Lock | works | the kernel follows the Settings timeout via SpringBoard. Changing 1 Minute to 30 Seconds took effect in the same RAM session and locked after 30 s of inactivity. Dimming before lock is still open |
 | Sileo | works | with the `JB=1` image (Procursus bootstrap); SSH is installed but not tried |
-| Camera | partial | Real OV64B40 wide and IMX596 front previews work in Camera.app in the RAM test. With Bluetooth disabled, first frames arrived in about 0.67 s when switching to front and 2.2–2.4 s for wide. Wide digital zoom can stutter. DW9800V autofocus builds but still needs a hardware test. OIS and exposure compensation are unverified. OV8856 ultrawide answers the ID probe. The iPhone X camera configuration currently exposes wide and front only |
-| Flashlight | works | Control Center switches the PM8150L torch on and off and adjusts its level (`munch_torch=3 cam=5 cam_fake=1`). On 10 November the USB log confirmed four levels, 37 to 150 mA, and off at level 0. Timeout and loader return are still to check |
+| IPA Installer | works | installs an app from a file picked with Choose File |
+| Camera | partial | OV64B40 wide and IMX596 front previews work in Camera.app, switching included; the first frame came about 0.8 s (front) and 2.5 s (wide) after the start on 30 November. PLL0 is held up by an RPMh vote (MX at SVS_L1, MMCX at NOM; the levels are from the munch Android kernel). Only the SMMU match registers the hypervisor took are given back at the end. DW9800V autofocus is driven; OIS and exposure compensation are unverified. The OV8856 ultra-wide answers the ID probe; the iPhone X camera configuration exposes wide and front only |
+| Flashlight | works | Control Center switches the PM8150L torch on and off and adjusts its level (`munch_torch=3`). The switching sequence, the hardware safety timer off included, is hakios-alioth's; no software time limit (`torch_max_s` sets one). A fault, 45 °C at the battery or the PMIC's temperature alarm puts it out |
 | Thermal | partial | 25 sensors read; the prime core and the GPU are slowed when hot; the stop at 105 degrees has not been seen |
-| Microphone | not yet | the driver is built; switching it on (`mic=1`) breaks touch, so it is off |
-| Cellular | partial | the Snapdragon X55 on PCIe 2 (link gen 3 x2) boots to its mission mode in RAM tests (19 November): the boot loader over BHI (the OnePlus 8 Pro port's fix: MSI on, a cacheable SMMU buffer), the other 11 images over Sahara with the phone's own EFS, then QRTR with its 46 services, DMS online, NAS answering, and its carrier configurations (modem_pr/mcfg) over TFTP. It restarts itself about a minute after its mission, before it registers: no signal, SIM, Cellular pane or data yet. Enter the loader from Android (`adb reboot bootloader`): after a forced restart its link does not come up. The MHI host and Sahara are those of [hackios-op8pro](https://github.com/dekefake/hackios-op8pro) |
-| Bluetooth | partial | QCA6390 on QUP0 SE6. Settings discovers and connects Classic Bluetooth earbuds. A2DP AAC-LC played smoothly at 460800 baud. The Control Center tile and CoreBluetooth discovery are still open |
+| Microphone | works | WCD938x ADC1 over SoundWire into decimator 0 (`mic=4`): Voice Memos records |
+| Cellular | partial | the Snapdragon X55 on PCIe 2 (link gen 3 x2) boots to its mission mode in RAM tests (19 November): the boot loader over BHI (the OnePlus 8 Pro port's fix: MSI on, a cacheable SMMU buffer), the other 11 images over Sahara, then QRTR with its 46 services, DMS online, NAS answering, and its carrier configurations over TFTP. It restarted itself about a minute after its mission, before it registered: no signal, SIM, Cellular pane or data yet. The phone's own EFS is not used; a zeroed image stands in for it, and how the modem behaves with it is still to be tested. Enter the loader from Android (`adb reboot bootloader`): after a forced restart its link does not come up. The MHI host and Sahara are those of [hackios-op8pro](https://github.com/dekefake/hackios-op8pro) |
+| Bluetooth | works | QCA6390 on QUP0 SE6, on by default (`munch_bt=4`, bluetoothd and BlueTool in the standard image). Earbuds and speakers pair and connect from Settings and play A2DP (AAC-LC, 460800 baud). The kit takes iOS's audio plug-in from the user's own IPSW (`munch_bt_audio=1`). CoreBluetooth discovery is still open |
 | Deep sleep | not yet | idle cores wait in WFI; no power collapse, no system suspend |
 | Passcode, Apple ID, Face ID | not yet | there is no Secure Enclave |
 | Persistent data | by design not | everything lives in RAM; a reboot loses it |
@@ -36,6 +38,11 @@ Status as of 11 November 2026 (Metal updated 18 November). "Works" means seen wo
 Known problems: the music panel on the lock screen flickers (its process, MediaRemoteUI, crashes and is
 started again); a tear line can show while things move fast; a run that ends on a core other than the boot
 core used to hang and is believed fixed.
+
+Early reset: before commit 23eb6c1 some boots reset to Android about 6 to 12 seconds after the kernel's start. The camera
+tries four SMMU match registers, the hypervisor takes two, and the end of a camera stream used to write all four back,
+over a driver that had taken one of the other two since: in the boot whose log reached the end, the sound's (stream
+0x1801). With the fix 21 boots on 30 November, watched for 5 minutes each, all stayed up, some of them in the same order.
 
 ## What you need
 
