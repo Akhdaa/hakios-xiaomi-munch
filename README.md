@@ -13,6 +13,29 @@ How to use it: [The kit](#the-kit-the-easy-way).
 `main` holds the port: HakiOS's tree with the device under `devices/munch/` and the changes the port needed in the
 common tree.
 
+## The kit (the easy way)
+
+[Releases](https://github.com/Akhdaa/hakios-xiaomi-munch/releases) has the **munch kit**, like
+[xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)'s: the prebuilt kernel, our userland and a
+Mu-Silicium build, half of a bootable package. The other half is made on your computer, from the iOS 16.5 IPSW (from
+Apple's servers, 6.2 GB) and your own phone's firmware (root, read only).
+
+1. Unzip the kit, connect the phone in Android with USB debugging on, and run `assemble.bat` (Windows with WSL) or
+   `bash assemble.sh` (Linux). It first asks about a partition backup, sensors, System Check, Sileo and Wi-Fi.
+2. Run `start.bat` in the `ios-munch` folder it makes.
+3. Hold Power to go back to Android.
+
+| Folder | What it is |
+|---|---|
+| `ios-munch/` | The package: `start.bat` boots iOS, `get-log.bat` saves the log. It holds Apple's files, your phone's firmware and your Wi-Fi password. |
+| `munch-backups/` | The backup of your phone's partitions as `.img` files, made only if you ask for it. They are read from the phone and never written back by the kit. They can hold your IMEI, addresses and calibration. |
+
+Keep both to yourself. Details: [devices/munch/kit/README.md](devices/munch/kit/README.md).
+
+Experimental and not tested, outside the kit: booting the system from storage instead of RAM,
+[tools/storage-boot](tools/storage-boot/README.md) (a file on `/data`) and [tools/ufs-boot](tools/ufs-boot/README.md)
+(HakiOS's base design, a `darwin` partition).
+
 ## What works
 
 "Works" means seen working on the phone in a RAM run, not only built. Details and measurements, part by part:
@@ -20,29 +43,27 @@ common tree.
 
 | Part | State | In short |
 |---|---|---|
-| Boot | works | Mu-Silicium UEFI and the loader by `fastboot boot`; the system image uploaded to RAM (about 100 s); several kernels per loader session |
-| Display | works | 1080 x 2400 at 120 Hz (`panel_hz=120 fb_hz=120 fb_back=1`, the kit's default; `PANEL_HZ=60` for 60 Hz), run on one phone; physical brightness from Settings and Control Center, smooth over the whole slider and kept after a lock; Night Shift (shown at 65 %, `fb_night`) |
-| Touch | works | FocalTech FT3658U on SPI, 10 fingers |
-| Buttons | works | power and volume |
-| CPU | works | all 8 cores; each group's clock follows its load (`cpugov`, schedutil-like with the device tree's frequency tables); lower caps with the screen off |
-| GPU | works | Adreno 650 through Mesa (OpenGL ES), the default; clock follows the load between 305 and 670 MHz (`gpu_dcvs`). System Check's GPU tab: 82 of 83 on the first run after boot (`scenekit.default` is short of 30 frames a second), 83 of 83 when run again |
-| Metal | partial | with `metal=1` installed apps get a Metal device through Mesa (adapted from [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)); System Check's Metal tab (its 98 tests, built from source at 580e9ec): 94 pass, 3 skipped, 1 fails by design (`metal.services`). The desktop stays on OpenGL ES |
-| Wi-Fi | works | QCA6390 on PCIe 0 with the phone's own firmware; joins a network from Settings |
-| Bluetooth | works | QCA6390 on QUP0 SE6, on by default (`munch_bt=4`, bluetoothd and BlueTool in the standard image); earbuds and speakers pair and connect from Settings and play A2DP; the kit takes iOS's audio plug-in for it from your own IPSW. Other devices see the phone as "iPhone" |
-| Sound | works | both speakers (TFA9874) through the audio DSP |
-| Microphone | works | WCD938x ADC1 over SoundWire into decimator 0 (`mic=4`): Voice Memos records |
-| Camera | partial | OV64B40 wide and IMX596 front preview in Camera.app, switching between the two works; the PLL's rails are voted for at the munch Android kernel's levels; the OV8856 ultra-wide is not started |
-| Flashlight | works | from Control Center, with its levels (`munch_torch=3`), without a time limit; a fault, 45 °C at the battery or the PMIC's alarm puts it out |
+| Boot | works | `fastboot boot`, then the system image to RAM (about 100 s) |
+| Display | works | 120 Hz by default in the kit (`PANEL_HZ=60` for 60 Hz); brightness, Auto-Brightness and Night Shift. The slider does not follow Auto-Brightness, as on hakios-alioth |
+| Touch, buttons | works | 10 fingers; power and volume |
+| CPU | works | all 8 cores; the clocks follow the load |
+| GPU | works | Adreno 650 through Mesa (OpenGL ES), 305 to 670 MHz. System Check's GPU tab: 82 of 83 on the first run after boot, 83 of 83 when run again |
+| Metal | partial | in installed apps (`metal=1`). System Check's Metal tab: 94 of 98 pass, 3 skipped, 1 fails by design. The desktop stays on OpenGL ES |
+| Wi-Fi | works | QCA6390; joins a network from Settings |
+| Bluetooth | works | earbuds and speakers pair and play sound; the kit takes iOS's audio plug-in from your own IPSW. Other devices see the phone as "iPhone" |
+| Sound, microphone | works | both speakers; Voice Memos records |
+| Camera | partial | wide and front in Camera.app; the ultra-wide is not started |
+| Flashlight | works | from Control Center, with its levels |
 | Haptics | works | Awinic AW86927 |
-| Sensors | works | the sensor DSP (`slpi=1`): ambient light, accelerometer, gyroscope, compass and rotation; the screen turns, and CoreMotion and the compass answer System Check and Compass. Auto-Brightness drives the panel; the slider does not follow it, as on hakios-alioth |
-| Battery | works | level, voltage, current and temperature in the status bar; charges with `munch_charge=1` (charger watchdog petted, input 1500 mA, battery 1800 mA): 55 to 58 % in about 5 minutes on a wall charger; slow from a computer's port (500 mA) |
+| Sensors | works | light, motion, gyroscope, compass and rotation |
+| Battery | works | level and charging (`munch_charge=1`); slow from a computer's port |
 | Auto-Lock | works | follows the Settings timeout; no dimming before the lock |
-| Thermal | partial | 25 sensors read; the prime core and the GPU slowed when hot; the stop at 105 °C not yet seen |
-| Cellular | partial | the Snapdragon X55 boots to its mission mode: boot loader over BHI, the rest of its firmware over Sahara, its services over QRTR (DMS online, NAS answers), its carrier configurations over TFTP; it restarts itself about a minute later, before registering: no signal, SIM, Cellular pane or data yet |
-| Deep sleep | no | idle cores wait in WFI; no power collapse, no system suspend |
-| Passcode, Apple ID, Face ID | no | there is no Secure Enclave |
+| Thermal | partial | the prime core and the GPU slow down when hot; the stop at 105 °C is not yet seen |
+| Cellular | partial | the X55 modem boots, then restarts about a minute later: no signal, SIM or data. The kit does not start it |
 | IPA Installer | works | installs an app from a file picked with Choose File |
 | Sileo | works | with the `JB=1` image (Procursus bootstrap) |
+| Deep sleep | no | idle cores wait; no system suspend |
+| Passcode, Apple ID, Face ID | no | there is no Secure Enclave |
 | Data across reboots | no, by design | everything lives in RAM |
 
 Known problems: the music panel on the lock screen flickers (MediaRemoteUI crashes and is started again); a tear
@@ -105,29 +126,6 @@ ROM and firmware version) and what happened, and attach your `reserved-memory` l
 the serial number, IMEI, Wi-Fi names and passwords, Bluetooth and MAC addresses.
 
 This section follows [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)'s.
-
-## The kit (the easy way)
-
-[Releases](https://github.com/Akhdaa/hakios-xiaomi-munch/releases) has the **munch kit**, like
-[xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)'s: the prebuilt kernel, our userland and a
-Mu-Silicium build, half of a bootable package. The other half is made on your computer, from the iOS 16.5 IPSW (from
-Apple's servers, 6.2 GB) and your own phone's firmware (root, read only).
-
-1. Unzip the kit, connect the phone in Android with USB debugging on, and run `assemble.bat` (Windows with WSL) or
-   `bash assemble.sh` (Linux). It first asks about a partition backup, sensors, System Check, Sileo and Wi-Fi.
-2. Run `start.bat` in the `ios-munch` folder it makes.
-3. Hold Power to go back to Android.
-
-| Folder | What it is |
-|---|---|
-| `ios-munch/` | The package: `start.bat` boots iOS, `get-log.bat` saves the log. It holds Apple's files, your phone's firmware and your Wi-Fi password. |
-| `munch-backups/` | The backup of your phone's partitions as `.img` files, made only if you ask for it. They are read from the phone and never written back by the kit. They can hold your IMEI, addresses and calibration. |
-
-Keep both to yourself. Details: [devices/munch/kit/README.md](devices/munch/kit/README.md).
-
-Experimental and not tested, outside the kit: booting the system from storage instead of RAM,
-[tools/storage-boot](tools/storage-boot/README.md) (a file on `/data`) and [tools/ufs-boot](tools/ufs-boot/README.md)
-(HakiOS's base design, a `darwin` partition).
 
 ## Building and running
 
