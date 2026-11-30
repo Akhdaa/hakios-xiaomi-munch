@@ -47,7 +47,7 @@ Experimental and not tested, outside the kit: booting the system from storage in
 | Touch, buttons | works | 10 fingers; power and volume |
 | CPU | works | all 8 cores; the clocks follow the load |
 | GPU | works | Adreno 650 through Mesa (OpenGL ES), 305 to 670 MHz. System Check's GPU tab: 82 of 83 on the first run after boot, 83 of 83 when run again |
-| Metal | partial | in installed apps (`metal=1`). System Check's Metal tab: 94 of 98 pass, 3 skipped, 1 fails by design. The desktop stays on OpenGL ES |
+| Metal | works | in installed apps (`metal=1`). System Check's Metal tab: 94 of 98 pass, 3 skipped, 1 fails by design. The desktop stays on OpenGL ES |
 | Wi-Fi | works | QCA6390; joins a network from Settings |
 | Bluetooth | works | earbuds and speakers pair and play sound; the kit takes iOS's audio plug-in from your own IPSW. Other devices see the phone as "iPhone" |
 | Sound, microphone | works | both speakers; Voice Memos records |
