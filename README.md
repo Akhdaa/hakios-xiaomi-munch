@@ -15,8 +15,7 @@ common tree.
 
 ## The kit (the easy way)
 
-[Releases](https://github.com/Akhdaa/hakios-xiaomi-munch/releases) has the **munch kit**, like
-[xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)'s: the prebuilt kernel, our userland and a
+[Releases](https://github.com/Akhdaa/hakios-xiaomi-munch/releases) has the **munch kit**, the prebuilt kernel, our userland and a
 Mu-Silicium build, half of a bootable package. The other half is made on your computer, from the iOS 16.5 IPSW (from
 Apple's servers, 6.2 GB) and your own phone's firmware (root, read only).
 
