@@ -295,6 +295,16 @@ if [ "$bt_audio" = 1 ]; then
 		echo "Bluetooth audio: continuing without it (see $KIT/userland.log)"
 	fi
 fi
+# start.bat's launcher refuses arguments it does not list: find that out here, not on the phone
+python3 - "$ROOT/win-boot/boot-ios.ps1" "$args jb=0" <<'EOF' || die "win-boot/boot-ios.ps1 would refuse this package's arguments"
+import re, sys
+text = open(sys.argv[1], encoding="utf-8-sig").read()
+allowed = set(re.findall(r"'([a-z0-9_]+)'", re.search(r"\$allowedKeys = @\((.*?)\)", text, re.S).group(1)))
+keys = [a.split("=", 1)[0] for a in sys.argv[2].split()]
+bad = sorted({k for k in keys if k not in allowed} | {k for k in keys if keys.count(k) > 1})
+if bad:
+    sys.exit("assemble: not allowed (or given twice): " + " ".join(bad))
+EOF
 # Include the loader prefix, kernel version and direct-scanout slot handoff, plus the optional " jb=0".
 prefix=$((160 + ${#kver}))
 (( prefix + ${#args} + 5 <= 1022 )) ||
