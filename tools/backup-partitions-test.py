@@ -20,14 +20,16 @@ failures = []
 
 # the stand-in adb: `adb exec-out su -c "<command>"` on a phone that is the folder $FAKE_PHONE (parts/NAME, disk_sda)
 FAKE = r'''
-import hashlib, os, re, sys
+import hashlib, os, re, shlex, sys
 root = os.environ["FAKE_PHONE"]
 mode = os.environ.get("FAKE_MODE", "")
 args = sys.argv[1:]
 log = open(os.path.join(root, "commands.log"), "a")
-if args[:3] != ["exec-out", "su", "-c"]:
+# (adb joins its arguments with spaces: su and its one quoted command are one argument)
+words = shlex.split(args[1]) if len(args) == 2 and args[0] == "exec-out" else []
+if words[:2] != ["su", "-c"] or len(words) != 3:
     sys.exit(2)
-cmd = args[3]
+cmd = words[2]
 log.write(cmd + "\n"); log.close()
 if mode == "noroot":
     sys.stderr.write("su: not allowed\n"); sys.exit(1)

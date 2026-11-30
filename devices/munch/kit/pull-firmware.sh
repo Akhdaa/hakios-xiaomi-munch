@@ -1,65 +1,221 @@
 #!/bin/bash
-# devices/munch/kit/pull-firmware.sh ROOT: the firmware the POCO F4's drivers load, from YOUR phone's Android, into
-# ROOT/fw-*/ (the kit's assemble.sh calls it). Read only: adb pull, and tar through su for what only root can read
-# (the vendor's firmware partition, the sensor DSP's libraries and calibration). Nothing on the phone is written.
-#   ADB=...                   the adb to use
-#   PERSIST_IMG=FILE          read the sensors' calibration from an offline dump of your persist partition (ext4,
-#                             with debugfs) instead of from the phone
+# devices/munch/kit/pull-firmware.sh ROOT [--needed]: cache the POCO F4 firmware in ROOT/fw-*.
+# All phone access is read only via adb. --needed lists the groups requiring the phone and does not contact it.
+# ADB=... selects adb, FW_PULL=1 refreshes all enabled groups, FW_FROM=DIR imports another cache,
+# SENSORS=0 skips the sensor DSP, and PERSIST_IMG=FILE supplies calibration from an ext4 image.
 set -euo pipefail
 ROOT=${1:?the kit source directory}
+mode=${2:-}
 A=${ADB:-adb}
+SENSORS=${SENSORS:-1}
+FW_FROM=${FW_FROM:-}
 die() { echo "pull-firmware: $*" >&2; exit 1; }
-[ "$("$A" get-state 2>/dev/null | tr -d '\r')" = device ] || die "no phone in Android on adb (USB debugging on, this PC allowed)"
-dev=$("$A" shell getprop ro.product.device | tr -d '\r')
-[ "$dev" = munch ] || die "this kit is for the POCO F4 (munch); this phone is '$dev'"
-"$A" shell su -c id </dev/null 2>/dev/null | tr -d '\r' | grep -q 'uid=0' || die "no root: allow su for the shell on the phone (Magisk, KernelSU)"
-echo "pull-firmware: $("$A" shell getprop ro.build.version.incremental | tr -d '\r') on a munch"
-rtar() { # DIR TO FILES...: root's tar of FILES (shell patterns) in DIR on the phone, unpacked into TO
-	local dir=$1 to=$2; shift 2
-	mkdir -p "$to"
-	"$A" exec-out "su -c 'cd $dir && tar -cf - $*'" | tar -C "$to" -xf -
-}
+case "$SENSORS" in 0|1) ;; *) die "SENSORS must be 0 or 1" ;; esac
+case "$mode" in ''|--needed) ;; *) die "unknown option: $mode" ;; esac
+sensor_pull=$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")/../pull-sensors.sh
+if [ -n "$FW_FROM" ]; then FW_FROM=$(realpath -m -- "$FW_FROM"); fi
 cd "$ROOT"
-rm -rf fw-gpu fw-audio fw-wifi/qca6390 fw-bluetooth fw-haptic fw-camera fw-sensors fw-modem
-echo "pull-firmware: GPU";            rtar /vendor/firmware fw-gpu 'a650_gmu.bin a650_sqe.fw a650_zap.*'
-echo "pull-firmware: audio DSP";      rtar /vendor/firmware_mnt/image fw-audio 'adsp.mdt adsp.b??'
-rtar /vendor/firmware fw-audio 'tfa98xx.cnt' 2>/dev/null || true
-mkdir -p fw-audio/android
-for f in mixer_paths.xml mixer_paths_overlay_static.xml mixer_paths_overlay_dynamic.xml audio_platform_info_intcodec.xml; do
-	"$A" pull /vendor/etc/$f fw-audio/android/ >/dev/null 2>&1 || true
-done
-echo "pull-firmware: Wi-Fi";          rtar /vendor/firmware_mnt/image fw-wifi 'qca6390'; rtar /vendor/firmware fw-wifi 'wlan'
-cp -R fw-wifi/qca6390/. fw-wifi/ 2>/dev/null || true; cp -R fw-wifi/wlan/. fw-wifi/ 2>/dev/null || true
-echo "pull-firmware: Bluetooth";      rtar /vendor/bt_firmware/image fw-bluetooth 'htbtfw20.tlv htnv20.bin'
-echo "pull-firmware: vibration";      rtar /vendor/firmware fw-haptic 'aw8697_haptic.bin' 2>/dev/null || true
-echo "pull-firmware: cameras";        rtar /vendor/lib64/camera fw-camera 'com.qti.sensormodule.munch_*.bin com.qti.tuned.munch_*.bin' 2>/dev/null || true
-echo "pull-firmware: modem (X55)";    rtar /vendor/firmware_mnt/image fw-modem 'sdx55m'
-rtar /vendor/firmware_mnt/image fw-modem/image 'modem_pr sdx55' 2>/dev/null || true
-echo "pull-firmware: sensor DSP"
-S=fw-sensors/sensors
-rtar /vendor/firmware_mnt/image fw-sensors/slpi 'slpi.mdt slpi.b??'
-mkdir -p "$S/vendor/etc" "$S/usr/lib/qcom/adsp" "$S/sys/devices/soc0" "$S/mnt/vendor/persist/sensors"
-"$A" exec-out "tar -C /vendor/etc -cf - sensors 2>/dev/null" | tar -C "$S/vendor/etc" -xf -
-rtar /vendor/dsp/sdsp "$S/usr/lib/qcom/adsp" '.'
-"$A" shell 'for f in /sys/devices/soc0/*; do [ -f "$f" ] && echo "${f##*/}=$(head -1 "$f" 2>/dev/null)"; done' | tr -d '\r' |
-	while IFS= read -r line; do
-		n=${line%%=*}; v=${line#*=}
-		case "$n" in */*|""|.*|serial_number) continue;; esac
-		printf '%s\n' "$v" > "$S/sys/devices/soc0/$n"
+groups=(fw-gpu fw-audio fw-wifi fw-bluetooth fw-camera fw-haptic fw-sensors fw-modem)
+
+any_file() {
+	local path
+	for path in "$@"; do
+		if [ -f "$path" ] && [ -s "$path" ]; then return 0; fi
 	done
-if [ -n "${PERSIST_IMG:-}" ]; then
-	command -v debugfs >/dev/null || die "no debugfs (e2fsprogs) to read $PERSIST_IMG"
-	tmp=$(mktemp -d); debugfs -R "rdump /sensors $tmp" "$PERSIST_IMG" >/dev/null 2>&1
-	cp -R "$tmp/sensors/." "$S/mnt/vendor/persist/sensors/"; rm -rf "$tmp"
-else
-	rtar /mnt/vendor/persist/sensors "$S/mnt/vendor/persist/sensors" '.'
+	return 1
+}
+has_files() {
+	[ -d "$1" ] && [ -n "$(find "$1" -type f -size +0c -print -quit)" ]
+}
+has_sensor_firmware() {
+	local dir=$1
+	[ -s "$dir/slpi/slpi.mdt" ] && any_file "$dir"/slpi/slpi.b[0-9][0-9] &&
+		[ -d "$dir/sensors/vendor/etc/sensors" ] && [ -d "$dir/sensors/usr/lib/qcom/adsp" ] &&
+		[ -d "$dir/sensors/sys/devices/soc0" ] && [ -d "$dir/sensors/mnt/vendor/persist/sensors" ]
+}
+has_required_files() {
+	local group=$1 dir=$2
+	case "$group" in
+		fw-gpu) [ -s "$dir/a650_gmu.bin" ] && [ -s "$dir/a650_sqe.fw" ] && any_file "$dir"/a650_zap.* ;;
+		fw-audio) [ -s "$dir/adsp.mdt" ] && any_file "$dir"/adsp.b[0-9][0-9] ;;
+		fw-wifi) [ -s "$dir/amss20.bin" ] && has_files "$dir/qca6390" && has_files "$dir/wlan" ;;
+		fw-bluetooth) [ -s "$dir/htbtfw20.tlv" ] && [ -s "$dir/htnv20.bin" ] ;;
+		fw-sensors) has_sensor_firmware "$dir" ;;
+		fw-modem) has_files "$dir/sdx55m" ;;
+		fw-haptic|fw-camera) return 0 ;; # some Android builds omit optional blobs
+	esac
+}
+inventory_dir=.munch-firmware
+group_complete() {
+	local group=$2 dir=$1/$2 manifest=$1/$inventory_dir/$2 entry path
+	[ -d "$dir" ] && has_required_files "$group" "$dir" || return 1
+	if [ -f "$manifest" ]; then
+		# Every file the successful pull found, including optional files and split firmware segments.
+		while IFS= read -r -d '' entry; do
+			path=$dir/${entry:1}
+			case "$entry" in
+				f*) [ -f "$path" ] && [ -s "$path" ] || return 1 ;;
+				e*) [ -f "$path" ] || return 1 ;;
+				l*) [ -L "$path" ] || return 1 ;;
+				*) return 1 ;;
+			esac
+		done < "$manifest"
+		return 0
+	fi
+	# Check the known layout for caches made before inventories were recorded.
+	case "$group" in
+		fw-haptic) [ -s "$dir/aw8697_haptic.bin" ] ;;
+		fw-camera) any_file "$dir"/com.qti.sensormodule.munch_*.bin && any_file "$dir"/com.qti.tuned.munch_*.bin ;;
+		fw-sensors)
+			has_files "$dir/sensors/vendor/etc/sensors" && has_files "$dir/sensors/usr/lib/qcom/adsp" &&
+				has_files "$dir/sensors/sys/devices/soc0" && has_files "$dir/sensors/mnt/vendor/persist/sensors" ;;
+		*) return 0 ;;
+	esac
+}
+
+plan_firmware() {
+	local group
+	needed=()
+	imports=()
+	skips=()
+	for group in "${groups[@]}"; do
+		if [ "$group" = fw-sensors ] && [ "$SENSORS" = 0 ]; then continue; fi
+		if [ -n "$FW_FROM" ]; then
+			# An explicit source remains authoritative for the non-sensor groups; sensors can fall back to adb.
+			if { [ "$group" != fw-sensors ] && [ -d "$FW_FROM/$group" ]; } ||
+					{ [ "$group" = fw-sensors ] && has_sensor_firmware "$FW_FROM/$group"; }; then
+				if [ "$FW_FROM/$group" -ef "$group" ]; then skips+=("$group")
+				else imports+=("$group"); fi
+			elif [ "$group" = fw-sensors ] && ! has_sensor_firmware "$group"; then
+				needed+=("$group")
+			else
+				skips+=("$group")
+			fi
+		elif [ "${FW_PULL:-}" = 1 ] || ! group_complete . "$group"; then
+			needed+=("$group")
+		else
+			skips+=("$group")
+		fi
+	done
+}
+if [ "$mode" = --needed ]; then
+	plan_firmware
+	echo "${needed[*]}"
+	exit 0
 fi
-# the Wi-Fi radio's address: a random locally administered one, made here (never the phone's own)
-if [ ! -s fw-wifi/mac ]; then
+# Decide and publish under the same lock for pulls sharing this source tree.
+exec 9<.
+flock -x 9
+plan_firmware
+for group in "${skips[@]}"; do
+	if [ -d "$group" ]; then echo "pull-firmware: $group cached; skipped"
+	else echo "pull-firmware: $group not supplied by FW_FROM; skipped"; fi
+done
+if [ "$SENSORS" = 0 ]; then echo "pull-firmware: fw-sensors disabled"; fi
+if [ "${#needed[@]}" -gt 0 ]; then
+	[ "$("$A" get-state 2>/dev/null | tr -d '\r')" = device ] || die "no phone in Android on adb (USB debugging on, this PC allowed)"
+	dev=$("$A" shell getprop ro.product.device | tr -d '\r')
+	[ "$dev" = munch ] || die "this kit is for the POCO F4 (munch); this phone is '$dev'"
+	root_id=$("$A" shell su -c id </dev/null 2>/dev/null | tr -d '\r') || die "no root: allow su for the shell on the phone"
+	[[ "$root_id" == *uid=0* ]] || die "no root: allow su for the shell on the phone (Magisk, KernelSU)"
+	echo "pull-firmware: $("$A" shell getprop ro.build.version.incremental | tr -d '\r') on a munch"
+fi
+
+rtar() { # DIR TO PATTERNS: unpack a root tar stream from the phone.
+	local dir=$1 to=$2 patterns=$3
+	mkdir -p "$to"
+	# shell -T keeps the stream binary and reports errors from the phone's tar.
+	"$A" shell -T "su -c 'cd $dir && tar -cf - $patterns'" | tar -C "$to" -xf -
+}
+optional_rtar() {
+	local dir=$1 to=$2 patterns=$3
+	# No match is valid for optional blobs. A failed adb transfer must still fail the group.
+	"$A" shell -T "su -c '[ -d $dir ] || exit 0; cd $dir || exit 1; set --; for f in $patterns; do if [ -e \"\$f\" ] || [ -L \"\$f\" ]; then set -- \"\$@\" \"\$f\"; fi; done; if [ \"\$#\" -gt 0 ]; then tar -cf - \"\$@\"; fi'" > "$tmp/optional.tar"
+	if [ -s "$tmp/optional.tar" ]; then
+		mkdir -p "$to"
+		tar -C "$to" -xf "$tmp/optional.tar"
+	fi
+}
+pull_group() {
+	local group=$1 stage=$2 persist=${PERSIST_IMG:-} name
+	mkdir -p "$stage"
+	case "$group" in
+		fw-gpu) rtar /vendor/firmware "$stage" 'a650_gmu.bin a650_sqe.fw a650_zap.*' ;;
+		fw-audio)
+			rtar /vendor/firmware_mnt/image "$stage" 'adsp.mdt adsp.b??'
+			optional_rtar /vendor/firmware "$stage" 'tfa98xx.cnt'
+			mkdir -p "$stage/android"
+			optional_rtar /vendor/etc "$stage/android" 'mixer_paths.xml mixer_paths_overlay_static.xml mixer_paths_overlay_dynamic.xml audio_platform_info_intcodec.xml'
+			;;
+		fw-wifi)
+			rtar /vendor/firmware_mnt/image "$stage" 'qca6390'
+			rtar /vendor/firmware "$stage" 'wlan'
+			cp -R "$stage/qca6390/." "$stage/"
+			cp -R "$stage/wlan/." "$stage/"
+			for name in mac network; do
+				if [ -f "$group/$name" ]; then cp -p -- "$group/$name" "$stage/"; fi
+			done
+			;;
+		fw-bluetooth) rtar /vendor/bt_firmware/image "$stage" 'htbtfw20.tlv htnv20.bin' ;;
+		fw-camera) optional_rtar /vendor/lib64/camera "$stage" 'com.qti.sensormodule.munch_*.bin com.qti.tuned.munch_*.bin' ;;
+		fw-haptic) optional_rtar /vendor/firmware "$stage" 'aw8697_haptic.bin' ;;
+		fw-sensors)
+			if [ -n "$persist" ]; then persist=$(realpath -m -- "$persist"); fi
+			bash "$sensor_pull" "$persist" "$tmp"
+			;;
+		fw-modem)
+			rtar /vendor/firmware_mnt/image "$stage" 'sdx55m'
+			optional_rtar /vendor/firmware_mnt/image "$stage/image" 'modem_pr sdx55'
+			;;
+	esac
+}
+publish_group() {
+	local group=$1
+	if [ -e "$group" ] || [ -L "$group" ]; then mv -T -- "$group" "$tmp/previous-$group"; fi
+	mv -T -- "$tmp/$group" "$group"
+	if [ -f "$tmp/$group.files" ]; then
+		mv -T -- "$tmp/$group.files" "$inventory_dir/$group"
+	else
+		rm -f -- "$inventory_dir/$group"
+	fi
+}
+if [ "${#needed[@]}" -gt 0 ] || [ "${#imports[@]}" -gt 0 ]; then
+	mkdir -p "$inventory_dir"
+	tmp=$(mktemp -d "$PWD/.firmware-pull.XXXXXX")
+	cleanup() {
+		local group
+		for group in "${groups[@]}"; do
+			if ! [ -e "$group" ] && ! [ -L "$group" ] &&
+					{ [ -e "$tmp/previous-$group" ] || [ -L "$tmp/previous-$group" ]; }; then
+				mv -T -- "$tmp/previous-$group" "$group" || return 1
+			fi
+		done
+		rm -rf -- "$tmp"
+	}
+	trap cleanup EXIT
+	trap 'exit 1' HUP INT TERM
+	for group in "${imports[@]}"; do
+		echo "pull-firmware: $group from $FW_FROM"
+		cp -r -- "$FW_FROM/$group" "$tmp/$group"
+		if [ -f "$FW_FROM/$inventory_dir/$group" ]; then
+			cp -- "$FW_FROM/$inventory_dir/$group" "$tmp/$group.files"
+		fi
+		publish_group "$group"
+	done
+	for group in "${needed[@]}"; do
+		echo "pull-firmware: pulling $group"
+		stage=$tmp/$group
+		pull_group "$group" "$stage"
+		has_required_files "$group" "$stage" || die "$group is missing required files"
+		(cd "$stage" && find . ! -path './mac' ! -path './network' \( \
+			-type l -printf 'l%P\0' -o -type f -empty -printf 'e%P\0' -o -type f -printf 'f%P\0' \)
+		) > "$tmp/$group.files"
+		# Keep the Wi-Fi credentials private when setting permissions on firmware.
+		find "$stage" ! -type l ! -path "$stage/network" -exec chmod u+rw,go+r {} +
+		publish_group "$group"
+	done
+fi
+# The Wi-Fi address is a random locally administered one, made here.
+if [ -z "$FW_FROM" ] && [ ! -s fw-wifi/mac ]; then
 	printf '02:%02x:%02x:%02x:%02x:%02x\n' $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256)) > fw-wifi/mac
 fi
-chmod -R u+rw,go+r fw-* 2>/dev/null || true
-for need in fw-gpu/a650_sqe.fw fw-audio/adsp.mdt fw-wifi/amss20.bin fw-bluetooth/htbtfw20.tlv fw-sensors/slpi/slpi.mdt; do
-	[ -f "$need" ] || die "$need is missing: was root allowed?"
-done
-echo "pull-firmware: $(find fw-* -type f | wc -l) files, $(du -sch fw-* | tail -1 | cut -f1)"

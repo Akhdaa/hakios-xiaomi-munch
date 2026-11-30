@@ -23,16 +23,14 @@ Modelled on [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth
 
 ## Making the package
 
-Connect the phone in Android, then run `assemble.bat` (or `./assemble.sh`). It
+Run `assemble.bat` on Windows or `bash assemble.sh` on Linux. Assembly asks about backup, sensors, System Check,
+Sileo and Wi-Fi before any downloads. Connect the phone in Android and allow root if a backup or firmware pull is
+needed. Then assembly
 
-1. downloads the iOS 16.5 IPSW for the iPhone X (`iPhone10,3`, 20F66) from Apple's public servers and unpacks the parts
-   it needs (`IPSW=FILE` to use one you have; nothing is decrypted or circumvented);
-2. copies the firmware from the phone (`source/devices/munch/kit/pull-firmware.sh`; allow root when the phone asks);
-3. asks for the Wi-Fi network iOS should join (optional), and whether to add Sileo, a rootless jailbreak prefix
-   (optional, off by default; `JB=1`);
-4. builds the system image and the root disk with the programs in `prebuilt/`;
-5. builds the loader with the iPhone identity from the IPSW, the boot image (Mu-Silicium + loader) and the payload;
-6. writes `ios-munch/` beside the kit, with `start.bat`, `get-log.bat` and Google's adb and fastboot.
+1. optionally backs up the firmware partitions as images, then pulls the missing firmware groups from Android over read-only adb
+2. downloads and unpacks the iOS 16.5 IPSW for the iPhone X (`iPhone10,3`, 20F66), or uses an existing `IPSW=FILE`
+3. builds the boot image from the IPSW's device tree, the loader and the kit's prebuilt Mu-Silicium UEFI. Nothing is compiled from EDK2.
+4. builds the system image, root disk and payload, and writes `ios-munch/` with `start.bat`, `get-log.bat`, adb and fastboot.
 
 Then run `start.bat` in `ios-munch/` with the phone in Android or fastboot (with Sileo in the package it asks first
 whether to boot with it). A reboot brings Android back. `get-log.bat` saves the log, with the Wi-Fi address and serial
@@ -41,6 +39,39 @@ number blanked out. The five-finger hold that ended a test run is off (`touch_ex
 **Keep `ios-munch/` to yourself**: it holds Apple's files, the vendor's firmware and your Wi-Fi password.
 
 The panel runs at 120 Hz; `PANEL_HZ=60` before `assemble.sh` selects 60 Hz.
+
+System Check and sensors default to on. Backup, Sileo and a new saved Wi-Fi network are optional.
+Preset choices with `BACKUP=1/0`, `SENSORS=1/0`, `SYSTEM_CHECK=1/0`, `JB=1/0` and `SSID=...` with
+`PSK=...`. With no new Wi-Fi name, assembly keeps any saved network.
+
+- `SYSTEM_CHECK=1` includes System Check, a test app for the screen, GPU, camera and sensors. Assembly prefers
+  the kit's `prebuilt/apps/SystemCheck.app` and can fetch the GitHub release if no copy is available.
+  `SYSTEM_CHECK=0` skips the app and its download and removes any previously staged copy from `source/apps/`.
+- `SENSORS=1` enables the sensor DSP for ambient light, motion, automatic rotation and the compass. If the
+  files need to be pulled, assembly reads the sensor calibration from the phone's persist partition in read-only
+  mode. The calibration stays on your computer. Set `PERSIST_IMG=FILE` to read it from an existing ext4 persist
+  image instead. `SENSORS=0` skips reading persist and pulling SLPI firmware, and leaves both out of the package.
+  Ambient-light readings, Auto-Brightness, motion, automatic rotation and compass readings are unavailable.
+  The manual brightness slider still works.
+
+Assembly checks GPU, audio, Wi-Fi, Bluetooth, camera, haptic, sensors and modem separately. It logs each
+complete group it skips. `FW_PULL=1` refreshes every enabled group. `FW_FROM=DIR` reuses another
+assembly's firmware source tree, with an adb fallback for missing sensor files when sensors are on.
+
+Assembly tries to stage the Bluetooth audio plug-in from your iOS 16.5 IPSW for A2DP. For it,
+a fresh extraction keeps the disk images (about 7.2 GB), and `SYSIMAGE_FROM` can supply a retained `rootfs.dmg`.
+Assembly continues without Bluetooth audio if the plug-in cannot be staged. Set `BT_AUDIO=0` to skip it.
+
+### Partition backup
+
+`BACKUP=1` saves `.img` files for modem, DSP and Bluetooth (both slots where present), `modemst1`,
+`modemst2`, `fsg` and, with `SENSORS=1`, `persist`. GPU, Wi-Fi, camera and vibration firmware are files
+in `vendor` inside `super`. They are excluded from the partition backup and read individually in the firmware pull.
+
+Assembly skips existing images that match the phone's size and a freshly computed SHA-256. It checks the
+phone's hash before and after each replacement, and stops before pulling firmware if verification fails.
+**Keep `munch-backups/` private.** It sits beside the package and can contain your IMEI, addresses and
+calibration. On a Windows drive under WSL, restrict access to your account with Windows permissions.
 
 ## Known limits
 

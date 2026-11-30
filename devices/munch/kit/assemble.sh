@@ -1,23 +1,25 @@
 #!/bin/bash
-# Make the bootable package for a POCO F4 (munch) out of this kit (tools/make-kit.sh) and what cannot be published,
-# made here on your computer:
-#   - the system image, from the iOS 16.5 IPSW for the iPhone X, downloaded from Apple's public servers (or IPSW=FILE);
-#     nothing is decrypted or circumvented;
-#   - the firmware the drivers load, from your phone's own Android (pull-firmware.sh: read only, needs root);
-#   - the loader with the iPhone identity, made from the IPSW's device tree;
-#   - the Wi-Fi network iOS joins.
-# The package (ios-munch/, with start.bat) is yours: it holds Apple's files, the vendor's firmware and your Wi-Fi
-# password -- do not pass it on. Nothing here writes to the phone.
+# Make the POCO F4 (munch) package on this computer. All kit questions come first.
+# 1. Optionally back up the firmware partitions, then pull missing firmware groups from Android (read only).
+# 2. Download and unpack the iOS 16.5 IPSW for the iPhone X.
+# 3. Make the boot image with the IPSW's device tree, the loader, and the kit's prebuilt Mu-Silicium UEFI.
+#    Nothing is compiled from EDK2.
+# 4. Make the system image, root disk and payload.
+# Keep ios-munch/ private: it holds Apple's files, the vendor's firmware and your Wi-Fi password.
 #
 # usage: assemble.sh [OUT_DIR]           (default: ios-munch beside the kit)
 #   ADB=...            the adb to use (on WSL the kit fetches Google's Windows platform tools and uses their adb.exe)
 #   IPSW=FILE          an iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw you already have
 #   SSID=... PSK=...   the Wi-Fi network, instead of being asked
 #   FW_FROM=DIR        take the fw-* directories from DIR instead of the phone (a second assembly)
-#   FW_PULL=1          copy the firmware from the phone again (by default the copy of the last run is used)
+#   FW_PULL=1          pull every enabled firmware group again (complete groups are reused by default)
+#   BACKUP=1/0         back up the firmware partitions as .img files before pulling firmware (default 0)
 #   JB=1 / JB=0        add Sileo (a rootless jailbreak prefix) to the system, or not (asked when run in a terminal)
-#   PERSIST_IMG=FILE   the sensors' calibration from an offline dump of your persist partition
+#   SYSTEM_CHECK=1/0   include the System Check app (default 1; asked when run in a terminal)
+#   SENSORS=1/0        include SLPI firmware and calibration for working sensors (default 1; asked in a terminal)
+#   PERSIST_IMG=FILE   with SENSORS=1, take calibration from an offline dump of your persist partition
 #   SYSIMAGE_FROM=DIR  use an IPSW extraction already made (another tree's sysimage/)
+#   BT_AUDIO=0        leave out the stock Bluetooth audio plug-in
 #   PANEL_HZ=60       the panel at 60 Hz instead of 120 Hz
 #
 # The structure follows xiongnemo/hakios-alioth's kit (assemble.sh, kit-v1.4) for the Redmi K40.
@@ -43,6 +45,43 @@ log() { printf '\n== %s\n' "$*"; }
 die() { echo "assemble: $*" >&2; exit 1; }
 [ -f "$KIT/prebuilt/kernel-munch.bin" ] && [ -f "$KIT/prebuilt/kernel-munch.ver" ] && [ -d "$ROOT/devices/munch" ] || die "this is not an unpacked kit ($KIT)"
 
+backup_warning="They hold this phone's identity (IMEI, addresses, calibration): keep them private."
+if [ -z "${BACKUP:-}" ] && [ -t 0 ]; then
+	read -r -p "Back up the phone's firmware partitions as .img files first? $backup_warning [y/N] " answer || answer=
+	case "$answer" in [yY]*) BACKUP=1;; *) BACKUP=0;; esac
+fi
+if [ -z "${SENSORS:-}" ] && [ -t 0 ]; then
+	read -r -p "Build with working sensors (light, motion, rotation, compass)? It reads the calibration from your phone's persist partition, read only, and it stays on your computer [Y/n] " answer || answer=
+	case "$answer" in [nN]*) SENSORS=0;; *) SENSORS=1;; esac
+fi
+if [ -z "${SYSTEM_CHECK:-}" ] && [ -t 0 ]; then
+	read -r -p "Include System Check (a test app for the screen, GPU, camera and sensors)? [Y/n] " answer || answer=
+	case "$answer" in [nN]*) SYSTEM_CHECK=0;; *) SYSTEM_CHECK=1;; esac
+fi
+if [ -z "${JB:-}" ] && [ -t 0 ]; then
+	read -r -p "Add Sileo (a rootless jailbreak prefix, ~130 MB)? start.bat then asks at each boot whether to use it [y/N] " answer || answer=
+	case "$answer" in [yY]*) JB=1;; *) JB=0;; esac
+fi
+
+# Wi-Fi settings imported by FW_FROM take precedence over the local cache.
+wifi_dir=$ROOT/fw-wifi
+if [ -n "${FW_FROM:-}" ] && [ -d "$FW_FROM/fw-wifi" ]; then wifi_dir=$FW_FROM/fw-wifi; fi
+if [ ! -f "$wifi_dir/network" ] || [ -n "${SSID:-}" ]; then
+	if [ -z "${SSID:-}" ] && [ -t 0 ]; then read -r -p "Wi-Fi name (SSID), empty to skip: " SSID || SSID=; fi
+	if [ -n "${SSID:-}" ] && [ -z "${PSK:-}" ]; then
+		read -r -s -p "its password: " PSK || die "no Wi-Fi password given (PSK=...)"
+		echo
+	fi
+fi
+
+SYSTEM_CHECK=${SYSTEM_CHECK:-1}
+SENSORS=${SENSORS:-1}
+BACKUP=${BACKUP:-0}
+case "$SYSTEM_CHECK" in 0|1) ;; *) die "SYSTEM_CHECK must be 0 or 1" ;; esac
+case "$SENSORS" in 0|1) ;; *) die "SENSORS must be 0 or 1" ;; esac
+case "$BACKUP" in 0|1) ;; *) die "BACKUP must be 0 or 1" ;; esac
+export SENSORS
+
 # Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/kit/assemble.sh), MIT.
 profile=$(python3 "$ROOT/tools/hakios-config.py" args --defconfig munch --fragment munch-live-camera)
 case "${PANEL_HZ:-}" in
@@ -58,11 +97,67 @@ for dylib in ipainstall IPAInstaller libhakios.ui.dylib libhakios.pb.dylib libha
 	[ -s "$KIT/prebuilt/userland/$dylib" ] || die "missing prebuilt userland library: $dylib"
 done
 
-log "what this computer needs"
+PT=$TOOLS/platform-tools-windows
+windows_platform_tools() {
+	if [ ! -f "$PT/adb.exe" ]; then
+		curl -fsSL -o "$TOOLS/pt.zip" https://dl.google.com/android/repository/platform-tools-latest-windows.zip
+		rm -rf "$PT" "$TOOLS/pt" && mkdir -p "$PT" && unzip -q -o "$TOOLS/pt.zip" -d "$TOOLS/pt" &&
+			cp "$TOOLS"/pt/platform-tools/* "$PT/" && rm -rf "$TOOLS/pt" "$TOOLS/pt.zip"
+	fi
+}
+
+log "1/4 the phone in Android: optional partition backup, then firmware (adb, read only)"
+pull_firmware=$ROOT/devices/munch/kit/pull-firmware.sh
+needed_firmware=$(bash "$pull_firmware" "$ROOT" --needed)
+if [ "$BACKUP" = 1 ] || [ -n "$needed_firmware" ]; then
+	if [ -z "${ADB:-}" ]; then
+		if grep -qi microsoft /proc/version 2>/dev/null; then
+			windows_platform_tools
+			ADB=$PT/adb.exe
+			chmod +x "$ADB"
+		elif command -v adb >/dev/null; then
+			ADB=adb
+		else
+			die "no adb: install Android's platform tools, or set ADB=..."
+		fi
+	fi
+	case "$ADB" in
+		[a-zA-Z]:[\\/]*) ADB=$(wslpath -a -u "$ADB") || die "cannot convert the Windows ADB path" ;;
+	esac
+	command -v "$ADB" >/dev/null || die "no adb at $ADB (set ADB=path/to/adb)"
+	[ "$("$ADB" get-state 2>/dev/null | tr -d '\r')" = device ] ||
+		die "no phone in Android on adb (USB debugging on, this PC allowed)"
+	export ADB
+fi
+if [ "$BACKUP" = 1 ]; then
+	backup_dir="${OUT%/*}/munch-backups"
+	case "$OUT" in /|"$backup_dir") die "choose a package path outside munch-backups" ;; esac
+	printf 'Partition backup goes to %s. %s\n' "$backup_dir" "$backup_warning"
+	dev=$("$ADB" shell getprop ro.product.device 2>/dev/null | tr -d '\r') ||
+		die "partition backup failed: cannot check the connected Android device with adb"
+	[ "$dev" = munch ] || die "partition backup failed: connect a POCO F4 (munch) in Android with USB debugging enabled"
+	backup_args=(--yes --kit-firmware --adb="$ADB")
+	if [ "$SENSORS" = 1 ]; then backup_args+=(--include-persist); fi
+	(umask 077; python3 -u "$ROOT/tools/backup-partitions.py" "$backup_dir" "${backup_args[@]}") ||
+		die "partition backup failed; assembly stopped before pulling firmware"
+fi
+if [[ " $needed_firmware " == *" fw-sensors "* ]] && [ -n "${PERSIST_IMG:-}" ] && ! command -v debugfs >/dev/null; then
+	command -v apt-get >/dev/null || die "install e2fsprogs to read PERSIST_IMG"
+	sudo apt-get update -qq
+	sudo apt-get install -y -qq e2fsprogs >/dev/null
+fi
+bash "$pull_firmware" "$ROOT"
+if [ -n "${SSID:-}" ]; then
+	mkdir -p "$ROOT/fw-wifi"
+	(umask 077; printf '%s\n%s\n' "$SSID" "$PSK" > "$ROOT/fw-wifi/network")
+elif [ ! -f "$ROOT/fw-wifi/network" ]; then
+	echo "no network kept: join Wi-Fi in Settings after each boot"
+fi
+
+log "2/4 the iOS 16.5 IPSW (iPhone X, 20F66): about 6.2 GB from Apple's servers the first time"
 missing=
 for t in python3 cc make clang curl unzip git; do command -v $t > /dev/null || missing="$missing $t"; done
 command -v lld-link > /dev/null || command -v ld.lld > /dev/null || missing="$missing lld"
-command -v debugfs > /dev/null || [ -z "${PERSIST_IMG:-}" ] || missing="$missing e2fsprogs"
 if [ -n "$missing" ]; then
 	echo "missing:$missing"
 	command -v apt-get > /dev/null || die "install:$missing"
@@ -81,20 +176,13 @@ if ! { command -v 7z > /dev/null && [ "$(7z 2>&1 | grep -o '7-Zip [0-9]*' | head
 	curl -fsSL https://github.com/ip7z/7zip/releases/download/25.01/7z2501-linux-x64.tar.xz | tar -xJ -C "$TOOLS" 7zz
 	ln -sf "$TOOLS/7zz" "$TOOLS/7z"
 fi
-PT=$TOOLS/platform-tools-windows
-if [ ! -f "$PT/adb.exe" ]; then
-	curl -fsSL -o "$TOOLS/pt.zip" https://dl.google.com/android/repository/platform-tools-latest-windows.zip
-	rm -rf "$PT" "$TOOLS/pt" && mkdir -p "$PT" && unzip -q -o "$TOOLS/pt.zip" -d "$TOOLS/pt" &&
-		cp "$TOOLS"/pt/platform-tools/* "$PT/" && rm -rf "$TOOLS/pt" "$TOOLS/pt.zip"
+bt_audio=1
+unpack_keep=${KEEP:-1}
+if [ "${BT_AUDIO:-1}" = 0 ]; then
+	echo "Bluetooth audio: disabled (BT_AUDIO=0)"
+	bt_audio=0
+	unpack_keep=${KEEP:-}
 fi
-if [ -z "${ADB:-}" ]; then
-	if grep -qi microsoft /proc/version 2> /dev/null; then ADB=$PT/adb.exe; chmod +x "$ADB"
-	elif command -v adb > /dev/null; then ADB=adb
-	else die "no adb: install Android's platform tools, or set ADB=..."; fi
-fi
-export ADB
-
-log "1/5 the iOS 16.5 IPSW (iPhone X, 20F66): about 6.2 GB from Apple's servers the first time"
 if [ -n "${SYSIMAGE_FROM:-}" ]; then
 	# an extraction already made (another tree's or kit's sysimage/): linked, not copied
 	for d in rootfs cryptex cryptex-app 20F66__iPhone10,3_6; do
@@ -115,42 +203,20 @@ if [ ! -f "$ROOT/sysimage/.done-rootfs" ] || [ ! -f "$ROOT/sysimage/DeviceTree.d
 		fi
 	fi
 	[ "$(stat -c %s "$IPSW")" = 6165698198 ] || die "$IPSW is not the 6 165 698 198-byte iOS 16.5 IPSW"
-	(cd "$ROOT" && bash sysimage/unpack.sh "$IPSW") > "$KIT/unpack.log" 2>&1 || { tail -20 "$KIT/unpack.log"; die "the IPSW was not unpacked"; }
+	(cd "$ROOT" && KEEP="$unpack_keep" bash sysimage/unpack.sh "$IPSW") > "$KIT/unpack.log" 2>&1 ||
+		{ tail -20 "$KIT/unpack.log"; die "the IPSW was not unpacked"; }
 fi
 
-log "2/5 the firmware, from your phone's Android (read only; allow root for the shell when the phone asks)"
-if [ -n "${FW_FROM:-}" ]; then
-	for d in fw-gpu fw-audio fw-wifi fw-bluetooth fw-camera fw-sensors fw-haptic fw-modem; do
-		[ -d "$FW_FROM/$d" ] && { rm -rf "$ROOT/$d"; cp -r "$FW_FROM/$d" "$ROOT/$d"; }
-	done
-elif [ -z "${FW_PULL:-}" ] && [ -f "$ROOT/fw-gpu/a650_sqe.fw" ] && [ -f "$ROOT/fw-audio/adsp.mdt" ] && [ -f "$ROOT/fw-wifi/amss20.bin" ] &&
-	[ -f "$ROOT/fw-bluetooth/htbtfw20.tlv" ] && [ -f "$ROOT/fw-sensors/slpi/slpi.mdt" ]; then
-	echo "the firmware copied last time is used (FW_PULL=1 copies it from the phone again)"
-else
-	bash "$ROOT/devices/munch/kit/pull-firmware.sh" "$ROOT"
-fi
+log "3/4 the boot image: the IPSW device tree, the loader and prebuilt Mu-Silicium UEFI (nothing compiled from EDK2)"
+(cd "$ROOT/xnuloader" && rm -f identity.h && bash mkidentity.sh "$ROOT/sysimage/DeviceTree.d22ap.im4p" && bash build.sh) \
+	> "$KIT/loader.log" 2>&1 || { tail -20 "$KIT/loader.log"; die "the loader did not build"; }
+mkdir -p "$ROOT/devices/munch/prebuilt" && cp "$KIT"/prebuilt/silicium/* "$ROOT/devices/munch/prebuilt/"
+mkdir -p "$OUT/bin"
+python3 "$ROOT/xnuloader/mkpayload.py" -o "$KIT/usb-payload.bin" loader.efi="$ROOT/xnuloader/loader.efi" --usb > /dev/null
+(cd "$ROOT" && DEVICE=munch python3 mkxnuimg.py -p "$KIT/usb-payload.bin" -o "$OUT/xnu-usb.img" > /dev/null)
 
-log "3/5 the Wi-Fi network iOS joins at every boot (optional: empty to join it in Settings each time)"
-# iOS runs from RAM: what is typed in Settings is gone at the next boot, so a network kept in the package is joined at
-# every boot without asking. Leave the name empty (or run without a terminal and no SSID=) to skip it.
-if [ ! -f "$ROOT/fw-wifi/network" ] || [ -n "${SSID:-}" ]; then
-	if [ -z "${SSID:-}" ] && [ -t 0 ]; then read -r -p "Wi-Fi name (SSID), empty to skip: " SSID || SSID=; fi
-	if [ -n "${SSID:-}" ]; then
-		[ -n "${PSK:-}" ] || { read -r -s -p "its password: " PSK || die "no Wi-Fi password given (PSK=...)"; echo; }
-		mkdir -p "$ROOT/fw-wifi"
-		(umask 077; printf '%s\n%s\n' "$SSID" "$PSK" > "$ROOT/fw-wifi/network")
-	else
-		echo "no network kept: join Wi-Fi in Settings after each boot"
-	fi
-fi
-
-log "4/5 the system image and the root disk, with the kit's programs (mostly packing 2.5 GB)"
-# Optional: a jailbreak prefix with Sileo (Procursus's rootless bootstrap under /var/jb, tools/mk-jb.sh fetches it from
-# Procursus and Sileo's public repositories). Off unless JB=1 or answered yes; JB=0 removes one an earlier run added.
-if [ -z "${JB:-}" ] && [ -t 0 ]; then
-	read -r -p "Add Sileo (a rootless jailbreak prefix, ~130 MB)? start.bat then asks at each boot whether to use it [y/N] " answer || answer=
-	case "$answer" in [yY]*) JB=1;; *) JB=0;; esac
-fi
+log "4/4 the system image, root disk and payload, with the kit's programs (mostly packing 2.5 GB)"
+# Optional Sileo prefix. JB defaults to off and removes a prefix left by an earlier run.
 if [ "${JB:-0}" = 1 ]; then
 	[ -d "$ROOT/jb/root/var/jb" ] || (cd "$ROOT" && bash tools/mk-jb.sh) > "$KIT/jb.log" 2>&1 ||
 		{ tail -15 "$KIT/jb.log"; die "the jailbreak prefix was not fetched (log: $KIT/jb.log)"; }
@@ -160,53 +226,112 @@ else
 fi
 rm -rf "$ROOT/prebuilt/userland" && mkdir -p "$ROOT/prebuilt" && cp -r "$KIT/prebuilt/userland" "$ROOT/prebuilt/userland"
 mkdir -p "$ROOT/apps"
-# System Check: the kit's own build (xiongnemo/ios-system-check 580e9ec, MIT: prebuilt/apps), else the latest release
-if [ -d "$KIT/prebuilt/apps/SystemCheck.app" ]; then
-	rm -rf "$ROOT/apps/SystemCheck.app" && cp -R "$KIT/prebuilt/apps/SystemCheck.app" "$ROOT/apps/" && echo "apps: System Check (the kit's build)"
+system_check_status=off
+if [ "$SYSTEM_CHECK" = 0 ]; then
+	rm -rf "$ROOT/apps/SystemCheck.app"
+else
+	# Prefer the kit's own build (xiongnemo/ios-system-check 580e9ec, MIT), then a previously staged app or the latest release.
+	if [ -d "$KIT/prebuilt/apps/SystemCheck.app" ]; then
+		rm -rf "$ROOT/apps/SystemCheck.app"
+		cp -R "$KIT/prebuilt/apps/SystemCheck.app" "$ROOT/apps/"
+		echo "apps: System Check (the kit's build)"
+	elif [ ! -d "$ROOT/apps/SystemCheck.app" ]; then
+		url=$(curl -fsSL https://api.github.com/repos/xiongnemo/ios-system-check/releases/latest | grep -o 'https://[^"]*/SystemCheck-[^"]*\.ipa' | head -1 || true)
+		if [ -n "$url" ]; then
+			curl -fsSL -o "$TOOLS/SystemCheck.ipa" "$url" && rm -rf "$TOOLS/ipa" &&
+				unzip -q "$TOOLS/SystemCheck.ipa" 'Payload/*' -d "$TOOLS/ipa" &&
+				mv "$TOOLS/ipa/Payload/SystemCheck.app" "$ROOT/apps/" && echo "apps: System Check (xiongnemo/ios-system-check)"
+		fi
+	fi
+	if [ -d "$ROOT/apps/SystemCheck.app" ]; then
+		system_check_status=on
+	else
+		system_check_status="on (app unavailable)"
+	fi
 fi
-url=
-[ -d "$ROOT/apps/SystemCheck.app" ] || url=$(curl -fsSL https://api.github.com/repos/xiongnemo/ios-system-check/releases/latest | grep -o 'https://[^"]*/SystemCheck-[^"]*\.ipa' | head -1 || true)
-if [ -n "$url" ] && [ ! -d "$ROOT/apps/SystemCheck.app" ]; then
-	curl -fsSL -o "$TOOLS/SystemCheck.ipa" "$url" && rm -rf "$TOOLS/ipa" && unzip -q "$TOOLS/SystemCheck.ipa" 'Payload/*' -d "$TOOLS/ipa" &&
-		mv "$TOOLS/ipa/Payload/SystemCheck.app" "$ROOT/apps/" && echo "apps: System Check (xiongnemo/ios-system-check)"
+rootfs_dmg=$ROOT/sysimage/rootfs.dmg
+if [ "$bt_audio" = 1 ] && [ ! -s "$rootfs_dmg" ]; then
+	if [ -n "${SYSIMAGE_FROM:-}" ] && [ -s "$SYSIMAGE_FROM/rootfs.dmg" ]; then
+		rootfs_dmg=$(realpath -- "$SYSIMAGE_FROM/rootfs.dmg")
+	else
+		echo "Bluetooth audio: continuing without it (sysimage/rootfs.dmg was not kept)"
+		bt_audio=0
+	fi
 fi
-(cd "$ROOT/userland" && HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 bash build.sh) > "$KIT/userland.log" 2>&1 ||
+(
+	# build.sh stages sensor files whenever fw-sensors exists. Set a cached copy aside for this build.
+	if [ "$SENSORS" = 0 ] && [ -d "$ROOT/fw-sensors" ]; then
+		sensor_cache=$(mktemp -d "$ROOT/.fw-sensors.XXXXXX") || exit 1
+		restore_sensor_cache() {
+			if [ -e "$sensor_cache/fw-sensors" ] || [ -L "$sensor_cache/fw-sensors" ]; then
+				mv -T -- "$sensor_cache/fw-sensors" "$ROOT/fw-sensors" || exit 1
+			fi
+			rmdir -- "$sensor_cache" || exit 1
+		}
+		trap restore_sensor_cache EXIT
+		mv -- "$ROOT/fw-sensors" "$sensor_cache/" || exit 1
+	fi
+	# The system image cache does not track apps/ or SLPI firmware as inputs.
+	cd "$ROOT/userland" && HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 MUNCH_BT_AUDIO="$bt_audio" \
+		MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 bash build.sh
+) > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }
 U=$ROOT/userland
 [ -f "$U/root.apfs" ] && [ -f "$U/system.apfs" ] || die "no root.apfs / system.apfs (log: $KIT/userland.log)"
 
-log "5/5 the loader (with the identity from the IPSW), the boot image and the payload"
-(cd "$ROOT/xnuloader" && rm -f identity.h && bash mkidentity.sh "$ROOT/sysimage/DeviceTree.d22ap.im4p" && bash build.sh) \
-	> "$KIT/loader.log" 2>&1 || { tail -20 "$KIT/loader.log"; die "the loader did not build"; }
-mkdir -p "$ROOT/devices/munch/prebuilt" && cp "$KIT"/prebuilt/silicium/* "$ROOT/devices/munch/prebuilt/"
-mkdir -p "$OUT/bin"
-python3 "$ROOT/xnuloader/mkpayload.py" -o "$KIT/usb-payload.bin" loader.efi="$ROOT/xnuloader/loader.efi" --usb > /dev/null
-(cd "$ROOT" && DEVICE=munch python3 mkxnuimg.py -p "$KIT/usb-payload.bin" -o "$OUT/xnu-usb.img" > /dev/null)
 mac=$(head -1 "$ROOT/fw-wifi/mac" | tr -d '\r ')
 # The loader adds hw=munch. The framebuffer follows the panel rate when fb_hz is absent.
-args="loader_return_after=86400 epoch=$(date +%s) fb_backlight=1 gpu_recover=1 munch_bt=4 mic=4 slpi=1 munch_charge=1 wifi_mac=$mac $panel_arg$profile sb_delay=8"
+args="loader_return_after=86400 epoch=$(date +%s) fb_backlight=1 gpu_recover=1 munch_bt=4 mic=4 munch_charge=1 wifi_mac=$mac $panel_arg$profile sb_delay=8"
+sensors_status=off
+if [ "$SENSORS" = 1 ]; then
+	args="$args slpi=1"
+	sensors_status=on
+fi
+if [ "$bt_audio" = 1 ]; then
+	if [ -s "$U/root/munch-bt-hal/BTAudioHALPlugin.driver/Info.plist" ]; then
+		args="$args munch_bt_audio=1"
+		echo "Bluetooth audio: the stock HAL was staged"
+	else
+		echo "Bluetooth audio: continuing without it (see $KIT/userland.log)"
+	fi
+fi
 # Include the loader prefix, kernel version and direct-scanout slot handoff, plus the optional " jb=0".
 prefix=$((160 + ${#kver}))
 (( prefix + ${#args} + 5 <= 1022 )) ||
 	die "the Munch boot arguments exceed the loader's command-line budget"
 # (kernel.ver: the loader hands it to the kernel as hakios_kver, where the drivers find the SoC: without -sm8250- none of
 # the phone's drivers starts -- kit 1.0's crash at the Apple logo)
-python3 "$ROOT/xnuloader/mkpayload.py" -o "$OUT/run-payload.bin" kernel="$KIT/prebuilt/kernel-munch.bin" ramdisk="$U/root.apfs" \
-	--kernel-version "$kver" --cmdline "$args" > /dev/null
-[ "$(stat -c %s "$OUT/run-payload.bin")" -le $((63 << 20)) ] || die "the payload is more than the loader takes (63 MB)"
+write_run_payload() {
+	local payload=$1 cmdline=$2
+	python3 "$ROOT/xnuloader/mkpayload.py" -o "$payload" kernel="$KIT/prebuilt/kernel-munch.bin" ramdisk="$U/root.apfs" \
+		--kernel-version "$kver" --cmdline "$cmdline" > /dev/null
+	# The last MiB of the loader's 64 MiB region is reserved for the panic log.
+	if [ "$(stat -c %s "$payload")" -gt $((63 << 20)) ]; then
+		rm -f -- "$payload"
+		die "the payload is more than the loader takes (63 MiB): $payload"
+	fi
+}
+write_run_payload "$OUT/run-payload.bin" "$args"
 # with Sileo in the system image, a second payload without it (jb=0): start.bat asks at each boot which one
 rm -f "$OUT/run-payload-nojb.bin"
 if [ "${JB:-0}" = 1 ]; then
-	python3 "$ROOT/xnuloader/mkpayload.py" -o "$OUT/run-payload-nojb.bin" kernel="$KIT/prebuilt/kernel-munch.bin" ramdisk="$U/root.apfs" \
-		--kernel-version "$kver" --cmdline "$args jb=0" > /dev/null
+	write_run_payload "$OUT/run-payload-nojb.bin" "$args jb=0"
 fi
 echo "copying the system image ($(( $(stat -c %s "$U/system.apfs") >> 20 )) MB)"
 cp "$U/system.apfs" "$OUT/system.apfs"
 cp "$ROOT/win-boot/boot-ios.ps1" "$ROOT/devices/munch/kit/start.bat" "$ROOT/devices/munch/kit/get-log.bat" \
 	"$ROOT/devices/munch/kit/README-package.txt" "$OUT/"
+windows_platform_tools
 cp "$PT"/adb.exe "$PT"/fastboot.exe "$PT"/AdbWinApi.dll "$PT"/AdbWinUsbApi.dll "$OUT/bin/" 2> /dev/null || true
 rm -f "$KIT/usb-payload.bin"
 echo
 echo "assemble: the package is $OUT"
+echo "  System Check: $system_check_status"
+echo "  Sensors: $sensors_status"
+if [ "$BACKUP" = 1 ]; then
+	echo "  Partition backup: $backup_dir. $backup_warning"
+else
+	echo "  Partition backup: off"
+fi
 echo "  With the phone in Android (or fastboot) and connected, run start.bat there. Nothing is flashed; a reboot brings Android back."
 echo "  It holds Apple's files, the vendor's firmware and your Wi-Fi password: keep it to yourself."
