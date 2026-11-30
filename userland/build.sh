@@ -74,8 +74,8 @@
 #                    its real paths, the dyld shared cache, and src/stage0.c as /sbin/launchd (the
 #                    real one is /sbin/launchd.darwin). 2.5 GB; upload once per loader session with
 #                    `xl ramdisk userland/system.apfs`. Rebuilt when missing, when its inputs
-#                    (stage0, the manifest, the cryptex files) are newer, or with SYSTEM=1 (after
-#                    changing the recipe below).
+#                    (stage0, the manifest, the cryptex files) are newer, when this recipe changes
+#                    on Munch, or with SYSTEM=1.
 #   flashboot.apfs   FLASHBOOT=1: the RAM part of a boot whose root is the Darwin volume on the phone's
 #                    flash (see below); with CRYPTEXES=flash the boot volume alone, the cryptexes being
 #                    on the flash. FLASHBOOT=1 also decides what goes into root.apfs: the job list is
@@ -693,7 +693,14 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	fi
 	# ... and the files of ours it puts there (var/): those under mobile/ belong to the user mobile
 	cp -r var root/var
-	(cd var && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
+	if is_munch; then
+		cp -r var.munch/. root/var/
+		# init needs the directory before it can copy the seed. Some extractions already list it.
+		if ! grep -q $'^d\t.*\t/private/var/preferences/SystemConfiguration$' root/etc/var.skel; then
+			printf 'd\t755\t0\t0\t/private/var/preferences/SystemConfiguration\n' >> root/etc/var.skel
+		fi
+	fi
+	(cd root/var && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
 		case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac
 		printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
 	done >> root/etc/var.skel
@@ -913,26 +920,35 @@ done
 if [ "${MUNCH_BT_AUDIO:-0}" = 1 ]; then
 	# The stock HAL is required by bluetoothd for A2DP (dekefake/hackios-op8pro 37f3812).
 	# Stage it alongside the speaker HAL for the RAM-only bind mount in init.
-	if [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] || [ -z "${BT_INJECT:-}" ] || [ ! -s ../fw-bluetooth/htnv20.bin ] ||
-	    [ ! -s "$DARWIN/rootfs.dmg" ] || [ ! -L root/hal/HakiosAudio.driver ] ||
-	    [ ! -s root/lib/libhakios.bt.dylib ]; then
-		echo "build.sh: MUNCH_BT_AUDIO=1 needs a RAM build from source with Bluetooth firmware, userland, the speaker HAL and sysimage/rootfs.dmg" >&2
-		exit 1
-	fi
-	(
+	# Kit assembly can point at a retained DMG in SYSIMAGE_FROM and treat staging failure as optional.
+	if ! (
+		rootfs_dmg=${MUNCH_BT_AUDIO_DMG:-$DARWIN/rootfs.dmg}
+		if [ -n "$FLASHBOOT" ] || [ -z "${BT_INJECT:-}" ] || [ ! -s ../fw-bluetooth/htnv20.bin ] ||
+		    [ ! -s "$rootfs_dmg" ] || [ ! -L root/hal/HakiosAudio.driver ] ||
+		    [ ! -s root/lib/libhakios.bt.dylib ] || ! command -v 7z >/dev/null; then
+			echo "build.sh: MUNCH_BT_AUDIO=1 needs a RAM build with Bluetooth firmware, userland, the speaker HAL, 7z and the IPSW's rootfs.dmg" >&2
+			exit 1
+		fi
 		plugin=System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver
-		staging=$(mktemp -d .munch-bt-hal.XXXXXX)
+		staging=$(mktemp -d .munch-bt-hal.XXXXXX) || exit 1
 		trap 'rm -rf -- "$staging"' EXIT
-		7z x -y -o"$staging" "$DARWIN/rootfs.dmg" "$plugin/*" >/dev/null
+		if ! 7z x -y -o"$staging" "$rootfs_dmg" "$plugin/*" >/dev/null; then
+			echo "build.sh: could not extract the stock Bluetooth HAL from $rootfs_dmg" >&2
+			exit 1
+		fi
 		if [ ! -s "$staging/$plugin/Info.plist" ] || [ ! -s "$staging/$plugin/BTAudioHALPlugin" ] ||
 		    [ ! -s "$staging/$plugin/_CodeSignature/CodeResources" ]; then
 			echo "build.sh: the stock Bluetooth HAL bundle is incomplete" >&2
 			exit 1
 		fi
-		mkdir -p root/munch-bt-hal
-		mv "$staging/$plugin" root/munch-bt-hal/
-		cp -P root/hal/HakiosAudio.driver root/munch-bt-hal/
-	)
+		mkdir "$staging/munch-bt-hal" || exit 1
+		mv "$staging/$plugin" "$staging/munch-bt-hal/" || exit 1
+		cp -P root/hal/HakiosAudio.driver "$staging/munch-bt-hal/" || exit 1
+		mv "$staging/munch-bt-hal" root/
+	); then
+		[ "${MUNCH_BT_AUDIO_OPTIONAL:-0}" = 1 ] || exit 1
+		echo "build.sh: continuing without Bluetooth audio" >&2
+	fi
 fi
 # Programs and libraries of more than 4 MB (Turnip, UniXNU's Metal on Vulkan: TURNIP=1, M2V=1) live in the system
 # image, in /usr/local/redwood, with a link in their place here: the small image is loaded with the kernel, in the
@@ -953,7 +969,7 @@ done
 [ -d big ] && SYSTEM=1          # (the links point into it: it is made again with them)
 # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
 # as it is, which the kernel's drivers use where it lies in memory (drivers/storage/hakios.image.c)
-python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1
+(set -o pipefail; python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1)
 [ -z "$CHECK" ] || ../tools/apfs/check-image.sh root.apfs redwood=root
 
 # --- the RAM part of a boot off the flash: FLASHBOOT=1 -> flashboot.apfs --------------------------------
@@ -1036,6 +1052,7 @@ fi
 # --- the system image -----------------------------------------------------------------------------
 if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	{ [ ! -f system.apfs ] || [ obj/stage0 -nt system.apfs ] || [ $DARWIN/system.manifest -nt system.apfs ] ||
+	  { is_munch && [ build.sh -nt system.apfs ]; } ||
 	  [ $DARWIN/cryptex -nt system.apfs ] || [ $DARWIN/cryptex-app -nt system.apfs ] ||
 	  { [ -x root/bin/ipainstall ] && [ obj/IPAInstaller -nt system.apfs ]; } ||
 	  { [ -d ../fw-modem/sdx55m ] && { [ ../fw-modem/sdx55m -nt system.apfs ] ||
@@ -1183,9 +1200,18 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 		# -f: a cryptex fetched with the cache already in it would otherwise stop the build
 		ln -f "$f" $D/
 	done
+	system_manifest=$DARWIN/system.manifest
+	if is_munch; then
+		# Unlink just these application bundles from the staging copy, after all apps have been staged.
+		rm -rf sysroot/Applications/Sidecar.app "sysroot/Applications/Feedback Assistant iOS.app"
+		# mkapfs restores manifest-only directories and symlinks, so omit those same bundles there.
+		awk -F '\t' '$4 !~ /^Applications\/(Sidecar|Feedback Assistant iOS)\.app(\/|$)/' \
+			"$system_manifest" > obj/system.manifest
+		system_manifest=obj/system.manifest
+	fi
 	# zlib where it saves room, as Apple keeps the root (a small file whole in its attribute): 5.4 GB of
 	# files in 2.5 GB, what fits into the phone's RAM beside Darwin
-	python3 ../tools/apfs/mkapfs.py -z -o system.apfs System=sysroot,manifest=$DARWIN/system.manifest | tail -1
-	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh system.apfs System=sysroot,manifest=$DARWIN/system.manifest
+	python3 ../tools/apfs/mkapfs.py -z -o system.apfs "System=sysroot,manifest=$system_manifest" | tail -1
+	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh system.apfs "System=sysroot,manifest=$system_manifest"
 	rm -rf sysroot
 fi
