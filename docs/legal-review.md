@@ -100,7 +100,7 @@ distributed loader is now gone too: `prebuilt/loader.efi` is built with the plac
 --placeholder`, no Apple device-tree data in it; checked by searching the binary for the iPhone model and board names), and
 `tools/update-prebuilt.sh` builds it that way in a temporary copy so that it cannot come back. The loader that starts Darwin is built
 by the user (`make loader`), on their own machine, with the identity taken from **their** copy of the IPSW. **Still open:** the
-loader's own source writes two fixed device-tree values (`serial-number` "RDW00POCOX5P", `model-number` "MQAC2", in
+loader's own source writes two fixed device-tree values (`serial-number` "RDW00POCOX5P", or "MCH0REDMIK40S" on munch, and `model-number` "MQAC2", in
 `xnuloader/loader.c`; the second is an Apple model code), and older commits of `prebuilt/loader.efi` in the git history still
 contain the earlier identity data (a history rewrite would be needed to remove them).
 

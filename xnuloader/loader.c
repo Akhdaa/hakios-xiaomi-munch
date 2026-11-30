@@ -3523,8 +3523,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_identity(&w, identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data);
 	dt_prop_str(&w, "platform-name", "t8015");
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
-	dt_prop_padded(&w, "serial-number", "RDW00POCOX5P", 32);
-	dt_prop_padded(&w, "mlb-serial-number", "RDW00POCOX5PMLB00", 32);
+	/* made up, not a phone's own; MobileGestalt derives the UDID from it */
+	dt_prop_padded(&w, "serial-number", plat == &platform_munch ? "MCH0REDMIK40S" : "RDW00POCOX5P", 32);
+	dt_prop_padded(&w, "mlb-serial-number", plat == &platform_munch ? "MCH0REDMIK40SMLB00" : "RDW00POCOX5PMLB00", 32);
 	dt_prop_padded(&w, "model-number", "MQAC2", 32);
 	dt_prop_padded(&w, "region-info", "LL/A", 32);
 	dt_prop_padded(&w, "regulatory-model-number", "A1865", 32);
