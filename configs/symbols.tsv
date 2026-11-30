@@ -108,6 +108,7 @@ CAM_PATTERN	arg	cam_pattern	Cameras	k	hakios.camera.c
 CAM_PHY_BASE	hex	cam_phy_base	User space	k	hakios.munch_camera.c	
 CAM_PIECES	arg	cam_pieces	User space	u	camera_device.c	
 CAM_PROFILE	arg	cam_profile	User space	u	camera_device.c	Report per-stage timing for camera frames
+CAM_RAILS	arg	cam_rails	User space	k	hakios.munch_camera.c	
 CAM_RGB	arg	cam_rgb	User space	u	camera_device.c	Enable the RGB run renderer and the live preview and QoS comparisons
 CAM_SENSOR	arg	cam_sensor	Cameras	k	hakios.camera.c	
 CAM_SETTLE	arg	cam_settle	Cameras	k	hakios.camera.c	

@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **659 arguments**: 499 read by the kernel, 25 by the loader, 170 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **660 arguments**: 500 read by the kernel, 25 by the loader, 170 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -558,7 +558,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_probe` | L | `loader.c` | `CONFIG_UFS_PROBE` |  |
 | `var_hfs` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS` |  |
 
-## User space (184)
+## User space (185)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -584,6 +584,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cam_phy_base` | K | `hakios.munch_camera.c` | `CONFIG_CAM_PHY_BASE` |  |
 | `cam_pieces` | U | `camera_device.c` | `CONFIG_CAM_PIECES` |  |
 | `cam_profile` | U | `camera_device.c` | `CONFIG_CAM_PROFILE` |  |
+| `cam_rails` | K | `hakios.munch_camera.c` | `CONFIG_CAM_RAILS` |  |
 | `cam_rgb` | U | `camera_device.c` | `CONFIG_CAM_RGB` |  |
 | `cam_stats` | U | `camera_device.c` | `CONFIG_CAM_STATS` |  |
 | `cc_fade` | U | `inject_sb.c` | `CONFIG_CC_FADE` |  |

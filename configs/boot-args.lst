@@ -114,6 +114,7 @@ cam_pattern	k
 cam_phy_base	k
 cam_pieces	u
 cam_profile	u
+cam_rails	k
 cam_rgb	u
 cam_sensor	k
 cam_settle	k

@@ -961,6 +961,49 @@ camcc_wait(uint32_t offset, uint32_t mask, uint32_t want, uint32_t us)
 	return false;
 }
 
+/*
+ * The rails the camera's clocks need, from the munch Android kernel (e404: camcc-kona.c and kona.dtsi, read as data):
+ * PLL0 is on MX and 1200 MHz needs SVS_L1 there; the clocks set below (camnoc_axi 300, cphy_rx 400, ife_lite 400,
+ * ife_lite_csid 400, slow_ahb 80) are on MMCX and need LOW_SVS. A vote of ours replaces the last one for the rail, and
+ * the display's is NOM, so MMCX is asked for at NOM and never lower. Once a run, held until reset.
+ * cam_rails=0 leaves them out, to compare. (xiongnemo/hakios-alioth votes both at NOM for the K40's camera.)
+ */
+#define RAIL_SVS_L1     192u
+#define RAIL_NOM        256u
+
+extern int hakios_munch_rpmh_arc_level(const char *res, unsigned corner) __attribute__((weak));
+static bool rails_voted;
+
+static bool
+rails_up(void)
+{
+	static const struct {
+		const char *rail;
+		unsigned corner;
+	} need[] = { { "mx.lvl", RAIL_SVS_L1 }, { "mmcx.lvl", RAIL_NOM } };
+	uint32_t want = 1;
+
+	(void)PE_parse_boot_argn("cam_rails", &want, sizeof(want));
+	if (want == 0 || rails_voted) {
+		return true;
+	}
+	if (hakios_munch_rpmh_arc_level == NULL) {
+		say("munch-cam: no RPMh driver: the camera's rails are not voted for\n");
+		return false;
+	}
+	for (unsigned i = 0; i < sizeof(need) / sizeof(need[0]); i++) {
+		int error = hakios_munch_rpmh_arc_level(need[i].rail, need[i].corner);
+
+		if (error != 0) {
+			say("munch-cam: RPMh did not take %s at %u (%d)\n", need[i].rail, need[i].corner, error);
+			return false;
+		}
+		say("munch-cam: RPMh: %s at %u taken\n", need[i].rail, need[i].corner);
+	}
+	rails_voted = true;
+	return true;
+}
+
 static bool
 pll0_up(void)
 {
@@ -972,6 +1015,10 @@ pll0_up(void)
 		{ PLL_USER_CTL_U, 0x00000805 }, { PLL_USER_CTL_U1, 0x00000000 },
 	};
 
+	if (!rails_up()) {
+		say("munch-cam: RPMh did not take the camera's rails\n");
+		return false;
+	}
 	if (rd(camcc_map + PLL_MODE) & 1) {
 		say("munch-cam: camcc's PLL0 is running already (somebody else's): left alone\n");
 		return false;
