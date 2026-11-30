@@ -30,7 +30,7 @@ KIT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 case "$KIT" in
 /mnt/[a-z]/*)
 	WORK=${MUNCH_WORK:-$HOME/$(basename "$KIT")}
-	echo "assemble: the kit is on a Windows drive; working in $WORK, the package beside the kit"
+	echo "Copying the kit to WSL, please wait"
 	mkdir -p "$WORK"
 	cp -a "$KIT/prebuilt" "$KIT/source" "$KIT/assemble.sh" "$KIT/README.md" "$WORK/"
 	exec bash "$WORK/assemble.sh" "$(realpath -m "${1:-$KIT/../ios-munch}")"
@@ -46,31 +46,97 @@ die() { echo "assemble: $*" >&2; exit 1; }
 [ -f "$KIT/prebuilt/kernel-munch.bin" ] && [ -f "$KIT/prebuilt/kernel-munch.ver" ] && [ -d "$ROOT/devices/munch" ] || die "this is not an unpacked kit ($KIT)"
 
 backup_warning="They hold this phone's identity (IMEI, addresses, calibration): keep them private."
-if [ -z "${BACKUP:-}" ] && [ -t 0 ]; then
-	read -r -p "Back up the phone's firmware partitions as .img files first? $backup_warning [y/N] " answer || answer=
-	case "$answer" in [yY]*) BACKUP=1;; *) BACKUP=0;; esac
-fi
-if [ -z "${SENSORS:-}" ] && [ -t 0 ]; then
-	read -r -p "Build with working sensors (light, motion, rotation, compass)? It reads the calibration from your phone's persist partition, read only, and it stays on your computer [Y/n] " answer || answer=
-	case "$answer" in [nN]*) SENSORS=0;; *) SENSORS=1;; esac
-fi
-if [ -z "${SYSTEM_CHECK:-}" ] && [ -t 0 ]; then
-	read -r -p "Include System Check (a test app for the screen, GPU, camera and sensors)? [Y/n] " answer || answer=
-	case "$answer" in [nN]*) SYSTEM_CHECK=0;; *) SYSTEM_CHECK=1;; esac
-fi
-if [ -z "${JB:-}" ] && [ -t 0 ]; then
-	read -r -p "Add Sileo (a rootless jailbreak prefix, ~130 MB)? start.bat then asks at each boot whether to use it [y/N] " answer || answer=
-	case "$answer" in [yY]*) JB=1;; *) JB=0;; esac
-fi
+
+heading() {
+	if [ -t 1 ] && [ -z "${NO_COLOR+x}" ] && [ "${TERM:-}" != dumb ]; then
+		printf '\033[1m%s\033[0m\n' "$1"
+	else
+		printf '%s\n' "$1"
+	fi
+}
+
+question() {
+	question_number=$((question_number + 1))
+	printf '\n'
+	heading "[$question_number/$question_total] $1"
+}
+
+ask_yes_no() {
+	local answer
+	read -r -p "$3: " answer || { answer=; printf '\n'; }
+	case "$2:$answer" in
+		0:[yY]*) printf -v "$1" '%s' 1 ;;
+		1:[nN]*) printf -v "$1" '%s' 0 ;;
+		*) printf -v "$1" '%s' "$2" ;;
+	esac
+}
+
+choice_row() {
+	local value=no
+	if [ "$2" = 1 ]; then value=yes; fi
+	printf '  %-16s   %s\n' "$1" "$value"
+}
 
 # Wi-Fi settings imported by FW_FROM take precedence over the local cache.
 wifi_dir=$ROOT/fw-wifi
 if [ -n "${FW_FROM:-}" ] && [ -d "$FW_FROM/fw-wifi" ]; then wifi_dir=$FW_FROM/fw-wifi; fi
+
+question_number=0
+question_total=0
+if [ -t 0 ]; then
+	for option in BACKUP SENSORS SYSTEM_CHECK JB; do
+		if [ -z "${!option:-}" ]; then
+			question_total=$((question_total + 1))
+		fi
+	done
+	if { [ -z "${SSID:-}" ] && [ ! -f "$wifi_dir/network" ]; } ||
+	   { [ -n "${SSID:-}" ] && [ -z "${PSK:-}" ]; }; then
+		question_total=$((question_total + 1))
+	fi
+fi
+
+heading "POCO F4 (munch): iOS 16.5 package"
+printf '  %-11s   %s\n' "Work folder" "$KIT" "Package" "$OUT"
+
+if [ -z "${BACKUP:-}" ] && [ -t 0 ]; then
+	question "Partition backup"
+	printf '%s\n' \
+		"  Saves the phone's firmware partitions as .img files in munch-backups/." \
+		"  They can hold your IMEI and calibration: keep them private."
+	ask_yes_no BACKUP 0 "  Make a backup? [y/N]"
+fi
+if [ -z "${SENSORS:-}" ] && [ -t 0 ]; then
+	question "Sensors"
+	printf '%s\n' \
+		"  Light, motion, rotation and compass. Reads the calibration from the" \
+		"  persist partition (read only); it stays on this computer."
+	ask_yes_no SENSORS 1 "  Include the sensors? [Y/n]"
+fi
+if [ -z "${SYSTEM_CHECK:-}" ] && [ -t 0 ]; then
+	question "System Check"
+	printf '%s\n' "  An app that tests the screen, GPU, camera and sensors."
+	ask_yes_no SYSTEM_CHECK 1 "  Include it? [Y/n]"
+fi
+if [ -z "${JB:-}" ] && [ -t 0 ]; then
+	question "Sileo"
+	printf '%s\n' \
+		"  Rootless jailbreak prefix, about 130 MB. start.bat asks at each boot" \
+		"  whether to use it."
+	ask_yes_no JB 0 "  Include it? [y/N]"
+fi
+
 if [ ! -f "$wifi_dir/network" ] || [ -n "${SSID:-}" ]; then
-	if [ -z "${SSID:-}" ] && [ -t 0 ]; then read -r -p "Wi-Fi name (SSID), empty to skip: " SSID || SSID=; fi
+	if [ -z "${SSID:-}" ] && [ -t 0 ]; then
+		question "Wi-Fi"
+		printf '%s\n' \
+			"  Leave the name empty to skip; you can join a network in Settings later."
+		read -r -p "  Network name (SSID): " SSID || { SSID=; printf '\n'; }
+	elif [ -z "${PSK:-}" ] && [ -t 0 ]; then
+		question "Wi-Fi"
+	fi
 	if [ -n "${SSID:-}" ] && [ -z "${PSK:-}" ]; then
-		read -r -s -p "its password: " PSK || die "no Wi-Fi password given (PSK=...)"
-		echo
+		read -r -s -p "  Password (hidden): " PSK || die "no Wi-Fi password given (PSK=...)"
+		printf '\n'
 	fi
 fi
 
@@ -81,6 +147,20 @@ case "$SYSTEM_CHECK" in 0|1) ;; *) die "SYSTEM_CHECK must be 0 or 1" ;; esac
 case "$SENSORS" in 0|1) ;; *) die "SENSORS must be 0 or 1" ;; esac
 case "$BACKUP" in 0|1) ;; *) die "BACKUP must be 0 or 1" ;; esac
 export SENSORS
+
+wifi_status=none
+if [ -n "${SSID:-}" ]; then
+	wifi_status=set
+elif [ -f "$wifi_dir/network" ]; then
+	wifi_status=saved
+fi
+printf '\n'
+heading "Your choices"
+choice_row "Partition backup" "$BACKUP"
+choice_row "Sensors" "$SENSORS"
+choice_row "System Check" "$SYSTEM_CHECK"
+choice_row "Sileo" "${JB:-0}"
+printf '  %-16s   %s\n' "Wi-Fi" "$wifi_status"
 
 # Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/kit/assemble.sh), MIT.
 profile=$(python3 "$ROOT/tools/hakios-config.py" args --defconfig munch --fragment munch-live-camera)
@@ -106,7 +186,7 @@ windows_platform_tools() {
 	fi
 }
 
-log "1/4 the phone in Android: optional partition backup, then firmware (adb, read only)"
+log "1/4 Android: optional partition backup, then firmware (adb, read only)"
 pull_firmware=$ROOT/devices/munch/kit/pull-firmware.sh
 needed_firmware=$(bash "$pull_firmware" "$ROOT" --needed)
 if [ "$BACKUP" = 1 ] || [ -n "$needed_firmware" ]; then
@@ -154,7 +234,7 @@ elif [ ! -f "$ROOT/fw-wifi/network" ]; then
 	echo "no network kept: join Wi-Fi in Settings after each boot"
 fi
 
-log "2/4 the iOS 16.5 IPSW (iPhone X, 20F66): about 6.2 GB from Apple's servers the first time"
+log "2/4 iOS 16.5 IPSW (iPhone X, 20F66): first download ~6.2 GB from Apple"
 missing=
 for t in python3 cc make clang curl unzip git; do command -v $t > /dev/null || missing="$missing $t"; done
 command -v lld-link > /dev/null || command -v ld.lld > /dev/null || missing="$missing lld"
@@ -207,7 +287,7 @@ if [ ! -f "$ROOT/sysimage/.done-rootfs" ] || [ ! -f "$ROOT/sysimage/DeviceTree.d
 		{ tail -20 "$KIT/unpack.log"; die "the IPSW was not unpacked"; }
 fi
 
-log "3/4 the boot image: the IPSW device tree, the loader and prebuilt Mu-Silicium UEFI (nothing compiled from EDK2)"
+log "3/4 boot: IPSW tree, loader, prebuilt Mu-Silicium UEFI (no EDK2 build)"
 (cd "$ROOT/xnuloader" && rm -f identity.h && bash mkidentity.sh "$ROOT/sysimage/DeviceTree.d22ap.im4p" && bash build.sh) \
 	> "$KIT/loader.log" 2>&1 || { tail -20 "$KIT/loader.log"; die "the loader did not build"; }
 mkdir -p "$ROOT/devices/munch/prebuilt" && cp "$KIT"/prebuilt/silicium/* "$ROOT/devices/munch/prebuilt/"
@@ -215,7 +295,7 @@ mkdir -p "$OUT/bin"
 python3 "$ROOT/xnuloader/mkpayload.py" -o "$KIT/usb-payload.bin" loader.efi="$ROOT/xnuloader/loader.efi" --usb > /dev/null
 (cd "$ROOT" && DEVICE=munch python3 mkxnuimg.py -p "$KIT/usb-payload.bin" -o "$OUT/xnu-usb.img" > /dev/null)
 
-log "4/4 the system image, root disk and payload, with the kit's programs (mostly packing 2.5 GB)"
+log "4/4 system image, root disk and payload with kit programs (packing 2.5 GB)"
 # Optional Sileo prefix. JB defaults to off and removes a prefix left by an earlier run.
 if [ "${JB:-0}" = 1 ]; then
 	[ -d "$ROOT/jb/root/var/jb" ] || (cd "$ROOT" && bash tools/mk-jb.sh) > "$KIT/jb.log" 2>&1 ||
@@ -334,14 +414,21 @@ cp "$ROOT/win-boot/boot-ios.ps1" "$ROOT/devices/munch/kit/start.bat" "$ROOT/devi
 windows_platform_tools
 cp "$PT"/adb.exe "$PT"/fastboot.exe "$PT"/AdbWinApi.dll "$PT"/AdbWinUsbApi.dll "$OUT/bin/" 2> /dev/null || true
 rm -f "$KIT/usb-payload.bin"
-echo
-echo "assemble: the package is $OUT"
-echo "  System Check: $system_check_status"
-echo "  Sensors: $sensors_status"
+printf '\n'
+heading "Done"
+printf '  %-16s   %s\n' "Package" "$OUT" \
+	"System Check" "$system_check_status" "Sensors" "$sensors_status"
 if [ "$BACKUP" = 1 ]; then
-	echo "  Partition backup: $backup_dir. $backup_warning"
+	printf '  %-16s   %s\n' "Partition backup" "$backup_dir"
+	printf '%s\n' \
+		"  Backups hold this phone's identity (IMEI, addresses, calibration)." \
+		"  Keep them private."
 else
-	echo "  Partition backup: off"
+	printf '  %-16s   %s\n' "Partition backup" "off"
 fi
-echo "  With the phone in Android (or fastboot) and connected, run start.bat there. Nothing is flashed; a reboot brings Android back."
-echo "  It holds Apple's files, the vendor's firmware and your Wi-Fi password: keep it to yourself."
+printf '%s\n' "" \
+	"  With the phone connected in Android or fastboot, run start.bat." \
+	"  Nothing is flashed. Reboot to return to Android." \
+	"" \
+	"  Keep the package private. It holds Apple's files, the vendor's" \
+	"  firmware and your Wi-Fi password."
