@@ -64,6 +64,9 @@ Assembly continues without Bluetooth audio if the plug-in cannot be staged. Set 
 
 ### Partition backup
 
+`munch-backups/` is the backup of your phone's partitions: a copy of each as it is now, kept on your computer in case
+you need it later. It is optional, the kit only reads the phone to make it, and nothing in the kit writes it back.
+
 `BACKUP=1` saves `.img` files for modem, DSP and Bluetooth (both slots where present), `modemst1`,
 `modemst2`, `fsg` and, with `SENSORS=1`, `persist`. GPU, Wi-Fi, camera and vibration firmware are files
 in `vendor` inside `super`. They are excluded from the partition backup and read individually in the firmware pull.

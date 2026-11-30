@@ -7,6 +7,9 @@ Adreno 650, UFS. Apple's open-source Darwin kernel (XNU, xnu-8796.121.2) with an
 It runs from RAM: the phone is started with `fastboot boot`, nothing is flashed, no partition is written, and a
 reboot gives the phone back to Android. This is a research bench with known defects, not a daily system.
 
+**Latest release: [munch kit 1.2](https://github.com/Akhdaa/hakios-xiaomi-munch/releases/tag/kit-v1.2)** (1 December 2026).
+How to use it: [The kit](#the-kit-the-easy-way).
+
 `main` holds the port: HakiOS's tree with the device under `devices/munch/` and the changes the port needed in the
 common tree.
 
@@ -25,7 +28,7 @@ common tree.
 | GPU | works | Adreno 650 through Mesa (OpenGL ES), the default; clock follows the load between 305 and 670 MHz (`gpu_dcvs`). System Check's GPU tab: 82 of 83 on the first run after boot (`scenekit.default` is short of 30 frames a second), 83 of 83 when run again |
 | Metal | partial | with `metal=1` installed apps get a Metal device through Mesa (adapted from [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)); System Check's Metal tab (its 98 tests, built from source at 580e9ec): 94 pass, 3 skipped, 1 fails by design (`metal.services`). The desktop stays on OpenGL ES |
 | Wi-Fi | works | QCA6390 on PCIe 0 with the phone's own firmware; joins a network from Settings |
-| Bluetooth | works | QCA6390 on QUP0 SE6, on by default (`munch_bt=4`, bluetoothd and BlueTool in the standard image); earbuds and speakers pair and connect from Settings and play A2DP; the kit takes iOS's audio plug-in for it from your own IPSW |
+| Bluetooth | works | QCA6390 on QUP0 SE6, on by default (`munch_bt=4`, bluetoothd and BlueTool in the standard image); earbuds and speakers pair and connect from Settings and play A2DP; the kit takes iOS's audio plug-in for it from your own IPSW. Other devices see the phone as "iPhone" |
 | Sound | works | both speakers (TFA9874) through the audio DSP |
 | Microphone | works | WCD938x ADC1 over SoundWire into decimator 0 (`mic=4`): Voice Memos records |
 | Camera | partial | OV64B40 wide and IMX596 front preview in Camera.app, switching between the two works; the PLL's rails are voted for at the munch Android kernel's levels; the OV8856 ultra-wide is not started |
@@ -63,8 +66,8 @@ them in the very order in which an earlier one had reset.
 
 - No file of iOS. The user space is laid out from an iPhone X IPSW (iOS 16.5, 20F66) you get yourself.
 - No firmware of Qualcomm's or Xiaomi's. It comes off your own phone (`devices/munch/pull-firmware.sh`).
-- No UEFI binaries or device tree taken from a phone in the repository, no serial numbers, MAC addresses, IMEI or
-  calibration data. (The kit on the Releases page carries a Mu-Silicium build for munch, as hakios-alioth's kit does.)
+- No serial numbers, MAC addresses, IMEI, or sensor and modem calibration. The Mu-Silicium build and the device tree
+  under `devices/munch/prebuilt/` are here, as in hakios-alioth; the tree's serial number and chip ID are zeroed.
 - No keys, no activation, no Apple services (Apple ID, iCloud, App Store), no DRM circumvention.
 - No writes to the phone's storage: no `fastboot flash`, no partition written. The modem's file systems, once
   cellular gets that far, are to be served read only.
@@ -105,11 +108,22 @@ This section follows [xiongnemo/hakios-alioth](https://github.com/xiongnemo/haki
 
 ## The kit (the easy way)
 
-[Releases](https://github.com/Akhdaa/hakios-xiaomi-munch/releases) has a **munch kit**, like
+[Releases](https://github.com/Akhdaa/hakios-xiaomi-munch/releases) has the **munch kit**, like
 [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)'s: the prebuilt kernel, our userland and a
-Mu-Silicium build. `assemble.bat` (Windows with WSL) or `assemble.sh` makes the rest on your computer: it downloads the
-iOS 16.5 IPSW from Apple, copies the firmware from your own phone (root, read only), optionally adds Sileo (`JB=1`), and
-writes an `ios-munch` folder with `start.bat` and `get-log.bat`. Details: [devices/munch/kit/README.md](devices/munch/kit/README.md).
+Mu-Silicium build, half of a bootable package. The other half is made on your computer, from the iOS 16.5 IPSW (from
+Apple's servers, 6.2 GB) and your own phone's firmware (root, read only).
+
+1. Unzip the kit, connect the phone in Android with USB debugging on, and run `assemble.bat` (Windows with WSL) or
+   `bash assemble.sh` (Linux). It first asks about a partition backup, sensors, System Check, Sileo and Wi-Fi.
+2. Run `start.bat` in the `ios-munch` folder it makes.
+3. Hold Power to go back to Android.
+
+| Folder | What it is |
+|---|---|
+| `ios-munch/` | The package: `start.bat` boots iOS, `get-log.bat` saves the log. It holds Apple's files, your phone's firmware and your Wi-Fi password. |
+| `munch-backups/` | The backup of your phone's partitions as `.img` files, made only if you ask for it. They are read from the phone and never written back by the kit. They can hold your IMEI, addresses and calibration. |
+
+Keep both to yourself. Details: [devices/munch/kit/README.md](devices/munch/kit/README.md).
 
 Experimental and not tested, outside the kit: booting the system from storage instead of RAM,
 [tools/storage-boot](tools/storage-boot/README.md) (a file on `/data`) and [tools/ufs-boot](tools/ufs-boot/README.md)
