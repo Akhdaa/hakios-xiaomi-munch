@@ -16,7 +16,7 @@ Status as of 30 November 2026. "Works" means seen working on the phone, not only
 | Buttons | works | power and volume |
 | CPU | works | all 8 cores; each group's clock follows its load (`cpugov`, like schedutil with the device tree's frequency tables): idle 883 / 825 / 844 MHz, up to 1804 / 2419 / 2745 MHz; lower caps while the screen is off |
 | GPU | works | Adreno 650 through Mesa (OpenGL ES), the default; the clock follows the load between 305 and 670 MHz (`gpu_dcvs`). System Check's GPU tab: 82 of 83 on the first run after boot (`scenekit.default` is short of 30 frames a second), 83 of 83 when run again |
-| Metal desktop | off | the desktop stays on OpenGL ES. With `metal=1` installed apps get a Metal device through Mesa (adapted from [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)); System Check's Metal tab (98 tests, built from source at 580e9ec): 94 pass, 3 skipped, 1 fails by design (`metal.services`) |
+| Metal | works | with `metal=1` installed apps get a Metal device through Mesa (adapted from [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)); System Check's Metal tab (98 tests, built from source at 580e9ec): 94 pass, 3 skipped, 1 fails by design (`metal.services`). The desktop stays on OpenGL ES |
 | Wi-Fi | works | QCA6390 on PCIe 0 with the phone's own firmware; joins a network from Settings |
 | Sound | works | both speakers (TFA9874) through the audio DSP |
 | Haptics | works | Awinic AW86927 |
