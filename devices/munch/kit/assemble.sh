@@ -47,7 +47,7 @@ die() { echo "assemble: $*" >&2; exit 1; }
 profile=$(python3 "$ROOT/tools/hakios-config.py" args --defconfig munch --fragment munch-live-camera)
 case "${PANEL_HZ:-}" in
 	60) panel_arg= ;;
-	''|120) panel_arg="panel_hz=120 fb_hz=120 fb_back=1 fb_bl_ramp=1 " ;;
+	''|120) panel_arg="panel_hz=120 fb_hz=120 fb_back=1 " ;;
 	*) die "PANEL_HZ must be 60 or 120" ;;
 esac
 kver=$(cat "$KIT/prebuilt/kernel-munch.ver")

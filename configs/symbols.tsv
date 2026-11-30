@@ -80,11 +80,9 @@ AUTOUNLOCK	arg	autounlock	User space	u	inject_sb.c
 BASEBAND	arg	baseband	Loader	l	loader.c	
 BATTERY	arg	battery	Audio and battery	kl	hakios.adsp.c,hakios.battery.c,hakios.munch_battery.c,loader.c	
 BATTMGR	arg	battmgr	Audio and battery	k	hakios.adsp.c	every property once, for the log (which number is which on this phone's firmware)
-BL_AUTO_DIM	arg	bl_auto_dim	GPU and display	k	munch_dsi.c	Enable a 3000 ms maximum for downward fades in the brightness worker
-BL_AUTO_PCT	arg	bl_auto_pct	GPU and display	k	MiniIOMobileFramebuffer.cpp	Alioth's low-light curve for CoreBrightness targets
-BL_DIM_MS	arg	bl_dim_ms	GPU and display	k	munch_dsi.c	Set the downward fade limit in milliseconds (zero uses the requested duration)
-BL_NATIVE_SLIDER	arg	bl_native_slider	GPU and display	k	MiniIOMobileFramebuffer.cpp	Accept native brightness properties on the Munch slider scale
-BL_PANEL_DIM	arg	bl_panel_dim	GPU and display	k	munch_dsi.c	Enable the panel's own dimming in the brightness worker after a wake settles
+BL_AUTO_PCT	arg	bl_auto_pct	GPU and display	k	MiniIOMobileFramebuffer.cpp	
+BL_DIM_MS	arg	bl_dim_ms	GPU and display	k	MiniIOMobileFramebuffer.cpp	
+BL_PANEL_DIM	arg	bl_panel_dim	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 BT	arg	bt	User space	k	hakios.bt.c	
 BT_AGAIN	arg	bt_again	User space	k	hakios.bt.c	the second look this many seconds later (0: no second look; 30)
 BT_IDLE	arg	bt_idle	User space	k	hakios.munch_bt.c	
@@ -130,11 +128,10 @@ DDR_REST	arg	ddr_rest	CPU, memory and boot	k	hakios.cpufreq.c
 DDR_VOTE	arg	ddr_vote	GPU and display	k	hakios.cpufreq.c,munch_dsi.c	MC0 and SH0 bandwidth vote for the CPU and 400 MHz MDP paths (default 16383, 0 skips)
 DISPLAY_PROBE	arg	display_probe	GPU and display	k	hakios.adreno.c	before any step: read what the firmware left the display controller doing (display_probe() below; two clocks are turned on, nothing else written)
 FB_BACK	arg	fb_back	GPU and display	kl	MiniIOMobileFramebuffer.cpp,loader.c	put this early in the payload command line
-FB_BACKLIGHT	arg	fb_backlight	GPU and display	ku	MiniIOMobileFramebuffer.cpp,inject_sb.c,munch_dsi.c	publish the brightness service. On munch, the backboardd injection must check in the EDR server for this configuration.
+FB_BACKLIGHT	arg	fb_backlight	GPU and display	ku	MiniIOMobileFramebuffer.cpp,inject_sb.c,munch_dsi.c	
 FB_BEAM	arg	fb_beam	GPU and display	k	MiniIOMobileFramebuffer.cpp	frames written to the panel's memory whenever their beat comes, as before
 FB_BEAT	arg	fb_beat	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FB_BIND	arg	fb_bind	GPU and display	k	MiniIOMobileFramebuffer.cpp	bind the first three helpers to XNU CPUs 1-3 when they are online
-FB_BL_RAMP	arg	fb_bl_ramp	GPU and display	k	MiniIOMobileFramebuffer.cpp,munch_dsi.c	honor CoreBrightness FadePeriod with the Munch panel worker
 FB_CA_HZ	arg	fb_ca_hz	GPU and display	k	MiniIOMobileFramebuffer.cpp	the refresh rate told to CoreAnimation (IOMFBDisplayRefresh) when it is not to be fb_hz's
 FB_COLOR	arg	fb_color	GPU and display	k	MiniIOMobileFramebuffer.cpp	iOS color transforms on Munch. If the PCC probe fails, use composition. fb_color=2 forces composition.
 FB_CORNER	arg	fb_corner	GPU and display	k	MiniIOMobileFramebuffer.cpp	
@@ -148,6 +145,7 @@ FB_HOLE_Y	arg	fb_hole_y	GPU and display	k	MiniIOMobileFramebuffer.cpp
 FB_HZ	arg	fb_hz	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FB_INTF	arg	fb_intf	GPU and display	k	MiniIOMobileFramebuffer.cpp	the registers of the display interface the panel is on, for a port
 FB_MEASURE	arg	fb_measure	GPU and display	k	MiniIOMobileFramebuffer.cpp	how often the panel is really refreshed
+FB_NIGHT	arg	fb_night	GPU and display	k	MiniIOMobileFramebuffer.cpp	percent of the stage-9 transform, blended with identity in s31.32
 FB_OPAQUE	arg	fb_opaque	GPU and display	k	MiniIOMobileFramebuffer.cpp	skip lower layers when a full-screen BGRA top layer samples as opaque
 FB_PRESENT_LEAD	arg	fb_present_lead	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FB_PRESENT_NOW	arg	fb_present_now	GPU and display	k	MiniIOMobileFramebuffer.cpp	
@@ -429,11 +427,13 @@ NOTIFY_ASK	arg	notify_ask	User space	u	inject_notify.c	Restore native notificati
 ORIENT_HEARTBEAT	arg	orient_heartbeat	User space	k	hakios.munch_slpi.c	the 2-second accelerometer heartbeat above (it keeps the 50 Hz stream on without an app lease and latches orientation unknown after a gap)
 PANEL	arg	panel	GPU and display	k	munch_dsi.c	inspect the bus clocks and the DSI host registers without writing them
 PANEL_11BIT	arg	panel_11bit	GPU and display	k	munch_dsi.c	
+PANEL_BL_CURVE	arg	panel_bl_curve	GPU and display	k	MiniIOMobileFramebuffer.cpp	
+PANEL_BL_NITS	arg	panel_bl_nits	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 PANEL_CHECK	arg	panel_check	GPU and display	k	munch_dsi.c	Skip the 120 Hz clock dump and TE/frame measurement (enabled by default at 120 Hz)
 PANEL_DCS	arg	panel_dcs	GPU and display	k	munch_dsi.c	disable all DCS writes. panel=1 still permits the read-only probe.
 PANEL_HS	arg	panel_hs	GPU and display	k	munch_dsi.c	Send brightness writes in high-speed mode
 PANEL_HZ	arg	panel_hz	GPU and display	k	munch_dsi.c	Keep UEFI timing at 0, or request a low-power timing switch
-PANEL_LEVEL	arg	panel_level	GPU and display	k	munch_dsi.c	
+PANEL_LEVEL	arg	panel_level	GPU and display	k	MiniIOMobileFramebuffer.cpp,munch_dsi.c	
 PANEL_SLEEP	arg	panel_sleep	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 PANEL_TE120	arg	panel_te120	GPU and display	k	munch_dsi.c	the tear count at 120 Hz (default 64; 56 = Xiaomi's 7 ms transfer)
 PB_STORE	arg	pb_store	User space	u	inject_pb.m	Isolate PosterBoard wallpaper data from shared Application Support on ramfs

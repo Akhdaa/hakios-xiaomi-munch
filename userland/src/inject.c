@@ -15,6 +15,7 @@
  *                events that driver would have sent.
  *
  *                It also feeds the Munch SLPI light readings to CoreBrightness.
+ *                The ALS, CoreBrightness hooks and brightness ramps are from xiongnemo/hakios-alioth.
  *
  *   containermanagerd (both of them)
  *                They ask the user manager for the "personas" of the user, of which this
@@ -40,7 +41,6 @@
 #include <mach-o/dyld.h>
 #include <pthread.h>
 #include <stdarg.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -629,267 +629,346 @@ start_edr_server(void)
 	}
 }
 
-static _Bool (*original_brightness_property)(id, SEL, id, id);
-static kern_return_t (*write_brightness_properties)(io_registry_entry_t, CFTypeRef);
+/*
+ * A light sensor that arrives after CoreBrightness has started (ours: the sensor DSP is up some 20 s after the
+ * boot) went -[CBDisplayContaineriOS addHIDServiceClient:] -> setColorMitigations -> -[CBABModuleiOS
+ * shouldMitigateHarmony:] -> AABC::getALSSensorTypeFromService() on the module's AABC, which is still NULL then:
+ * backboardd died at 0x1c8, every 10 s, and the home screen never came (2026-10-30, slpi=1). On an iPhone the sensor
+ * is there before the module. With no AABC there is nothing to mitigate True Tone ("Harmony") for: NO.
+ */
+#define CB_SHOULD_MITIGATE_HARMONY      0x1af03a028UL   /* -[CBABModuleiOS shouldMitigateHarmony:] (20F66) */
+#define CB_ABMODULE_AABC_OFFSET         0x1ddda5140UL   /* the ivar offset it reads the AABC with */
 
-static _Bool
-set_brightness_property(id self, SEL selector, id property, id key)
+static BOOL (*orig_should_mitigate_harmony)(id, SEL, id);
+
+static BOOL
+should_mitigate_harmony(id self, SEL selector, id service)
 {
-	static unsigned reports;
-	_Bool handled = original_brightness_property(self, selector, property, key);
-	CFTypeRef value;
-	double level;
-	int32_t nits;
-	CFNumberRef number;
-	CFDictionaryRef request;
-	io_service_t service;
-	kern_return_t result = kIOReturnNoMemory;
+	int32_t offset = *(const int32_t *)(CB_ABMODULE_AABC_OFFSET + slide);
 
-	if (key == NULL || !CFEqual((CFTypeRef)key, CFSTR("DisplayBrightness")) ||
-	    property == NULL || CFGetTypeID((CFTypeRef)property) != CFDictionaryGetTypeID()) {
-		return handled;
+	if (self == NULL || *(void *const *)((const uint8_t *)(const void *)self + offset) == NULL) {
+		return NO;
 	}
-	value = CFDictionaryGetValue((CFDictionaryRef)property, CFSTR("Brightness"));
-	if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID() ||
-	    !CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &level) || !(level >= 0 && level <= 1)) {
-		return handled;
+	return orig_should_mitigate_harmony(self, selector, service);
+}
+
+/*
+ * -[CBABModuleiOS addHIDServiceClient:] makes the module's AABC -- what turns the light into a brightness -- only
+ * for a light sensor it finds in the IORegistry by the service's RegistryID: IOServiceGetMatchingService(
+ * IORegistryEntryIDMatching(id)) != 0 (0x1af039708 .. 0x1af039754), and AABC::open() then reads the sensor's tuning
+ * from that entry (ALSBrightenPdeltaSlow, alsCalibration, crgb, ...; every one of them may be missing). Ours is a
+ * virtual HID service: its RegistryID is one the event server made up, no entry has it, and no AABC was made --
+ * Auto-Brightness was on and the screen stayed as bright under a torch as in the dark (2026-10-30). For that one
+ * call the service gives the kernel's nub HakiosALS instead (published by hakios.munch_slpi.c), an entry with no
+ * tuning: CoreBrightness's defaults. The ID goes back right after; the event server knows the service by its own.
+ */
+#define CB_ADD_HID_SERVICE_CLIENT       0x1af0395d8UL   /* -[CBABModuleiOS addHIDServiceClient:] (20F66) */
+#define CB_AB_HANDLE_EVENT              0x1aefa3fb4UL   /* -[CBABModuleiOS handleHIDEvent:from:] */
+#define SERVICE_CLIENT_REGISTRY_ID      0x10            /* IOHIDServiceClientGetRegistryID(): ldr x0, [x0, #0x10]; ret */
+
+typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
+extern CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service);
+extern Boolean IOHIDServiceClientConformsTo(IOHIDServiceClientRef service, uint32_t page, uint32_t usage);
+
+static void (*orig_add_hid_service_client)(id, SEL, IOHIDServiceClientRef);
+
+static bool
+in_registry(CFTypeRef number)
+{
+	uint64_t entry_id;
+	io_service_t entry;
+
+	if (number == NULL || CFGetTypeID(number) != CFNumberGetTypeID() ||
+	    !CFNumberGetValue((CFNumberRef)number, kCFNumberSInt64Type, &entry_id)) {
+		return false;
 	}
-	service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("HakiosBacklight"));
-	if (service == IO_OBJECT_NULL) {
-		if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 6) {
-			say("hakios: munch display: brightness service missing\n");
+	entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(entry_id));
+	if (entry == IO_OBJECT_NULL) {
+		return false;
+	}
+	IOObjectRelease(entry);
+	return true;
+}
+
+/* (what CoreBrightness did with the light: light_thread() says it every 30 s, where the log's tail keeps it) */
+static volatile unsigned cb_offered, cb_lights;
+static id cb_module;                    /* the CBABModuleiOS the light went to */
+
+/* "KEY=value" of the AB module's own properties (-copyPropertyForKey:, AABC::getPropertyForClient()), into `text` */
+static void
+cb_properties(char *text, size_t size)
+{
+	static const char *const keys[] = { "TrustedLux", "nits", "BrightnessCurveLevel", "CBAutoBrightnessAvailable",
+		"ALSSAvailable", "ALSUserPreference", "SemanticAmbientLightLevel", "ALSCurveInfo", "ALSInternalSettings" };
+	size_t at = 0;
+
+	text[0] = 0;
+	for (unsigned i = 0; cb_module != NULL && i < sizeof(keys) / sizeof(keys[0]) && at < size - 1; i++) {
+		CFStringRef key = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
+		CFTypeRef value = ((CFTypeRef (*)(id, SEL, CFStringRef))objc_msgSend)(cb_module,
+		    sel_registerName("copyPropertyForKey:"), key);
+		char shown[700] = "-";
+
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			double number = 0;
+
+			CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &number);
+			snprintf(shown, sizeof(shown), "%g", number);
+		} else if (value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+			strlcpy(shown, CFBooleanGetValue((CFBooleanRef)value) ? "yes" : "no", sizeof(shown));
+		} else if (value != NULL) {
+			CFStringRef description = CFCopyDescription(value);
+
+			if (description != NULL) {
+				CFStringGetCString(description, shown, sizeof(shown), kCFStringEncodingUTF8);
+				CFRelease(description);
+			}
 		}
-		return handled;
-	}
-	nits = (int32_t)((2.0 + level * 498.0) * 65536.0 + 0.5);
-	number = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &nits);
-	if (number != NULL) {
-		const void *keys[] = { CFSTR("brightness-nits"), CFSTR("HakiosAutoBrightness") };
-		const void *values[] = { number, kCFBooleanFalse };
-		request = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2,
-		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		if (request != NULL) {
-			result = write_brightness_properties(service, request);
-			CFRelease(request);
+		if (value != NULL) {
+			CFRelease(value);
 		}
-		CFRelease(number);
+		/* (squeezed: the log's lines end at some 500 characters; a long one goes out in pieces of its own) */
+		size_t out = 0;
+
+		for (size_t in = 0; shown[in] != 0; in++) {
+			char c = shown[in] == '\n' || shown[in] == '\t' ? ' ' : shown[in];
+
+			if (c != ' ' || (out > 0 && shown[out - 1] != ' ')) {
+				shown[out++] = c;
+			}
+		}
+		shown[out] = 0;
+		if (out > 300) {
+			for (size_t piece = 0; piece < out; piece += 300) {
+				say("hakios: light: %s [%zu]: %.300s\n", keys[i], piece / 300, shown + piece);
+			}
+		} else {
+			at += (size_t)snprintf(text + at, size - at, " %s=%s", keys[i], shown);
+		}
+		CFRelease(key);
 	}
-	IOObjectRelease(service);
-	if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 6) {
-		say("hakios: munch display: brightness %.3f forwarded (status %#x)\n", level, result);
-	}
-	return handled;
+}
+
+static void *
+cb_aabc(void)
+{
+	int32_t offset = *(const int32_t *)(CB_ABMODULE_AABC_OFFSET + slide);
+
+	return cb_module == NULL ? NULL : *(void *const *)((const uint8_t *)(const void *)cb_module + offset);
 }
 
 static void
-install_brightness_bridge(void)
+add_hid_service_client(id self, SEL selector, IOHIDServiceClientRef service)
 {
-	Class cls = objc_getClass("BrightnessSystem");
-	Method method = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("setProperty:forKey:")) : NULL;
-	IMP original = method != NULL ? method_getImplementation(method) : NULL;
+	CFTypeRef *slot = service ? (CFTypeRef *)(void *)((uint8_t *)service + SERVICE_CLIENT_REGISTRY_ID) : NULL;
+	CFTypeRef own_id;
+	CFNumberRef nub_id = NULL;
+	io_service_t nub;
+	uint64_t entry_id = 0;
+	bool light = service != NULL && IOHIDServiceClientConformsTo(service, 0xff00, 4);
 
-	/* BrightnessSystem receives the same display property from Settings and Control Center on 20F66. */
-	if ((uintptr_t)original != 0x1aef900c4UL + slide ||
-	    strcmp(method_getTypeEncoding(method), "B32@0:8@16@24") != 0) {
-		say("hakios: munch display: BrightnessSystem setter not recognized\n");
+	cb_offered++;
+	if (!light || in_registry(*slot)) {
+		orig_add_hid_service_client(self, selector, service);
+		if (light) {
+			cb_lights++;
+			cb_module = self;
+			say("hakios: CoreBrightness: a light sensor of the registry's taken; its AABC %p\n", cb_aabc());
+		}
 		return;
 	}
-	if (write_brightness_properties == NULL) {
-		say("hakios: munch display: IORegistryEntrySetCFProperties unavailable\n");
+	cb_lights++;
+	cb_module = self;
+	nub = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("HakiosALS"));
+	if (nub != IO_OBJECT_NULL) {
+		if (IORegistryEntryGetRegistryEntryID(nub, &entry_id) == KERN_SUCCESS) {
+			nub_id = CFNumberCreate(NULL, kCFNumberSInt64Type, &entry_id);
+		}
+		IOObjectRelease(nub);
+	}
+	if (nub_id == NULL) {
+		say("hakios: CoreBrightness: no HakiosALS in the registry: the light sensor gets no AABC\n");
+		orig_add_hid_service_client(self, selector, service);
 		return;
 	}
-	original_brightness_property = (void *)original;
-	method_setImplementation(method, (IMP)set_brightness_property);
-	say("hakios: munch display: BrightnessSystem bridge installed\n");
+	own_id = *slot;
+	*slot = nub_id;
+	orig_add_hid_service_client(self, selector, service);
+	*slot = own_id;
+	CFRelease(nub_id);
+	say("hakios: CoreBrightness: the light sensor taken with the registry's HakiosALS (entry %#llx); its AABC %p\n",
+	    (unsigned long long)entry_id, cb_aabc());
+}
+
+/*
+ * (and what reaches the module: -[CBABModuleiOS handleHIDEvent:from:], counted, the light's events apart -- the light
+ * went in and the screen's brightness did not move, 2026-10-30, with nothing in the log to say where it stopped)
+ */
+extern uint32_t IOHIDEventGetType(void *event);
+static uintptr_t (*orig_ab_handle_event)(id, SEL, void *, IOHIDServiceClientRef);
+static volatile unsigned cb_events, cb_light_events;
+static volatile uintptr_t cb_light_answer = 0xdead;
+
+static uintptr_t
+ab_handle_event(id self, SEL selector, void *event, IOHIDServiceClientRef service)
+{
+	uintptr_t answer = orig_ab_handle_event(self, selector, event, service);
+
+	cb_events++;
+	if (event != NULL && IOHIDEventGetType(event) == 12 /* ambient light */) {
+		cb_light_answer = answer & 0xff;
+		if (cb_light_events++ < 3) {
+			say("hakios: CoreBrightness: the AB module was given a light event (from a light: %d); it answered %lu, its AABC %p\n",
+			    service != NULL && IOHIDServiceClientConformsTo(service, 0xff00, 4), (unsigned long)(answer & 0xff),
+			    *(void *const *)((const uint8_t *)(const void *)self + *(const int32_t *)(CB_ABMODULE_AABC_OFFSET + slide)));
+		}
+	}
+	return answer;
+}
+
+/*
+ * Boot-arg cblog=1: CoreBrightness's own words on the console. They are os_log messages of the debug level, which
+ * neither the subsystem's level in /private/var/preferences/Logging nor OS_ACTIVITY_MODE=debug brought out
+ * (2026-10-30); libsystem_trace's in-process hook does (os_log_set_hook, which also turns those levels on in the
+ * process: os_log_type_enabled() consults it). Only the messages whose format string is CoreBrightness's own --
+ * its __TEXT, where its __oslogstring is -- are written out, formatted by os_log_copy_message_string().
+ */
+typedef void (^os_log_hook_block_t)(uint8_t type, void *message);
+extern os_log_hook_block_t os_log_set_hook(uint8_t level, os_log_hook_block_t hook);
+extern char *os_log_copy_message_string(void *message);
+#define CB_TEXT_START                   0x1aef00000UL
+#define CB_TEXT_END                     0x1af120000UL
+#define OS_LOG_MESSAGE_FORMAT           0x58            /* (os_log_copy_message_string() reads it there) */
+
+/*
+ * Auto-brightness's last step. CoreBrightness works out the light the screen should give (AABC: the lux, its
+ * curve, what the user's slider taught it) and ramps to it in nits -- "[BRT update: ALS]: Begin ramp: L_target=N
+ * ... timeConstant=T". On this panel's legacy backlight path the ramp ends in CoreBrightness's own model: what it
+ * writes to the backlight is the slider's level alone, so the screen never moved (2026-10-30); the path in nits
+ * ("new-backlight-architecture") waits for display hardware this phone has not, and the screen stopped drawing.
+ * So that message, which CoreBrightness says at the default level whenever an ALS ramp begins, is taken at its
+ * word: the target goes to the backlight in nits ("brightness-nits", 16.16, which the kernel's AppleARMBacklight
+ * maps on its calibration), faded over the ramp's time (the kernel caps a fade at a minute; 5 s until 11-18).
+ */
+static io_service_t cb_backlight;
+/* (the SDK marks it unavailable on iOS; IOKit has it, and CoreBrightness sets the backlight with it) */
+extern kern_return_t registry_set_properties(io_registry_entry_t entry, CFTypeRef properties)
+    __asm__("_IORegistryEntrySetCFProperties");
+
+static void
+ramp_to(double nits, double seconds)
+{
+	static unsigned said;
+	/* (11-19) its own ramp time up to a minute -- 5 s until 11-18 squeezed its slow dimming (6-39 s) */
+	int32_t value = (int32_t)(nits * 65536.0), fade = (int32_t)((seconds > 60.0 ? 60.0 : seconds < 0.0 ? 0.0 : seconds) * 65536.0);
+	CFNumberRef value_number, fade_number;
+	CFMutableDictionaryRef properties;
+	kern_return_t kr;
+
+	if (nits <= 0.0 || nits > 2000.0) {
+		return;
+	}
+	if (cb_backlight == IO_OBJECT_NULL) {
+		cb_backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
+		if (cb_backlight == IO_OBJECT_NULL) {
+			say("hakios: auto-brightness: no AppleARMBacklight\n");
+			return;
+		}
+	}
+	properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	value_number = CFNumberCreate(NULL, kCFNumberSInt32Type, &value);
+	fade_number = CFNumberCreate(NULL, kCFNumberSInt32Type, &fade);
+	CFDictionarySetValue(properties, CFSTR("brightness-nits"), value_number);
+	CFDictionarySetValue(properties, CFSTR("FadePeriod"), fade_number);
+	kr = registry_set_properties(cb_backlight, properties);
+	CFRelease(value_number);
+	CFRelease(fade_number);
+	CFRelease(properties);
+	if (said++ < 40) {
+		say("hakios: auto-brightness: %.1f nits over %.1f s (%#x)\n", nits, seconds, kr);
+	}
+}
+
+static void
+ramp_message(const char *text)
+{
+	const char *at = strstr(text, "[BRT update: ALS]: Begin ramp: L_target=");
+	const char *tc;
+
+	if (at == NULL || (tc = strstr(at, "timeConstant=")) == NULL) {
+		return;
+	}
+	ramp_to(strtod(at + strlen("[BRT update: ALS]: Begin ramp: L_target="), NULL), strtod(tc + strlen("timeConstant="), NULL));
+}
+
+/* slpi=1: the ramps followed; cblog=1: and every message of CoreBrightness's written out, at all levels */
+static void
+cb_log_on(bool everything)
+{
+	os_log_set_hook(everything ? 2 /* OS_LOG_TYPE_DEBUG */ : 0 /* OS_LOG_TYPE_DEFAULT */, ^(uint8_t type, void *message) {
+		uintptr_t format = message ? *(const uintptr_t *)((const uint8_t *)message + OS_LOG_MESSAGE_FORMAT) : 0;
+		char *text;
+
+		if (format < CB_TEXT_START + slide || format >= CB_TEXT_END + slide) {
+			return;
+		}
+		if ((text = os_log_copy_message_string(message)) != NULL) {
+			if (everything) {
+				say("cb[%u]: %.400s\n", type, text);
+			}
+			ramp_message(text);
+			free(text);
+		}
+	});
+	say("hakios: CoreBrightness's ramps followed%s\n", everything ? ", and its own messages to the console (cblog=1)" : "");
+}
+
+static void
+light_sensor_fixes(void)
+{
+	Class cls = objc_getClass("CBABModuleiOS");
+	Method method = cls ? class_getInstanceMethod(cls, sel_registerName("shouldMitigateHarmony:")) : NULL;
+	IMP original = method ? method_getImplementation(method) : NULL;
+	const uint32_t *get_id = (const uint32_t *)(const void *)IOHIDServiceClientGetRegistryID;
+
+	if (original == NULL || (uintptr_t)original != CB_SHOULD_MITIGATE_HARMONY + slide) {
+		say("hakios: -[CBABModuleiOS shouldMitigateHarmony:]: found %#lx, not what was expected; left alone\n",
+		    original ? (uintptr_t)original - slide : 0);
+		return;
+	}
+	orig_should_mitigate_harmony = (BOOL (*)(id, SEL, id))original;
+	method_setImplementation(method, (IMP)should_mitigate_harmony);
+	say("hakios: CoreBrightness: a light sensor that comes late no longer finds a NULL AABC\n");
+
+	method = class_getInstanceMethod(cls, sel_registerName("addHIDServiceClient:"));
+	original = method ? method_getImplementation(method) : NULL;
+	if (original == NULL || (uintptr_t)original != CB_ADD_HID_SERVICE_CLIENT + slide ||
+	    get_id[0] != 0xf9400800 /* ldr x0, [x0, #0x10] */ || get_id[1] != 0xd65f03c0 /* ret */) {
+		say("hakios: -[CBABModuleiOS addHIDServiceClient:]: found %#lx (RegistryID %08x %08x), not what was "
+		    "expected; left alone\n", original ? (uintptr_t)original - slide : 0, get_id[0], get_id[1]);
+		return;
+	}
+	orig_add_hid_service_client = (void (*)(id, SEL, IOHIDServiceClientRef))original;
+	method_setImplementation(method, (IMP)add_hid_service_client);
+	say("hakios: CoreBrightness: the light sensor will be found in the registry\n");
+
+	method = class_getInstanceMethod(cls, sel_registerName("handleHIDEvent:from:"));
+	original = method ? method_getImplementation(method) : NULL;
+	if (original == NULL || (uintptr_t)original != CB_AB_HANDLE_EVENT + slide) {
+		say("hakios: -[CBABModuleiOS handleHIDEvent:from:]: found %#lx, not what was expected; not watched\n",
+		    original ? (uintptr_t)original - slide : 0);
+		return;
+	}
+	orig_ab_handle_event = (uintptr_t (*)(id, SEL, void *, IOHIDServiceClientRef))original;
+	method_setImplementation(method, (IMP)ab_handle_event);
+	say("hakios: CoreBrightness: -[CBABModuleiOS handleHIDEvent:from:] (%s) watched\n", method_getTypeEncoding(method));
 }
 
 /* ---- backboardd: the touch screen and the buttons ---------------------------------------------- */
 
-/* IOKit's HID event system, the part that has no public header on Darwin (prototypes checked against 20F66) */
+/* IOKit's HID event system, the part that has no public header on iOS (prototypes checked against 20F66) */
 typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
-typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
-
-/*
- * From xiongnemo/hakios-alioth's inject.c. On 20F66 CoreBrightness needs a
- * registry entry to initialize AABC for the virtual light sensor. It also
- * needs to handle the sensor arriving before its AABC is allocated.
- */
-#define CB_SHOULD_MITIGATE_HARMONY 0x1af03a028UL
-#define CB_ABMODULE_AABC_OFFSET   0x1ddda5140UL
-#define CB_ADD_HID_SERVICE_CLIENT 0x1af0395d8UL
-#define SERVICE_REGISTRY_ID       0x10
-#define HID_PAGE_APPLE_VENDOR     0xff00
-#define HID_USAGE_AMBIENT_LIGHT   0x04
-
-extern CFTypeRef IOHIDServiceClientGetRegistryID(IOHIDServiceClientRef service);
-extern Boolean IOHIDServiceClientConformsTo(IOHIDServiceClientRef service, uint32_t page, uint32_t usage);
-
-static BOOL (*original_mitigate_harmony)(id, SEL, id);
-static void (*original_add_light_service)(id, SEL, IOHIDServiceClientRef);
-static CFNumberRef als_registry_id;
-static bool als_enabled;
-
-static BOOL
-als_mitigate_harmony(id self, SEL selector, id service)
-{
-	int32_t offset = *(const int32_t *)(CB_ABMODULE_AABC_OFFSET + slide);
-
-	return self != nil && *(void *const *)((const char *)self + offset) != NULL &&
-	    original_mitigate_harmony(self, selector, service);
-}
-
-static void
-als_add_service(id self, SEL selector, IOHIDServiceClientRef service)
-{
-	if (service != NULL && IOHIDServiceClientConformsTo(service, HID_PAGE_APPLE_VENDOR, HID_USAGE_AMBIENT_LIGHT)) {
-		CFTypeRef *slot = (CFTypeRef *)((char *)service + SERVICE_REGISTRY_ID);
-		CFTypeRef previous = *slot;
-		int64_t entry_id;
-		io_service_t entry = IO_OBJECT_NULL;
-
-		if (previous != NULL && CFGetTypeID(previous) == CFNumberGetTypeID() &&
-		    CFNumberGetValue(previous, kCFNumberSInt64Type, &entry_id)) {
-			entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(entry_id));
-		}
-		if (entry == IO_OBJECT_NULL) {
-			*slot = als_registry_id;
-			original_add_light_service(self, selector, service);
-			*slot = previous;
-			return;
-		}
-		IOObjectRelease(entry);
-	}
-	original_add_light_service(self, selector, service);
-}
-
-/*
- * CoreBrightness's 20F66 legacy path logs ALS targets without sending them to the backlight.
- * fb_bl_ramp=1  Forward the ALS fade time with the target.
- */
-typedef void (^als_log_hook_t)(uint8_t, void *);
-#define CB_TEXT_START         0x1aef00000UL
-#define CB_TEXT_END           0x1af120000UL
-#define LOG_FORMAT_OFFSET     0x58
-
-/*
- * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/inject.c), MIT.
- * Pass both the ALS target and the fade time to the existing Munch backlight.
- */
-static void
-ramp_to(double nits, double seconds, bool timed)
-{
-	static unsigned reported;
-
-	if (!(nits > 0 && nits <= 2000) || !(seconds >= 0)) {
-		return;
-	}
-	int32_t target = (int32_t)(nits * 65536.0);
-	int32_t fade = (int32_t)((seconds > 60.0 ? 60.0 : seconds) * 65536.0);
-
-	/* A registry write can also log. Leave the log hook before sending it. */
-	dispatch_async(dispatch_get_main_queue(), ^{
-		io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosBacklight"));
-		if (service == IO_OBJECT_NULL) {
-			if (timed && reported++ < 8) say("hakios: auto-brightness: no HakiosBacklight\n");
-			return;
-		}
-		CFNumberRef value = CFNumberCreate(NULL, kCFNumberSInt32Type, &target);
-		CFNumberRef fade_value = timed ? CFNumberCreate(NULL, kCFNumberSInt32Type, &fade) : NULL;
-		if (value != NULL && (!timed || fade_value != NULL)) {
-			const void *keys[] = { CFSTR("brightness-nits"), CFSTR("HakiosAutoBrightness"), CFSTR("FadePeriod") };
-			const void *values[] = { value, kCFBooleanTrue, fade_value };
-			CFDictionaryRef request = CFDictionaryCreate(NULL, keys, values, timed ? 3 : 2, &kCFTypeDictionaryKeyCallBacks,
-			    &kCFTypeDictionaryValueCallBacks);
-			if (request != NULL) {
-				kern_return_t result = write_brightness_properties(service, request);
-
-				if (timed && reported++ < 40) {
-					say("hakios: auto-brightness: %.1f nits over %.1f s (%#x)\n", nits, fade / 65536.0, result);
-				}
-				CFRelease(request);
-			}
-		}
-		if (fade_value != NULL) CFRelease(fade_value);
-		if (value != NULL) CFRelease(value);
-		IOObjectRelease(service);
-	});
-}
-
-static void
-ramp_message(const char *text, bool timed)
-{
-	static const char ramp[] = "[BRT update: ALS]: Begin ramp: L_target=";
-	static const char constant[] = "timeConstant=";
-	const char *at = strstr(text, ramp);
-	const char *duration;
-	double seconds = 0;
-
-	if (at == NULL) return;
-	if (timed) {
-		duration = strstr(at, constant);
-		if (duration != NULL) {
-			char *end;
-
-			duration += sizeof(constant) - 1;
-			seconds = strtod(duration, &end);
-			if (end == duration) return;
-			if (seconds < 0) seconds = 0;
-		}
-	}
-	ramp_to(strtod(at + sizeof(ramp) - 1, NULL), seconds, timed);
-}
-
-static bool
-install_als(bool timed)
-{
-	Class cls = objc_getClass("CBABModuleiOS");
-	Method harmony = cls ? class_getInstanceMethod(cls, sel_registerName("shouldMitigateHarmony:")) : NULL;
-	Method add = cls ? class_getInstanceMethod(cls, sel_registerName("addHIDServiceClient:")) : NULL;
-	const uint32_t *get_id = (const uint32_t *)(const void *)IOHIDServiceClientGetRegistryID;
-	als_log_hook_t (*set_hook)(uint8_t, als_log_hook_t) = dlsym(RTLD_DEFAULT, "os_log_set_hook");
-	char *(*format_message)(void *) = dlsym(RTLD_DEFAULT, "os_log_copy_message_string");
-	io_service_t nub;
-	uint64_t entry_id;
-
-	if (harmony == NULL || (uintptr_t)method_getImplementation(harmony) != CB_SHOULD_MITIGATE_HARMONY + slide ||
-	    add == NULL || (uintptr_t)method_getImplementation(add) != CB_ADD_HID_SERVICE_CLIENT + slide ||
-	    get_id[0] != 0xf9400800 || get_id[1] != 0xd65f03c0 || set_hook == NULL || format_message == NULL) {
-		say("hakios: CoreBrightness ALS ABI unavailable\n");
-		return false;
-	}
-	if (write_brightness_properties == NULL) {
-		return false;
-	}
-	nub = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("HakiosALS"));
-	if (nub == IO_OBJECT_NULL) {
-		say("hakios: HakiosALS registry entry missing\n");
-		return false;
-	}
-	if (IORegistryEntryGetRegistryEntryID(nub, &entry_id) == KERN_SUCCESS) {
-		als_registry_id = CFNumberCreate(NULL, kCFNumberSInt64Type, &entry_id);
-	}
-	IOObjectRelease(nub);
-	if (als_registry_id == NULL) {
-		return false;
-	}
-
-	original_mitigate_harmony = (void *)method_getImplementation(harmony);
-	original_add_light_service = (void *)method_getImplementation(add);
-	method_setImplementation(harmony, (IMP)als_mitigate_harmony);
-	method_setImplementation(add, (IMP)als_add_service);
-	set_hook(0, ^(__unused uint8_t level, void *message) {
-		uintptr_t format = message ? *(const uintptr_t *)((const char *)message + LOG_FORMAT_OFFSET) : 0;
-		if (format < CB_TEXT_START + slide || format >= CB_TEXT_END + slide) {
-			return;
-		}
-		char *text = format_message(message);
-		if (text != NULL) ramp_message(text, timed);
-		free(text);
-	});
-	return true;
-}
-
 
 /* IOHIDVirtualServiceClientCallbacksV2 */
 struct virtual_service_callbacks {
@@ -1048,23 +1127,33 @@ static const struct virtual_service_callbacks service_callbacks = {
 	.copyProperty = service_copy_property,
 };
 
-extern IOHIDEventRef IOHIDEventCreateAmbientLightSensorEvent(CFAllocatorRef, uint64_t, int32_t, uint32_t);
-extern void IOHIDEventSetFloatValue(IOHIDEventRef, uint32_t, double);
+/*
+ * The ambient light sensor (boot-arg slpi=1: the sensor DSP's, which the kernel reads -- sysctl
+ * kern.hakios.als_millilux, hakios.munch_slpi.c): a service of Apple's vendor page, usage 4,
+ * that sends an IOHIDEventTypeAmbientLightSensor event (12) whenever the light changes and answers
+ * CoreBrightness's asking for one (copyEvent) with the last. Its level is in lux; iOS 16.5's
+ * IOHIDEventCreateAmbientLightSensorEvent(allocator, time, level, options) takes only that, the
+ * illuminance as a float is a field of its own (kIOHIDEventFieldAmbientLightSensorIlluminance).
+ */
+extern IOHIDEventRef IOHIDEventCreateAmbientLightSensorEvent(CFAllocatorRef allocator, uint64_t time, int32_t level,
+    uint32_t options);
+extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double value);
+#define HID_PAGE_APPLE_VENDOR           0xff00
+#define HID_USAGE_AMBIENT_LIGHT         0x04
+#define HID_EVENT_AMBIENT_LIGHT         12
+#define FIELD_ALS_ILLUMINANCE           0xc000b /* (0xc000a is the colour temperature: work/research/sensors-ios.md) */
 
-#define HID_EVENT_AMBIENT_LIGHT 12
-#define FIELD_ALS_ILLUMINANCE   0xc000b
-
-static _Atomic int als_millilux = -1;
+static volatile int als_millilux = -1;
+static volatile unsigned als_asked;             /* (copyEvent calls) */
 
 static IOHIDEventRef
-als_event(int milli)
+als_event(void)
 {
-	if (milli < 0) {
-		return NULL;
-	}
-	IOHIDEventRef event = IOHIDEventCreateAmbientLightSensorEvent(NULL, mach_absolute_time(), milli / 1000, 0);
+	int milli = als_millilux;
+	IOHIDEventRef event = IOHIDEventCreateAmbientLightSensorEvent(NULL, mach_absolute_time(), milli < 0 ? 0 : milli / 1000, 0);
+
 	if (event != NULL) {
-		IOHIDEventSetFloatValue(event, FIELD_ALS_ILLUMINANCE, milli / 1000.0);
+		IOHIDEventSetFloatValue(event, FIELD_ALS_ILLUMINANCE, milli < 0 ? 0.0 : milli / 1000.0);
 		IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
 	}
 	return event;
@@ -1074,48 +1163,16 @@ static IOHIDEventRef
 als_copy_event(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service, uint32_t type,
     __unused IOHIDEventRef matching, __unused uint32_t options)
 {
-	return type == HID_EVENT_AMBIENT_LIGHT ? als_event(atomic_load_explicit(&als_millilux, memory_order_relaxed)) : NULL;
+	if (als_asked++ < 4) {
+		say("hakios: input: the light asked for (event type %u): %d mlx\n", type, als_millilux);
+	}
+	return type == HID_EVENT_AMBIENT_LIGHT ? als_event() : NULL;
 }
 
 static const struct virtual_service_callbacks als_callbacks = {
 	.version = 2, .notification = service_notification, .setProperty = service_set_property,
 	.copyProperty = service_copy_property, .copyEvent = als_copy_event,
 };
-
-static void *
-light_thread(void *arg)
-{
-	IOHIDServiceClientRef light = arg;
-	int last = -1, last_count = -1;
-	unsigned quiet = 0;
-
-	pthread_setname_np("redwood light");
-	for (;;) {
-		int milli, count = 0;
-		size_t size = sizeof(milli);
-		if (sysctlbyname("kern.hakios.als_millilux", &milli, &size, NULL, 0) != 0) {
-			say("hakios: input: SLPI light readings unavailable\n");
-			break;
-		}
-		size = sizeof(count);
-		(void)sysctlbyname("kern.hakios.als_events", &count, &size, NULL, 0);
-		atomic_store_explicit(&als_millilux, milli, memory_order_relaxed);
-		if (milli >= 0 && (milli != last || count != last_count || ++quiet >= 8)) {
-			IOHIDEventRef event = als_event(milli);
-			if (event != NULL) {
-				IOHIDVirtualServiceClientDispatchEvent(light, event);
-				CFRelease(event);
-			}
-			last = milli;
-			last_count = count;
-			quiet = 0;
-		}
-		usleep(250000);
-	}
-	IOHIDVirtualServiceClientRemove(light);
-	CFRelease(light);
-	return NULL;
-}
 
 /*
  * A HID service of ours inside the event server: built in, with one usage.
@@ -1129,7 +1186,17 @@ light_thread(void *arg)
  * the service is made again until the server has opened it.
  */
 static IOHIDServiceClientRef
-make_service(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
+make_service_with(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
+    const struct virtual_service_callbacks *callbacks);
+
+static IOHIDServiceClientRef
+make_service(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display)
+{
+	return make_service_with(client, product, page, usage, display, &service_callbacks);
+}
+
+static IOHIDServiceClientRef
+make_service_with(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
     const struct virtual_service_callbacks *callbacks)
 {
 	struct service *made = calloc(1, sizeof(*made));
@@ -1274,14 +1341,65 @@ micros(uint64_t absolute)
 	return absolute * timebase.numer / timebase.denom / 1000;
 }
 
+/* The light as the kernel last read it, looked at 4 times a second; an event to the event server when it changes. */
+static void *
+light_thread(void *arg)
+{
+	IOHIDServiceClientRef light = arg;
+	int last = -2, events = -1, sent = 0;
+	unsigned quiet = 0;
+
+	pthread_setname_np("redwood light");
+	for (unsigned turn = 1;; turn++) {
+		int milli = -1, count = 0;
+		size_t size = sizeof(milli);
+
+		if (turn % 120 == 0) {
+			char properties[1800];
+
+			say("hakios: light: %d mlx, %d events sent, asked for %u times; CoreBrightness: offered %u services, %u a "
+			    "light, AABC %p; its AB module given %u events, %u of the light (the last answered %lu)\n", als_millilux,
+			    sent, als_asked, cb_offered, cb_lights, cb_aabc(), cb_events, cb_light_events,
+			    (unsigned long)cb_light_answer);
+			cb_properties(properties, sizeof(properties));
+			say("hakios: light: the AB module says%s\n", properties);
+		}
+
+		if (sysctlbyname("kern.hakios.als_millilux", &milli, &size, NULL, 0) != 0) {
+			say("hakios: input: no kern.hakios.als_millilux: the light is not looked at\n");
+			return NULL;
+		}
+		size = sizeof(count);
+		(void)sysctlbyname("kern.hakios.als_events", &count, &size, NULL, 0);
+		als_millilux = milli;
+		/* a reading the sensor sent, or the same light again after 2 s (CoreBrightness averages over time) */
+		if (milli >= 0 && (count != events || milli != last || ++quiet >= 8)) {
+			IOHIDEventRef event = als_event();
+
+			if (event != NULL) {
+				IOHIDVirtualServiceClientDispatchEvent(light, event);
+				CFRelease(event);
+			}
+			if (sent++ < 4) {
+				say("hakios: input: the light: %d.%03d lux\n", milli / 1000, milli % 1000);
+			}
+			last = milli;
+			events = count;
+			quiet = 0;
+		}
+		usleep(250000);
+	}
+}
+
 static void *
 input_thread(__unused void *arg)
 {
 	static const int types[] = { HID_CLIENT_SIMPLE, HID_CLIENT_RATE_CONTROLLED };
 	IOHIDEventSystemClientRef client = NULL;
-	IOHIDServiceClientRef screen = NULL, buttons = NULL;
+	IOHIDServiceClientRef screen = NULL, buttons = NULL, light = NULL;
 	struct hakios_touch t;
 	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
+	bool light_wanted = false;
 	int device;
 
 	pthread_setname_np("redwood input");
@@ -1291,6 +1409,7 @@ input_thread(__unused void *arg)
 
 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 			touch_latency = strstr(arguments, "touch_lat=1") != NULL;
+			light_wanted = has_boot_arg(arguments, "hw=munch") && has_boot_arg(arguments, "slpi=1");
 		}
 		mach_timebase_info(&timebase);
 	}
@@ -1308,32 +1427,27 @@ input_thread(__unused void *arg)
 			continue;
 		}
 		IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("redwood.input", NULL));
-		screen = make_service(client, "HakiOS touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true, &service_callbacks);
+		screen = make_service(client, "HakiOS touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
 		if (screen == NULL) {
 			say("hakios: input: a HID client of type %d may not create services\n", types[i]);
 		}
 	}
 	if (screen != NULL) {
-		buttons = make_service(client, "HakiOS buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false, &service_callbacks);
+		buttons = make_service(client, "HakiOS buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
 	}
-	say("hakios: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);
+	if (screen != NULL && light_wanted) {
+		pthread_t thread;
+
+		light = make_service_with(client, "HakiOS ambient light", HID_PAGE_APPLE_VENDOR, HID_USAGE_AMBIENT_LIGHT, false,
+		    &als_callbacks);
+		if (light != NULL && pthread_create(&thread, NULL, light_thread, (void *)light) == 0) {
+			pthread_detach(thread);
+		}
+	}
+	say("hakios: input: touch screen service %p, buttons %p, ambient light %p\n", (void *)screen, (void *)buttons, (void *)light);
 	dispatch_semaphore_signal(input_services_made); /* see wait_for_als_arrival() */
 	if (screen == NULL) {
 		return NULL;
-	}
-
-	if (als_enabled) {
-		pthread_t thread;
-		IOHIDServiceClientRef light = make_service(client, "HakiOS ambient light", HID_PAGE_APPLE_VENDOR,
-		    HID_USAGE_AMBIENT_LIGHT, false, &als_callbacks);
-		if (light != NULL) {
-			if (pthread_create(&thread, NULL, light_thread, light) == 0) {
-				pthread_detach(thread);
-			} else {
-				IOHIDVirtualServiceClientRemove(light);
-				CFRelease(light);
-			}
-		}
 	}
 
 	while (read(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) {
@@ -1820,17 +1934,22 @@ hakios_init(void)
 		 * moved the start of the event server onto the moment make_service() now knows how to
 		 * survive; not tried again since, and until it is, the five seconds stay.)
 		 */
-		write_brightness_properties = dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperties");
-		if (has_boot_arg(arguments, "slpi=1")) {
+		const bool munch = has_boot_arg(arguments, "hw=munch");
+		const bool slpi = has_boot_arg(arguments, "slpi=1");
+		const bool cblog = has_boot_arg(arguments, "cblog=1");
+
+		if (munch && (slpi || cblog)) {
+			cb_log_on(cblog);
+		}
+		if (munch) {
+			light_sensor_fixes();
+		}
+		if (slpi) {
 			orientation_fixes();    /* (the POCO F4's sensor DSP: devices/munch/drivers/sensors) */
-			if (has_boot_arg(arguments, "hw=munch") && has_boot_arg(arguments, "fb_backlight=1")) {
-				als_enabled = install_als(has_boot_arg(arguments, "fb_bl_ramp=1"));
-			}
 		}
 		input_start();
-		if (has_boot_arg(arguments, "hw=munch") && has_boot_arg(arguments, "fb_backlight=1")) {
+		if (munch && has_boot_arg(arguments, "fb_backlight=1")) {
 			dispatch_async(dispatch_get_main_queue(), ^{
-				install_brightness_bridge();
 				start_edr_server();
 			});
 		}

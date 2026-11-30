@@ -37,11 +37,9 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `appgl_watch` | U | `eagl_app.c` | `CONFIG_APPGL_WATCH` |  |
 | `appgl_way` | U | `eagl_app.c` | `CONFIG_APPGL_WAY` |  |
 | `appgl_ways` | U | `eagl_app.c` | `CONFIG_APPGL_WAYS` |  |
-| `bl_auto_dim` | K | `munch_dsi.c` | `CONFIG_BL_AUTO_DIM` |  |
 | `bl_auto_pct` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_BL_AUTO_PCT` |  |
-| `bl_dim_ms` | K | `munch_dsi.c` | `CONFIG_BL_DIM_MS` |  |
-| `bl_native_slider` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_BL_NATIVE_SLIDER` |  |
-| `bl_panel_dim` | K | `munch_dsi.c` | `CONFIG_BL_PANEL_DIM` |  |
+| `bl_dim_ms` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_BL_DIM_MS` |  |
+| `bl_panel_dim` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_BL_PANEL_DIM` |  |
 | `ddr_vote` | K | `hakios.cpufreq.c`, `munch_dsi.c` | `CONFIG_DDR_VOTE` |  |
 | `display_probe` | K | `hakios.adreno.c` | `CONFIG_DISPLAY_PROBE` |  |
 | `fb_back` | KL | `MiniIOMobileFramebuffer.cpp`, `loader.c` | `CONFIG_FB_BACK` |  |
@@ -49,7 +47,6 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `fb_beam` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_BEAM` |  |
 | `fb_beat` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_BEAT` |  |
 | `fb_bind` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_BIND` |  |
-| `fb_bl_ramp` | K | `MiniIOMobileFramebuffer.cpp`, `munch_dsi.c` | `CONFIG_FB_BL_RAMP` |  |
 | `fb_ca_hz` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_CA_HZ` |  |
 | `fb_color` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_COLOR` |  |
 | `fb_corner` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_CORNER` |  |
@@ -63,6 +60,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `fb_hz` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_HZ` |  |
 | `fb_intf` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_INTF` |  |
 | `fb_measure` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_MEASURE` |  |
+| `fb_night` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_NIGHT` |  |
 | `fb_opaque` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_OPAQUE` |  |
 | `fb_present_lead` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_PRESENT_LEAD` |  |
 | `fb_present_now` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_PRESENT_NOW` |  |
@@ -165,11 +163,13 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `metal_driver` | KU | `MiniIOMobileFramebuffer.cpp`, `inject_alioth_metal.c` | `CONFIG_METAL_DRIVER` |  |
 | `panel` | K | `munch_dsi.c` | `CONFIG_PANEL` |  |
 | `panel_11bit` | K | `munch_dsi.c` | `CONFIG_PANEL_11BIT` |  |
+| `panel_bl_curve` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_PANEL_BL_CURVE` |  |
+| `panel_bl_nits` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_PANEL_BL_NITS` |  |
 | `panel_check` | K | `munch_dsi.c` | `CONFIG_PANEL_CHECK` |  |
 | `panel_dcs` | K | `munch_dsi.c` | `CONFIG_PANEL_DCS` |  |
 | `panel_hs` | K | `munch_dsi.c` | `CONFIG_PANEL_HS` |  |
 | `panel_hz` | K | `munch_dsi.c` | `CONFIG_PANEL_HZ` |  |
-| `panel_level` | K | `munch_dsi.c` | `CONFIG_PANEL_LEVEL` |  |
+| `panel_level` | K | `MiniIOMobileFramebuffer.cpp`, `munch_dsi.c` | `CONFIG_PANEL_LEVEL` |  |
 | `panel_sleep` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_PANEL_SLEEP` |  |
 | `panel_te120` | K | `munch_dsi.c` | `CONFIG_PANEL_TE120` |  |
 | `rec_mb` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_REC_MB` |  |

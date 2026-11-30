@@ -4,6 +4,7 @@
  *
  * DSI commands for the POCO F4's L11R 38 08 0a panel. Refresh and tear-check support adapted from
  * xiongnemo/hakios-alioth (alioth_dsi.c), using Xiaomi's munch-s-oss L11R timing data.
+ * Auto-brightness and panel dimming controls are from xiongnemo/hakios-alioth.
  *
  * Brightness. The panel keeps its own level: a DCS command, "set display brightness"
  * (0x51) with two bytes, high byte first, 1 to 2047 (Android's dt, dsi-panel-l11r-38-08-0a-dsc-cmd.dtsi:
@@ -24,8 +25,8 @@
  *   panel=3    ... and first 300, 1500, 600, 2047, four seconds each, to be seen from outside, then panel_level
  *   panel_hs=1   Send brightness writes in high-speed mode. Default is low-power mode.
  *   panel_11bit=0 Leave the panel's DBV at the boot chain's 10 bits (default 1: Xiaomi's B7 4F before the first write).
- *   fb_bl_ramp=1 with fb_backlight=1 and panel>=2: the queued worker owns brightness and honors CoreBrightness fades.
- *   bl_auto_dim=1  Enable a 3000 ms maximum for downward fades in the brightness worker.
+ *   fb_backlight=1 with panel>=2: AppleARMBacklight runs fades and queues panel DBV updates.
+ *   panel_level defaults to 300 when fb_backlight=1.
  *   bl_dim_ms=0..60000  Set the downward fade limit in milliseconds (zero uses the requested duration).
  *   bl_panel_dim=1  Enable the panel's own dimming in the brightness worker after a wake settles.
  *
@@ -169,33 +170,75 @@ static uint32_t requested_brightness;
 /* The worker may wait for DSI under panel_lock. Submitting a target only takes this lock. */
 static LCK_MTX_DECLARE(brightness_request_lock, &panel_lock_group);
 static bool brightness_ramp;
-static uint32_t brightness_dim_ms;
-static uint32_t brightness_panel_dim;
 static uint8_t panel_ctrl;
 static uint64_t panel_dim_ready_at;
 
+/*
+ * (11-18, the owner: "the auto-brightness is still too bright in this light") How much of Apple's own auto-brightness
+ * target the panel shows between its ends, in percent: AppleARMBacklight (iokit/Kernel/MiniIOMobileFramebuffer.cpp)
+ * takes CoreBrightness's target t (nits) to min + d * (p + (1 - p) * d / (max - min)), d = t - min -- Apple's bottom
+ * (the panel's 2 nits) and top (500) unchanged, the owner said, p of the rise just above the bottom, less dimming as
+ * the light goes up. 100 = Apple's curve as it is; the owner's pick is 40 (the daily boot-args). Boot-arg
+ * bl_auto_pct=N sets it at boot; sysctl kern.hakios.bl_auto_pct (10..100, writable: usbsh/netsh
+ * "sysctl kern.hakios.bl_auto_pct=60") changes it at once. The slider (auto-brightness off) is not touched.
+ */
+uint32_t hakios_bl_auto_pct = 100;
+extern void hakios_bl_auto_reapply(void);       /* iokit/Kernel/MiniIOMobileFramebuffer.cpp */
+
 static int
-brightness_tuning_sysctl SYSCTL_HANDLER_ARGS
+bl_auto_pct_sysctl SYSCTL_HANDLER_ARGS
 {
-#pragma unused(arg2)
-	uint32_t *setting = arg1;
-	int value = (int)__atomic_load_n(setting, __ATOMIC_RELAXED);
+#pragma unused(arg1, arg2)
+	int value = (int) hakios_bl_auto_pct;
 	int error = sysctl_handle_int(oidp, &value, 0, req);
 
 	if (error != 0 || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (value < 0 || value > (setting == &brightness_panel_dim ? 1 : BRIGHTNESS_FADE_MAX_MS)) {
+	if (value < 10 || value > 100) {
 		return EINVAL;
 	}
-	__atomic_store_n(setting, (uint32_t)value, __ATOMIC_RELAXED);
+	hakios_bl_auto_pct = (uint32_t) value;
+	printf("backlight: auto-brightness at %d%% of Apple's target in dim light\n", value);
+	hakios_bl_auto_reapply();               /* (11-18) shown now, not at the next ramp */
 	return 0;
 }
-
-SYSCTL_PROC(_kern_hakios, OID_AUTO, bl_dim_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &brightness_dim_ms, 0, brightness_tuning_sysctl, "IU", "maximum downward fade in ms with fb_bl_ramp; 0 uses the requested time");
-SYSCTL_PROC(_kern_hakios, OID_AUTO, bl_panel_dim, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &brightness_panel_dim, 0, brightness_tuning_sysctl, "IU", "use panel dimming with fb_bl_ramp (0 or 1)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, bl_auto_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    bl_auto_pct_sysctl, "I", "the auto-brightness's share of Apple's target in dim light, percent (10..100)");
+/*
+ * (11-18) The last auto-brightness step, in hundredths of a nit: what CoreBrightness asked for and what the panel was
+ * given after bl_auto_pct (MiniIOMobileFramebuffer.cpp setProperties) -- read while tuning, since the kernel log
+ * keeps only the first 24 backlight lines of a boot. 0 until the first ramp.
+ */
+uint32_t hakios_bl_auto_target, hakios_bl_auto_given;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, bl_auto_target, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_bl_auto_target, 0,
+    "the last auto-brightness target CoreBrightness asked for, 1/100 nit");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, bl_auto_given, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_bl_auto_given, 0,
+    "what the panel was given for it after bl_auto_pct, 1/100 nit");
+/*
+ * (11-19, the owner: "dimming is too slow, and every step shows; brightening is much better") The longest a fade
+ * that DIMS the panel may take, ms (MiniIOMobileFramebuffer.cpp setProperties): CoreBrightness dims over 6-39 s and
+ * brightens over 2.5-4 s, and near the bottom one DBV step is ~12% of the light (8 -> 9) -- spread over half a
+ * minute, a step a second, each one seen. Brightening keeps CoreBrightness's own time. Boot-arg bl_dim_ms=N; sysctl
+ * kern.hakios.bl_dim_ms=N (writable: usbsh/netsh) from the next fade; 0 = CoreBrightness's own time (capped at 60 s).
+ * (11-20) 3000: the owner tried 4, 2 and 6 s by eye (rounds/bright-dim.ps1) and picked 3.
+ */
+uint32_t hakios_bl_dim_ms = 3000;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, bl_dim_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_bl_dim_ms, 0,
+    "the longest a dimming fade of the backlight may take, ms (0: CoreBrightness's own time)");
+/*
+ * (11-20, the owner: "the lower the brightness, the less smooth the dimming, the last few levels most") The panel's DBV
+ * is linear in light, so at the bottom one step is 10-12% of it (8 -> 9 at 2 nits) and a fade shows each one. The
+ * panel can smooth a change of DBV itself: WRCTRLD (DCS 0x53) bit 3, DD, beside BCTRL (bit 5). Its on-command leaves
+ * DD off (53 20); Xiaomi's kernel turns it on 120 ms after the first brightness of a wake (the DT's
+ * mi,mdss-dsi-dimmingon-command 15 01 .. 53 28, hs mode; mi,mdss-panel-on-dimming-delay 0x78). Ours never did.
+ * bl_panel_dim=1 (boot-arg; sysctl kern.hakios.bl_panel_dim=1/0 live): the Munch worker handles 53 28,
+ * and waits 120 ms after wake before enabling dimming again.
+ * Off by default until the owner has seen the low levels with it.
+ */
+uint32_t hakios_bl_panel_dim;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, bl_panel_dim, CTLFLAG_RW | CTLFLAG_LOCKED, &hakios_bl_panel_dim, 0,
+    "the panel's own smoothing of brightness changes (DCS 53 28): 1 on, 0 off; from the next backlight write");
 static uint32_t panel_11bit = 1;        /* panel_11bit=0: leave the panel's DBV at 10 bits and scale to them */
 static bool eleven_bit_on;
 static uint32_t brightness_generation, brightness_fade_ms;
@@ -838,23 +881,19 @@ hakios_munch_panel_brightness(uint32_t value)
 	return error;
 }
 
-/* The latest slider value wins. Keep the DSI wait off the caller's thread. */
+/* The latest panel DBV wins. Keep the DSI wait off the caller's thread. */
 bool
 hakios_munch_panel_queue_brightness(uint32_t value, uint32_t fade_ms)
 {
 	const uint32_t span = BRIGHTNESS_MAX - 1;
-	uint32_t position;
 
 	if (brightness_call == NULL || __atomic_load_n(&brightness_unavailable, __ATOMIC_RELAXED) ||
 	    value < 1 || value > BRIGHTNESS_MAX) {
 		return false;
 	}
-	/* Spread the dim range across more of the slider: halfway gives 40% of the panel range. */
-	position = value - 1;
-	value = 1 + (position * (6 * span + 4 * position) + 5 * span) / (10 * span);
 	/*
 	 * With panel_11bit=0 the panel stays in the boot chain's 10-bit DBV, where 1024..2047 came out as 0..1023 (run10:
-	 * above 60% on the slider it looked like 10%, below it like 100%): keep the slider within 1..1023 then.
+	 * above 60% on the slider it looked like 10%, below it like 100%): scale the queued DBV to 1..1023 then.
 	 */
 	if (!panel_11bit) {
 		value = 1 + (uint32_t)((uint64_t)(value - 1) * (BRIGHTNESS_PANEL_MAX - 1) / span);
@@ -932,7 +971,7 @@ brightness_step_locked(void)
 {
 	uint64_t now = mach_absolute_time(), elapsed, deadline;
 	uint32_t target, generation, value;
-	uint32_t dim_ms = __atomic_load_n(&brightness_dim_ms, __ATOMIC_RELAXED);
+	uint32_t dim_ms = __atomic_load_n(&hakios_bl_dim_ms, __ATOMIC_RELAXED);
 	bool resumed = brightness_resume, panel_dim, settling;
 	int error = 0, ctrl_error = 0;
 
@@ -961,7 +1000,7 @@ brightness_step_locked(void)
 	}
 	elapsed = now - brightness_fade_start;
 	value = brightness_fade(brightness_from, target, elapsed, brightness_fade_period);
-	panel_dim = __atomic_load_n(&brightness_panel_dim, __ATOMIC_RELAXED) != 0;
+	panel_dim = __atomic_load_n(&hakios_bl_panel_dim, __ATOMIC_RELAXED) != 0;
 	settling = panel_dim && now < panel_dim_ready_at;
 
 	if (panel_dim || panel_ctrl == 0x28) {
@@ -1031,7 +1070,7 @@ brightness_worker(__unused thread_call_param_t a, __unused thread_call_param_t b
 		error = apply_brightness_locked(value);
 		lck_mtx_unlock(&panel_lock);
 		if (error == 0) {
-			say("munch-panel: slider level %u applied\n", value);
+			say("munch-panel: DBV %u applied\n", value);
 		}
 		if (error != EAGAIN) {
 			return;
@@ -1053,7 +1092,7 @@ sleep_locked(void)
 		power_state = PANEL_BLANKED;
 		delay_for_interval(20, NSEC_PER_MSEC);
 	}
-	if (panel_ctrl == 0x28 || (brightness_ramp && __atomic_load_n(&brightness_panel_dim, __ATOMIC_RELAXED))) {
+	if (panel_ctrl == 0x28 || (brightness_ramp && __atomic_load_n(&hakios_bl_panel_dim, __ATOMIC_RELAXED))) {
 		error = panel_write_control_locked(0x20, 0x39);
 		if (error != 0) {
 			return error;
@@ -1235,7 +1274,7 @@ static void
 panel_init(void)
 {
 	thread_t thread;
-	uint32_t ramp = 0, backlight = 0, auto_dim = 0, dim_ms = 0, panel_dim = 0;
+	uint32_t backlight = 0;
 
 	if (!hakios_soc_is("sm8250")) {
 		return;
@@ -1245,6 +1284,10 @@ panel_init(void)
 	PE_parse_boot_argn("panel", &level, sizeof(level));
 	PE_parse_boot_argn("panel_hs", &hs, sizeof(hs));
 	PE_parse_boot_argn("panel_11bit", &panel_11bit, sizeof(panel_11bit));
+	PE_parse_boot_argn("fb_backlight", &backlight, sizeof(backlight));
+	if (backlight != 0) {
+		start_level = 300;
+	}
 	PE_parse_boot_argn("panel_level", &start_level, sizeof(start_level));
 	if (level == 0 || (level >= 2 && panel_dcs == 0)) {
 		return;
@@ -1253,19 +1296,12 @@ panel_init(void)
 		brightness_call = thread_call_allocate_with_options(brightness_worker, NULL, THREAD_CALL_PRIORITY_KERNEL,
 		    THREAD_CALL_OPTIONS_ONCE);
 	}
-	PE_parse_boot_argn("fb_bl_ramp", &ramp, sizeof(ramp));
-	PE_parse_boot_argn("fb_backlight", &backlight, sizeof(backlight));
-	brightness_ramp = ramp == 1 && backlight == 1 && brightness_call != NULL;
-	PE_parse_boot_argn("bl_auto_dim", &auto_dim, sizeof(auto_dim));
-	if (!PE_parse_boot_argn("bl_dim_ms", &dim_ms, sizeof(dim_ms)) || dim_ms > BRIGHTNESS_FADE_MAX_MS) {
-		dim_ms = auto_dim == 1 ? 3000 : 0;
-	}
-	__atomic_store_n(&brightness_dim_ms, dim_ms, __ATOMIC_RELAXED);
-	if (PE_parse_boot_argn("bl_panel_dim", &panel_dim, sizeof(panel_dim))) {
-		__atomic_store_n(&brightness_panel_dim, panel_dim != 0, __ATOMIC_RELAXED);
-	}
-	if (brightness_ramp && (start_level < 1 || start_level > BRIGHTNESS_MAX)) {
-		start_level = 700;
+	brightness_ramp = backlight != 0 && brightness_call != NULL;
+	if (brightness_ramp) {
+		start_level = MIN(MAX(start_level, 1u), (uint32_t)BRIGHTNESS_MAX);
+		if (!panel_11bit) {
+			start_level = 1 + (start_level - 1) * (BRIGHTNESS_PANEL_MAX - 1) / (BRIGHTNESS_MAX - 1);
+		}
 	}
 	if (kernel_thread_start(panel_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

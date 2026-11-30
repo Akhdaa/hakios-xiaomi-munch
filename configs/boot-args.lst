@@ -84,10 +84,8 @@ battery_shared_pa	k
 battery_stop	k
 battery_stop_poll	k
 battmgr	k
-bl_auto_dim	k
 bl_auto_pct	k
 bl_dim_ms	k
-bl_native_slider	k
 bl_panel_dim	k
 bootcpu	kl
 bt	k
@@ -143,7 +141,6 @@ fb_backlight	ku
 fb_beam	k
 fb_beat	k
 fb_bind	k
-fb_bl_ramp	k
 fb_ca_hz	k
 fb_color	k
 fb_corner	k
@@ -157,6 +154,7 @@ fb_hole_y	k
 fb_hz	k
 fb_intf	k
 fb_measure	k
+fb_night	k
 fb_opaque	k
 fb_present_lead	k
 fb_present_now	k
@@ -449,6 +447,8 @@ notify_ask	u
 orient_heartbeat	k
 panel	k
 panel_11bit	k
+panel_bl_curve	k
+panel_bl_nits	k
 panel_check	k
 panel_dcs	k
 panel_hs	k

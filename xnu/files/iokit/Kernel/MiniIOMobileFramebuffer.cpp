@@ -2,7 +2,8 @@
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp), APSL 2.0.
  *
  * Swap and refresh pacing, opaque top-layer scan-out and composition worker scheduling
- * adapted from xiongnemo/hakios-alioth.
+ * adapted from xiongnemo/hakios-alioth. AppleARMBacklight and its brightness
+ * policy are also from xiongnemo/hakios-alioth.
  *
  * MiniIOMobileFramebuffer: a stand-in for Apple's display driver family, as seen by
  * IOMobileFramebuffer.framework (and through it by CoreAnimation's window server).
@@ -21,6 +22,8 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
@@ -436,14 +439,12 @@ SYSCTL_DECL(_kern_hakios);
 static uint32_t gShownSurface;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_surface, CTLFLAG_RD | CTLFLAG_LOCKED, &gShownSurface, 0, "the IOSurface last put on the panel");
 /*
- * kern.hakios.fb_brightness: what of 256 of its brightness each pixel keeps on its way to the panel (256: all). Set from
- * the nits iOS asks the backlight service for (HakiosBacklight, below), or written by hand: a panel whose own brightness is
- * not ours to set -- the POCO F4's, an OLED in command mode, takes it in a DSI command that froze it (2 November) --
- * is dimmed in its pixels instead, which on an OLED is less light and less power alike. Never under FB_DIM_LEAST.
+ * kern.hakios.fb_brightness sets how much of each pixel's brightness is kept (256: all). Write
+ * the sysctl to dim the pixels. AppleARMBacklight controls the panel's own DBV. Never under FB_DIM_LEAST.
  */
 static uint32_t gBrightness = 256;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_brightness, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gBrightness, 0,
-    "what of 256 of its brightness a pixel keeps (iOS's brightness)");
+    "what of 256 of its brightness a pixel keeps");
 #define FB_DIM_LEAST            24
 static inline uint32_t
 dimWeight(void)
@@ -2738,47 +2739,6 @@ IOMobileFramebuffer::power(bool on, bool notifyGPU)
 	}
 }
 
-/* With fLock held across the DDR, panel and framebuffer power edge. */
-int
-IOMobileFramebuffer::backlightDisplayPower(bool on, bool panelSleep, bool coordinated)
-{
-	bool panelAwake = !__atomic_load_n(&gDisplayDark, __ATOMIC_ACQUIRE);
-	int error = -1;
-
-	if (on && coordinated) {
-		if (!hakios_screen_power(true)) {
-			return EIO;
-		}
-		hakios_gpu_screen(true);
-	}
-	if (!on) {
-		power(false, !coordinated);
-	}
-	if (panelSleep) {
-		if (coordinated) {
-			error = hakios_munch_panel_power_coordinated(on, &panelAwake);
-		} else if (hakios_munch_panel_power != NULL) {
-			error = hakios_munch_panel_power(on);
-		}
-	}
-	if (coordinated) {
-		/* A failed edge can leave the panel blanked with the active DDR vote. */
-		const bool lit = error <= 0 ? on : panelAwake;
-		if (lit) {
-			power(true, false);
-		} else {
-			if (on) {
-				power(false, false);
-			}
-			hakios_screen_power(false);
-			hakios_gpu_screen(false);
-		}
-	} else if ((on && error <= 0) || (!on && error > 0)) {
-		power(true);
-	}
-	return error;
-}
-
 /* SwapEnd queues work, then waits only as far as the selected direct-swap mode requires. */
 IOReturn
 IOMobileFramebuffer::present(const uint8_t * swap)
@@ -3816,6 +3776,24 @@ colorCoefficient(int64_t value)
 	return MIN(MAX(value >> 16, -limit), limit);
 }
 
+/* fb_night: percent of the stage-9 transform, blended with identity in s31.32. */
+static TUNABLE(uint32_t, gFBNight, "fb_night", 65);
+
+static int64_t
+nightShiftCoefficient(int64_t value, int64_t identity)
+{
+	uint32_t percent = gFBNight;
+
+	if (percent >= 100) {
+		return value;
+	}
+	/* Keep the full signed input range and round half away from identity. */
+	uint64_t delta = value < identity ? (uint64_t)identity - (uint64_t)value : (uint64_t)value - (uint64_t)identity;
+	int64_t scaled = (int64_t)(delta / 100 * percent + (delta % 100 * percent + 50) / 100);
+
+	return value < identity ? identity - scaled : identity + scaled;
+}
+
 /* fLock also serializes the PCC flush against source changes and the panel's power state. */
 void
 IOMobileFramebuffer::colorApply(void)
@@ -3831,7 +3809,7 @@ IOMobileFramebuffer::colorApply(void)
 	filter = fColorFilterSet;
 	if (night) {
 		for (int i = 0; i < 9; i++) {
-			s[i / 3][i % 3] = colorCoefficient(fNightShift[i]);
+			s[i / 3][i % 3] = colorCoefficient(nightShiftCoefficient(fNightShift[i], i % 4 == 0 ? 1LL << 32 : 0));
 		}
 		colorMultiply(m, s, m);
 	}
@@ -4361,264 +4339,558 @@ publishAccelerator(IOService * provider)
 }
 
 /*
- * The display's brightness, as iOS's BrightnessControl.framework looks for it: a service with backlight-control (its
- * IOServiceFirstMatch on IOPropertyMatch), whose IODisplayParameters give brightness and BrightnessMilliNits as
- * { min, max, value }, and to which IORegistryEntrySetCFProperties hands brightness-nits (16.16 fixed point). With
- * it IOMobileFramebuffer finds a brightness control for the built-in panel (IOMobileFramebufferGetBrightnessControl-
- * Capabilities, "matched IOMFB to BC for embedded panel") and the brightness sliders work; without it they did not
- * move at all (the POCO F4, 7 November). What it is told goes onto the pixels (kern.hakios.fb_brightness, above):
- * the share of light kept is nits over the most, its square root the share of each pixel's value (about the panel's
- * gamma), FB_DIM_LEAST of 256 at the least.
+ * alioth: the panel's brightness for iOS. CoreBrightness (in backboardd) looks for a service that
+ * conforms to AppleARMBacklight and has "backlight-control"; without "new-backlight-architecture" it
+ * takes the legacy path and sets "brightness" (a device level within IODisplayParameters' min..max) and
+ * "FadePeriod" (seconds, 16.16) through IORegistryEntrySetCFProperties -- as the OnePlus 10 Pro port
+ * found and does (iOSPlus10, patch 0250, NegroniBacklight.cpp; its notes: never block in setProperties,
+ * and never publish "digital-dimming-min-nits", which turns on per-frame dimming). The level is the
+ * Munch panel's DBV, 1..0x7ff by DCS 0x51. The panel driver queues DBV writes and enables its
+ * 11-bit range (B7 4F). The framebuffer's RequestPowerChange uses the Munch panel's sleep/wake calls.
+ * Boot args: fb_backlight=1, panel_level=N (the panel's starting DBV, 300 by default),
+ * panel_bl_curve=1 (iOS's level to the panel as it is, not squared).
  */
-#define BACKLIGHT_MILLINITS_LEAST       2000u
-#define BACKLIGHT_MILLINITS_MOST        500000u
-#define BACKLIGHT_USER_MOST             1024u
+extern "C" uint32_t hakios_bl_auto_pct;
+extern "C" uint32_t hakios_bl_auto_target, hakios_bl_auto_given;
+extern "C" uint32_t hakios_bl_dim_ms;
+extern "C" uint32_t hakios_bl_panel_dim;
 
-/* bl_auto_pct=10..100: Alioth's low-light curve for CoreBrightness targets. */
-static TUNABLE_WRITEABLE(uint32_t, gAutoBrightnessPercent, "bl_auto_pct", 100);
-/* fb_bl_ramp=1: honor CoreBrightness FadePeriod with the Munch panel worker. */
-static TUNABLE(uint32_t, gBacklightRamp, "fb_bl_ramp", 0);
-/* bl_native_slider=1  Accept native brightness properties on the Munch slider scale. */
-static TUNABLE(uint32_t, gBacklightNativeSlider, "bl_native_slider", 0);
-static LCK_GRP_DECLARE(gBacklightLockGroup, "hakios-backlight");
-static LCK_MTX_DECLARE(gBacklightLock, &gBacklightLockGroup);
+#define ALIOTH_BL_MAX           0x7ff
+#define ALIOTH_BL_INIT          300
+/*
+ * (11-19) a fade's step: a frame at 120 Hz (33 until 11-18: a fast brightening went up in jumps of a few DBV). The
+ * panel is written only when the DBV changes (apply()), so a slow ramp costs no more DSI commands than before.
+ */
+#define ALIOTH_BL_STEP_MS       8
+#define ALIOTH_BL_NITS_MAX      500             /* (nominal light at DBV 0x7ff, outside high-brightness mode) */
+#define ALIOTH_BL_NITS_MIN      2               /* (its dimmest step, about; CoreBrightness's lMinPanel / lMinProduct) */
+/*
+ * (11-19) 5000 until 11-18, which squeezed CoreBrightness's slow ramps: it dims over 6-39 s ("2.0 nits over 38.9 s")
+ * and brightens over 2.5-4 s, logs of 10-31 .. 11-01. A minute now: its own times.
+ */
+#define ALIOTH_BL_FADE_MAX_MS   60000
 
-class HakiosBacklight : public IOService
+class AppleARMBacklight : public IOService
 {
-	OSDeclareDefaultStructors(HakiosBacklight);
+	OSDeclareDefaultStructors(AppleARMBacklight);
+
+	IOWorkLoop *            fWL;
+	IOTimerEventSource *    fTimer;
+	IOSimpleLock *          fState;         /* the requests below */
+	uint32_t                fTarget;        /* iOS's level (published) */
+	uint32_t                fTargetDbv, fFadeFromDbv, fLastLitDbv; /* (11-19) the panel's: a fade runs in these */
+	uint64_t                fFadeStart, fFadePeriod;
+	bool                    fDisplayOn, fPowerEdge;
+	uint32_t                fLogged;
+	/* the work loop's */
+	bool                    fKnown;
+	uint32_t                fLevel, fChanges, fWrites;
+	uint64_t                fLastLog;
+
+	static void timerFired(OSObject * owner, IOTimerEventSource * sender);
+	void step(void);
+	void apply(uint32_t level, bool final);
+	void publish(uint32_t level);
+	uint32_t dbvOf(uint32_t level);
+
 public:
-	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
-	void publish(uint32_t milliNits);
-	void applyLevel(uint32_t milliNits, uint32_t fadeMs);
-	void applyAutoLevel(uint32_t fixedNits, uint32_t fadeMs);
+	bool                    fCurve;
+
+	bool startBacklight(uint32_t initial);
+	IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
+	void displayPower(bool on);
 };
 
-OSDefineMetaClassAndStructors(HakiosBacklight, IOService);
+OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
 
-static HakiosBacklight *gBacklightService;
-static uint32_t gLastAutoFixedNits;
-static uint32_t gBacklightAutoTarget, gBacklightAutoGiven;
-static unsigned gBacklightLogged;
+static AppleARMBacklight * gBacklight;
+static int64_t gLastAutoNits;                           /* (11-18) hakios_bl_auto_reapply()'s: 16.16 nits, 0 none */
 
-static int
-backlightAutoTelemetry SYSCTL_HANDLER_ARGS
+/*
+ * iOS's level to the panel's DBV: squared (boot-arg panel_bl_curve=1: as it is). The data volume is new at every
+ * boot, so iOS starts at its default, half way (1055): linear that was too bright in a dark room; squared it is a
+ * quarter of the panel's light, and the slider's lower half has finer steps. Never 0 (the display is on: never dark).
+ */
+uint32_t
+AppleARMBacklight::dbvOf(uint32_t level)
 {
-#pragma unused(arg2)
-	lck_mtx_lock(&gBacklightLock);
-	int value = (int)*static_cast<const uint32_t *>(arg1);
-	lck_mtx_unlock(&gBacklightLock);
-	return sysctl_handle_int(oidp, &value, 0, req);
+	uint32_t dbv = fCurve ? (uint32_t) ((uint64_t) level * level / ALIOTH_BL_MAX) : level;
+
+	return dbv == 0 ? 1 : MIN(dbv, (uint32_t) ALIOTH_BL_MAX);
 }
 
-SYSCTL_PROC(_kern_hakios, OID_AUTO, bl_auto_target, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
-    &gBacklightAutoTarget, 0, backlightAutoTelemetry, "IU", "last automatic brightness target, 1/100 nit");
-SYSCTL_PROC(_kern_hakios, OID_AUTO, bl_auto_given, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
-    &gBacklightAutoGiven, 0, backlightAutoTelemetry, "IU", "last automatic target after the curve and panel limits, 1/100 nit");
-
+/* log2 of x (1 .. 2^20), 16.16 */
 static uint32_t
-backlightMilliNits(uint32_t fixedNits)
+bl_log2(uint32_t x)
 {
-	uint32_t milliNits = (uint32_t)((uint64_t)fixedNits * 1000 >> 16);
+	uint32_t msb = 31 - (uint32_t) __builtin_clz(x), r = msb << 16;
+	uint64_t y = ((uint64_t) x << 30) >> msb;       /* x / 2^msb in 2.30: [1, 2) */
 
-	return MIN(MAX(milliNits, BACKLIGHT_MILLINITS_LEAST), BACKLIGHT_MILLINITS_MOST);
+	for (uint32_t bit = 1u << 15; bit != 0; bit >>= 1) {
+		y = (y * y) >> 30;
+		if (y >= 2ULL << 30) {
+			y >>= 1;
+			r |= bit;
+		}
+	}
+	return r;
 }
 
+/*
+ * (11-19, the owner: "can the auto-brightness change more smoothly?") A fade's DBV at t of period, in even steps of
+ * the light's logarithm -- the eye's terms: every step the same share brighter or darker. Until 11-18 a fade ran in
+ * even steps of iOS's level (the DBV's square root): in a dark room the first steps of a brightening were +11% of
+ * the light each at 30 a second, the top of a ramp crept. The DBV nearest to the even point.
+ */
 static uint32_t
-backlightAutoCurve(uint32_t milliNits, uint32_t percent)
+bl_fade(uint32_t from, uint32_t to, uint64_t t, uint64_t period)
 {
-	const uint64_t span = BACKLIGHT_MILLINITS_MOST - BACKLIGHT_MILLINITS_LEAST;
-	const uint64_t rise = milliNits - BACKLIGHT_MILLINITS_LEAST;
+	from = from < 1 ? 1 : MIN(from, (uint32_t) ALIOTH_BL_MAX);
+	to = to < 1 ? 1 : MIN(to, (uint32_t) ALIOTH_BL_MAX);
+	if (period == 0 || t >= period || from == to) {
+		return to;
+	}
+	int64_t lf = bl_log2(from), lt = bl_log2(to);
+	/* (|lt - lf| < 2^20, t < a minute of ticks < 2^31: the product fits) */
+	int64_t want = lf + (lt - lf) * (int64_t) t / (int64_t) period;
+	uint32_t lo = MIN(from, to), hi = MAX(from, to), top = hi;
 
-	if (percent < 10 || percent >= 100) {
-		return milliNits;
-	}
-	return BACKLIGHT_MILLINITS_LEAST +
-	    (uint32_t) (rise * (percent * span + (100 - percent) * rise) / (100 * span));
-}
+	while (lo < hi) {                       /* the largest DBV whose log2 is at most want */
+		uint32_t mid = (lo + hi + 1) / 2;
 
-static int
-backlightAutoPercentSysctl SYSCTL_HANDLER_ARGS
-{
-#pragma unused(arg1, arg2)
-	int value, error;
-
-	lck_mtx_lock(&gBacklightLock);
-	value = gAutoBrightnessPercent >= 10 && gAutoBrightnessPercent <= 100 ? (int) gAutoBrightnessPercent : 100;
-	lck_mtx_unlock(&gBacklightLock);
-	error = sysctl_handle_int(oidp, &value, 0, req);
-	if (error != 0 || req->newptr == USER_ADDR_NULL) {
-		return error;
+		if ((int64_t) bl_log2(mid) <= want) {
+			lo = mid;
+		} else {
+			hi = mid - 1;
+		}
 	}
-	if (value < 10 || value > 100) {
-		return EINVAL;
+	if (lo < top && (int64_t) bl_log2(lo + 1) - want < want - (int64_t) bl_log2(lo)) {
+		lo++;
 	}
-	lck_mtx_lock(&gBacklightLock);
-	gAutoBrightnessPercent = (uint32_t) value;
-	if (gBacklightService != NULL && gLastAutoFixedNits != 0) {
-		gBacklightService->applyAutoLevel(gLastAutoFixedNits, gBacklightRamp == 1 ? 1000 : 0);
-	}
-	lck_mtx_unlock(&gBacklightLock);
-	return 0;
-}
-
-SYSCTL_PROC(_kern_hakios, OID_AUTO, bl_auto_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    backlightAutoPercentSysctl, "I", "share of the automatic brightness rise near minimum, percent (10 to 100)");
-
-static OSDictionary *
-backlightRange(uint32_t least, uint32_t most, uint32_t value)
-{
-	OSDictionary * range = OSDictionary::withCapacity(3);
-	OSNumber * n;
-
-	if (range == NULL) {
-		return NULL;
-	}
-	if ((n = OSNumber::withNumber(least, 32)) != NULL) {
-		range->setObject("min", n);
-		n->release();
-	}
-	if ((n = OSNumber::withNumber(most, 32)) != NULL) {
-		range->setObject("max", n);
-		n->release();
-	}
-	if ((n = OSNumber::withNumber(value, 32)) != NULL) {
-		range->setObject("value", n);
-		n->release();
-	}
-	return range;
+	return lo;
 }
 
 void
-HakiosBacklight::publish(uint32_t milliNits)
+AppleARMBacklight::publish(uint32_t level)
 {
-	OSDictionary * parameters = OSDictionary::withCapacity(2);
-	OSDictionary * range;
-	uint32_t user = (uint32_t) ((uint64_t) (milliNits - BACKLIGHT_MILLINITS_LEAST) * BACKLIGHT_USER_MOST /
-	    (BACKLIGHT_MILLINITS_MOST - BACKLIGHT_MILLINITS_LEAST));
+	OSDictionary * b = OSDictionary::withCapacity(3), * p = OSDictionary::withCapacity(1);
 
-	if (parameters == NULL) {
+	if (b != NULL && p != NULL) {
+		OSNumber * n;
+
+		/* (min 0: with 1 there, CoreBrightness sent nothing but "brightness -1") */
+		n = OSNumber::withNumber(0ULL, 32); b->setObject("min", n); OSSafeReleaseNULL(n);
+		n = OSNumber::withNumber(ALIOTH_BL_MAX, 32); b->setObject("max", n); OSSafeReleaseNULL(n);
+		n = OSNumber::withNumber(level, 32); b->setObject("value", n); OSSafeReleaseNULL(n);
+		p->setObject("brightness", b);
+		setProperty("IODisplayParameters", p);
+	}
+	OSSafeReleaseNULL(b);
+	OSSafeReleaseNULL(p);
+}
+
+bool
+AppleARMBacklight::startBacklight(uint32_t initial)
+{
+	fState = IOSimpleLockAlloc();
+	fWL = IOWorkLoop::workLoop();
+	fTimer = IOTimerEventSource::timerEventSource(this, &AppleARMBacklight::timerFired);
+	if (fState == NULL || fWL == NULL || fTimer == NULL || fWL->addEventSource(fTimer) != kIOReturnSuccess) {
+		return false;
+	}
+	fDisplayOn = true;
+	fTarget = initial;
+	if (fCurve) {
+		uint32_t squared = initial * ALIOTH_BL_MAX;
+
+		fTarget = root_of(squared);
+		if (fTarget * fTarget < squared) {
+			fTarget++;
+		}
+	}
+	fTargetDbv = fLastLitDbv = fFadeFromDbv = initial;
+	setProperty("backlight-control", true);
+	/*
+	 * The legacy path: CoreBrightness sends the slider's level ("brightness"). Its auto-brightness ramps, in nits,
+	 * end in its own model there (every step "brightness 0.5", 2026-10-30): backboardd hands them to us itself, as
+	 * "brightness-nits" (src/inject.c, ramp_to()). Boot-arg panel_bl_nits=1 publishes "new-backlight-architecture"
+	 * instead, on which CoreBrightness would send nits for everything -- but then it waits for display hardware this
+	 * phone has not ("Modules not ready") and the screen stopped drawing at the home screen (2026-10-30).
+	 */
+	uint32_t nits_path = 0;
+	PE_parse_boot_argn("panel_bl_nits", &nits_path, sizeof(nits_path));
+	/* (11-18) the auto-brightness in dim light, % of Apple's target (munch_dsi.c, kern.hakios.bl_auto_pct) */
+	uint32_t auto_pct = 0;
+	if (PE_parse_boot_argn("bl_auto_pct", &auto_pct, sizeof(auto_pct)) && auto_pct >= 10 && auto_pct <= 100) {
+		hakios_bl_auto_pct = auto_pct;
+		hakios_tl("backlight: auto-brightness at %u%% of Apple's target in dim light (bl_auto_pct)\n", auto_pct);
+	}
+	/* (11-19) the longest a dimming fade takes, ms (munch_dsi.c, kern.hakios.bl_dim_ms) */
+	uint32_t dim_ms = 0;
+	if (PE_parse_boot_argn("bl_dim_ms", &dim_ms, sizeof(dim_ms)) && dim_ms <= ALIOTH_BL_FADE_MAX_MS) {
+		hakios_bl_dim_ms = dim_ms;
+	}
+	/* (11-20) the panel's own smoothing of brightness changes (munch_dsi.c, kern.hakios.bl_panel_dim) */
+	uint32_t panel_dim = 0;
+	if (PE_parse_boot_argn("bl_panel_dim", &panel_dim, sizeof(panel_dim))) {
+		hakios_bl_panel_dim = panel_dim != 0;
+	}
+	if (nits_path) {
+		setProperty("new-backlight-architecture", true);
+	}
+	publish(fTarget);
+	/*
+	 * What the panel gives in nits, for CoreBrightness (_DisplayCreateWithID reads this dictionary off the
+	 * backlight, as floats): without it the panel's light is taken to be 0, 0.5 and 1 nit at the slider's bottom,
+	 * middle and top, hardwareAccessibleMaxNits is 1, and every auto-brightness target came out 1 nit whatever the
+	 * light -- under a torch at 4000 lux as in the dark (2026-10-30). The slider's level goes to the panel squared
+	 * (step() below), and the DBV is about linear in light: 500 nits at the top, a quarter of that half way, the
+	 * dimmest step about 2. The currents are only for CoreBrightness's power estimate (nits = mA x the factor).
+	 */
+	OSDictionary * cal = OSDictionary::withCapacity(10);
+	if (cal != NULL) {
+		static const struct { const char * key; uint32_t value; } values[] = {
+			{ "lMaxPanel", ALIOTH_BL_NITS_MAX }, { "lMidPanel", ALIOTH_BL_NITS_MAX / 4 }, { "lMinPanel", ALIOTH_BL_NITS_MIN },
+			{ "lMaxProduct", ALIOTH_BL_NITS_MAX }, { "lMidProduct", ALIOTH_BL_NITS_MAX / 4 },
+			{ "lMinProduct", ALIOTH_BL_NITS_MIN },
+			{ "current-for-max-backlight", 20 }, { "current-for-mid-backlight", 5 },
+			{ "hardware-max-current-limit", 25 }, { "milliAmps2NitsScaleFactor", ALIOTH_BL_NITS_MAX / 20 },
+		};
+		/* (in 16.16: it divides what it reads by 65536 -- 500 plain was 0.0076 nits) */
+		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+			OSNumber * n = OSNumber::withNumber((unsigned long long) values[i].value << 16, 32);
+			cal->setObject(values[i].key, n);
+			OSSafeReleaseNULL(n);
+		}
+		setProperty("backlight-calibration-parameters", cal);
+		OSSafeReleaseNULL(cal);
+	}
+	registerService();
+	hakios_tl("backlight: AppleARMBacklight up: the panel's DBV 1..%u by DCS 0x51; %u to start with (panel DBV)\n", ALIOTH_BL_MAX,
+	    initial);
+	/*
+	 * Set now: CoreBrightness asks for no level of its own until the slider is moved ("brightness -1"), and
+	 * the UEFI leaves the panel bright -- too bright in a dark room.
+	 */
+	fTimer->setTimeoutUS(1);
+	return true;
+}
+
+/* (the work loop) final: the end of a fade */
+void
+AppleARMBacklight::apply(uint32_t level, bool final)
+{
+	/* A queued step can fail in the panel worker. Let it check every final target. */
+	if (!final && fKnown && level == fLevel) {
 		return;
 	}
-	if ((range = backlightRange(0, BACKLIGHT_USER_MOST, user)) != NULL) {
-		parameters->setObject("brightness", range);
-		range->release();
+	/* Munch blanks with the panel's power sequence. The next lit step must be queued again. */
+	if (level == 0) {
+		fKnown = false;
+		return;
 	}
-	if ((range = backlightRange(BACKLIGHT_MILLINITS_LEAST, BACKLIGHT_MILLINITS_MOST, milliNits)) != NULL) {
-		parameters->setObject("BrightnessMilliNits", range);
-		range->release();
+	bool queued = hakios_munch_panel_queue_brightness(level, 0);
+	uint64_t now = mach_absolute_time(), second;
+
+	fChanges++;
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+	if (!queued || !fKnown || fWrites++ < 8 || (final && now - fLastLog >= second / 4) || now - fLastLog >= second) {
+		hakios_tl("backlight: queue panel DBV %u%s (%u requests since the last line)\n", level, queued ? "" : " FAILED", fChanges);
+		fLastLog = now;
+		fChanges = 0;
 	}
-	setProperty("IODisplayParameters", parameters);
-	parameters->release();
-}
-
-/* With gBacklightLock held. */
-void
-HakiosBacklight::applyLevel(uint32_t milliNits, uint32_t fadeMs)
-{
-	static uint32_t told;
-	uint32_t panelLevel = 1 + (uint32_t) ((uint64_t) (milliNits - BACKLIGHT_MILLINITS_LEAST) * 2046 /
-	    (BACKLIGHT_MILLINITS_MOST - BACKLIGHT_MILLINITS_LEAST));
-	bool hardware = hakios_munch_panel_queue_brightness != NULL && hakios_munch_panel_queue_brightness(panelLevel, fadeMs);
-	uint32_t weight = hardware ? 256 : root_of((uint32_t) ((uint64_t) milliNits * 65536 / BACKLIGHT_MILLINITS_MOST));
-
-	__atomic_store_n(&gBrightness, weight, __ATOMIC_RELAXED);
-	publish(milliNits);
-	if (told++ < 6) {
-		IOLog("MiniIOMobileFramebuffer: brightness: %u.%03u nits applied: %s %u\n",
-		    milliNits / 1000, milliNits % 1000, hardware ? "panel level" : "pixel weight", hardware ? panelLevel : dimWeight());
+	if (queued) {
+		fKnown = true;
+		fLevel = level;
 	}
 }
 
-/* With gBacklightLock held. The counters represent the target before and after the curve. */
 void
-HakiosBacklight::applyAutoLevel(uint32_t fixedNits, uint32_t fadeMs)
+AppleARMBacklight::step(void)
 {
-	uint32_t milliNits = backlightAutoCurve(backlightMilliNits(fixedNits), gAutoBrightnessPercent);
+	uint64_t now = mach_absolute_time();
+	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fState);
+	bool on = fDisplayOn, edge = fPowerEdge;
+	uint32_t to = fTargetDbv, from = fFadeFromDbv, lit = fLastLitDbv;
+	uint64_t t = now - fFadeStart, period = fFadePeriod;
 
-	gLastAutoFixedNits = fixedNits;
-	gBacklightAutoTarget = (uint32_t)((uint64_t)fixedNits * 100 >> 16);
-	gBacklightAutoGiven = milliNits / 10;
-	if (gBacklightRamp == 1 && gAutoBrightnessPercent >= 10 && gAutoBrightnessPercent < 100 && gBacklightLogged < 24) {
-		gBacklightLogged++;
-		hakios_tl("backlight: automatic target %u.%02u nits -> %u.%02u (bl_auto_pct %u)\n",
-		    gBacklightAutoTarget / 100, gBacklightAutoTarget % 100,
-		    gBacklightAutoGiven / 100, gBacklightAutoGiven % 100, gAutoBrightnessPercent);
+	fPowerEdge = false;
+	IOSimpleLockUnlockEnableInterrupt(fState, is);
+
+	if (!on) {
+		if (edge) {
+			apply(0, true);
+			hakios_tl("backlight: the display off: suspend DBV updates\n");
+		}
+		return;
 	}
-	applyLevel(milliNits, fadeMs);
+	uint32_t level = to;                    /* (the panel's DBV, dbvOf() above) */
+	bool more = false;
+
+	if (period != 0 && t < period) {
+		level = bl_fade(from, to, t, period);
+		more = true;
+	}
+	if (edge) {
+		level = to != 0 ? to : lit;     /* the level from before the display went off, until iOS sets one */
+		more = false;
+		hakios_tl("backlight: the display on: panel DBV %u\n", level);
+	}
+	level = level == 0 ? 1 : level;         /* (the display is on: never dark) */
+	apply(level, !more);
+	if (more) {
+		fTimer->setTimeoutMS(ALIOTH_BL_STEP_MS);
+	}
+}
+
+void
+AppleARMBacklight::timerFired(OSObject * owner, IOTimerEventSource * sender)
+{
+	(void) sender;
+	((AppleARMBacklight *) owner)->step();
 }
 
 IOReturn
-HakiosBacklight::setProperties(OSObject * properties)
+AppleARMBacklight::setProperties(OSObject * properties)
 {
-	OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
-	if (dictionary == NULL) {
+	OSDictionary * d = OSDynamicCast(OSDictionary, properties);
+
+	if (d == NULL) {
 		return kIOReturnBadArgument;
 	}
-	OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
-	OSNumber *slider = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
-	OSNumber *fade = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
-	OSObject *origin = dictionary->getObject("HakiosAutoBrightness");
-	int32_t fixedNits = nits != NULL ? (int32_t)nits->unsigned32BitValue() : 0;
-	int32_t level = slider != NULL ? (int32_t)slider->unsigned32BitValue() : -1;
-	uint32_t fadeMs = fade != NULL && gBacklightRamp == 1 ?
-	    (uint32_t)((uint64_t)fade->unsigned32BitValue() * 1000 >> 16) : 0;
+	OSNumber * b = OSDynamicCast(OSNumber, d->getObject("brightness"));
+	OSNumber * f = OSDynamicCast(OSNumber, d->getObject("FadePeriod"));
+	OSNumber * nits = OSDynamicCast(OSNumber, d->getObject("brightness-nits"));
 
-	if (nits == NULL && gBacklightNativeSlider != 1) {
-		return kIOReturnUnsupported;
-	}
-	lck_mtx_lock(&gBacklightLock);
-	if (gBacklightRamp == 1 && gBacklightLogged < 24) {
-		gBacklightLogged++;
-		hakios_tl("backlight: %u keys: brightness %d FadePeriod %#x brightness-nits %#x\n", dictionary->getCount(), level,
-		    fade != NULL ? fade->unsigned32BitValue() : 0, (uint32_t)fixedNits);
-	}
-	if (fixedNits > 0 && (origin == NULL || origin == kOSBooleanTrue)) {
-		applyAutoLevel((uint32_t)fixedNits, fadeMs);
-	} else if (nits != NULL && fixedNits >= 0 && (fixedNits != 0 || origin == kOSBooleanFalse || gBacklightNativeSlider != 1)) {
-		gLastAutoFixedNits = 0;
-		applyLevel(backlightMilliNits((uint32_t)fixedNits), fadeMs);
-	} else if (gBacklightNativeSlider == 1 && level >= 0) {
-		uint32_t user = MIN((uint32_t)level, BACKLIGHT_USER_MOST);
-		uint32_t milliNits = BACKLIGHT_MILLINITS_LEAST +
-		    user * (BACKLIGHT_MILLINITS_MOST - BACKLIGHT_MILLINITS_LEAST) / BACKLIGHT_USER_MOST;
+	if (fLogged < 24) {
+		char name[32];
 
-		gLastAutoFixedNits = 0;
-		applyLevel(milliNits, fadeMs);
+		fLogged++;
+		proc_selfname(name, sizeof(name));
+		hakios_tl("backlight: %s sets %u keys: brightness %d FadePeriod %#x brightness-nits %#x\n", name, d->getCount(),
+		    b ? (int) b->unsigned32BitValue() : -1, f ? f->unsigned32BitValue() : 0, nits ? nits->unsigned32BitValue() : 0);
 	}
-	lck_mtx_unlock(&gBacklightLock);
+	uint32_t to, to_dbv;                    /* iOS's level, the panel's DBV */
+	int64_t asked_nits = nits != NULL ? (int32_t) nits->unsigned32BitValue() : 0;
+
+	/* (11-18) for hakios_bl_auto_reapply(): the last auto-brightness target, or 0 once the slider set a level */
+	if (asked_nits > 0) {
+		gLastAutoNits = asked_nits;
+	} else if (b != NULL && (int32_t) b->unsigned32BitValue() >= 0) {
+		gLastAutoNits = 0;
+	}
+	if (asked_nits > 0) {
+		/*
+		 * (11-18) Apple's target dimmed between the ends by kern.hakios.bl_auto_pct (munch_dsi.c): with d = t - min
+		 * and span = max - min, min + d * (p + (1 - p) * d / span) -- the bottom (min, the panel's dimmest that
+		 * CoreBrightness is told of) and the top (max) stay Apple's own, the owner said (11-18); just above the
+		 * bottom p of the rise, less dimming as the light goes up. At or below min: as asked. (11-18 first form
+		 * t * (p + (1 - p) * t / max) kept only the top: a dark room got p of Apple's dimmest.)
+		 */
+		uint32_t pct = hakios_bl_auto_pct;
+
+		hakios_bl_auto_target = (uint32_t) MIN(((uint64_t) asked_nits * 100) >> 16, (uint64_t) UINT32_MAX);
+		if (pct < 100) {
+			uint64_t max = (uint64_t) ALIOTH_BL_NITS_MAX << 16, min = (uint64_t) ALIOTH_BL_NITS_MIN << 16;
+			uint64_t t = MIN((uint64_t) asked_nits, max);
+			int64_t was = asked_nits;
+
+			if (t > min) {
+				uint64_t d = t - min, span = max - min;
+
+				/* (16.16: d < 2^25, pct * span < 2^32 -- the product fits) */
+				asked_nits = (int64_t) (min + d * (pct * span + (100 - pct) * d) / (100 * span));
+			} else {
+				asked_nits = (int64_t) t;
+			}
+			if (fLogged < 24) {
+				fLogged++;
+				hakios_tl("backlight: Apple's target %lld.%02lld nits -> %lld.%02lld (bl_auto_pct %u)\n", was >> 16,
+				    ((was & 0xffff) * 100) >> 16, asked_nits >> 16, ((asked_nits & 0xffff) * 100) >> 16, pct);
+			}
+		}
+		hakios_bl_auto_given = (uint32_t) MIN(((uint64_t) asked_nits * 100) >> 16, (uint64_t) UINT32_MAX);
+		/*
+		 * nits in 16.16 (CoreBrightness's _SetBLDriverNitsValue): the DBV is about linear in light, the panel's
+		 * 500 at the top (the calibration above); the panel is given that DBV (11-19: as it is, not by way of
+		 * iOS's level), and iOS's level, published, is its root where the levels are squared (dbvOf())
+		 */
+		uint64_t dbv = MIN((uint64_t) asked_nits * ALIOTH_BL_MAX / ((uint64_t) ALIOTH_BL_NITS_MAX << 16), (uint64_t) ALIOTH_BL_MAX);
+		uint64_t root = 0;
+
+		to_dbv = dbv == 0 ? 1 : (uint32_t) dbv;
+		if (fCurve) {
+			for (uint64_t bit = 1ULL << 22; bit != 0; bit >>= 1) {
+				if ((root + bit) * (root + bit) <= dbv * ALIOTH_BL_MAX) {
+					root += bit;
+				}
+			}
+			dbv = root;
+		}
+		to = dbv == 0 ? 1 : (uint32_t) MIN(dbv, (uint64_t) ALIOTH_BL_MAX);
+	} else if (b != NULL) {
+		int32_t v = (int32_t) b->unsigned32BitValue();
+
+		if (v < 0) {
+			return kIOReturnSuccess;        /* ("brightness -1": no level asked for) */
+		}
+		/* (the slider's bottom is the dimmest light, not none: 0 is for the display going off) */
+		to = v < 1 ? 1 : MIN((uint32_t) v, (uint32_t) ALIOTH_BL_MAX);
+		to_dbv = dbvOf(to);
+	} else {
+		return kIOReturnSuccess;
+	}
+	uint64_t ms = f != NULL ? ((uint64_t) f->unsigned32BitValue() * 1000) >> 16 : 0, period, now = mach_absolute_time();
+	uint32_t dim_ms = hakios_bl_dim_ms;
+
+	ms = MIN(ms, (uint64_t) ALIOTH_BL_FADE_MAX_MS);
+	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fState);
+	uint32_t cur = fTargetDbv;
+
+	if (fFadePeriod != 0 && now - fFadeStart < fFadePeriod) {
+		/* (a fade under way: the new one starts where the panel is now; bl_fade is about 200 multiplications) */
+		cur = bl_fade(fFadeFromDbv, fTargetDbv, now - fFadeStart, fFadePeriod);
+	}
+	/* (11-19) a fade that dims: at most kern.hakios.bl_dim_ms (munch_dsi.c says why); brightening as asked */
+	if (to_dbv < cur && dim_ms != 0) {
+		ms = MIN(ms, (uint64_t) dim_ms);
+	}
+	nanoseconds_to_absolutetime(ms * NSEC_PER_MSEC, &period);
+	fFadeFromDbv = cur;
+	fTarget = to;
+	fTargetDbv = to_dbv;
+	fFadeStart = now;
+	fFadePeriod = period;
+	if (to != 0 && fDisplayOn) {
+		fLastLitDbv = to_dbv;
+	}
+	IOSimpleLockUnlockEnableInterrupt(fState, is);
+	publish(to);
+	fTimer->setTimeoutUS(1);
 	return kIOReturnSuccess;
 }
 
 /*
- * Boot-arg fb_backlight=1: publish the brightness service. On munch, the
- * backboardd injection must check in the EDR server for this configuration.
+ * (11-18) bl_auto_pct changed (munch_dsi.c's sysctl): CoreBrightness's last target again, through the same road, so a
+ * new share shows at once rather than at the next ramp -- which, in a room whose light does not change, may not come
+ * for minutes, and tuning by eye needs the answer now. Only when the panel's level last came from that road: after
+ * the slider ("brightness"), the slider's level stays. A one-second fade.
  */
-static TUNABLE(uint32_t, gBacklight, "fb_backlight", 0);
+extern "C" void
+hakios_bl_auto_reapply(void)
+{
+	AppleARMBacklight * bl = gBacklight;
+	int64_t nits = gLastAutoNits;
+
+	if (bl == NULL || nits <= 0) {
+		return;
+	}
+	OSDictionary * d = OSDictionary::withCapacity(2);
+	OSNumber * n = OSNumber::withNumber((unsigned long long) (uint32_t) nits, 32);
+	OSNumber * f = OSNumber::withNumber((unsigned long long) (1u << 16), 32);
+
+	if (d != NULL && n != NULL && f != NULL) {
+		d->setObject("brightness-nits", n);
+		d->setObject("FadePeriod", f);
+		bl->setProperties(d);
+	}
+	OSSafeReleaseNULL(n);
+	OSSafeReleaseNULL(f);
+	OSSafeReleaseNULL(d);
+}
+
+void
+AppleARMBacklight::displayPower(bool on)
+{
+	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fState);
+	bool changed = fDisplayOn != on;
+
+	if (changed) {
+		fDisplayOn = on;
+		fPowerEdge = true;
+	}
+	IOSimpleLockUnlockEnableInterrupt(fState, is);
+	if (changed) {
+		fTimer->setTimeoutUS(1);
+	}
+}
 
 static void
 publishBacklight(IOService * provider)
 {
-	HakiosBacklight * backlight;
+	uint32_t on = 0, initial = ALIOTH_BL_INIT, curve = 2;
 
-	if (gBacklight == 0) {
+	PE_parse_boot_argn("fb_backlight", &on, sizeof(on));
+	PE_parse_boot_argn("panel_level", &initial, sizeof(initial));
+	PE_parse_boot_argn("panel_bl_curve", &curve, sizeof(curve));
+	if (!on || hakios_munch_panel_queue_brightness == NULL || gBacklight != NULL) {
 		return;
 	}
-	backlight = OSTypeAlloc(HakiosBacklight);
-	if (backlight != NULL && backlight->init() && backlight->attach(provider)) {
-		backlight->setName("backlight");
-		backlight->setProperty("backlight-control", kOSBooleanTrue);
-		backlight->publish(BACKLIGHT_MILLINITS_MOST);
-		lck_mtx_lock(&gBacklightLock);
-		OSSafeReleaseNULL(gBacklightService);
-		backlight->retain();
-		gBacklightService = backlight;
-		gLastAutoFixedNits = gBacklightAutoTarget = gBacklightAutoGiven = 0;
-		lck_mtx_unlock(&gBacklightLock);
-		backlight->registerService();
-		IOLog("MiniIOMobileFramebuffer: a backlight service for iOS's brightness (%u to %u nits)\n",
-		    BACKLIGHT_MILLINITS_LEAST / 1000, BACKLIGHT_MILLINITS_MOST / 1000);
+	AppleARMBacklight * bl = OSTypeAlloc(AppleARMBacklight);
+
+	if (bl == NULL || !bl->init() || !bl->attach(provider)) {
+		OSSafeReleaseNULL(bl);
+		return;
 	}
-	OSSafeReleaseNULL(backlight);
+	bl->fCurve = curve != 1;
+	if (!bl->startBacklight(MIN(MAX(initial, 1u), (uint32_t) ALIOTH_BL_MAX))) {
+		hakios_tl("backlight: not set up\n");
+		bl->detach(provider);
+		bl->release();
+		return;
+	}
+	gBacklight = bl;                /* (keeps the reference) */
+}
+
+/* With fLock held across the DDR, panel and framebuffer power edge. */
+int
+IOMobileFramebuffer::backlightDisplayPower(bool on, bool panelSleep, bool coordinated)
+{
+	bool panelAwake = !__atomic_load_n(&gDisplayDark, __ATOMIC_ACQUIRE);
+	int error = -1;
+	static uint32_t logged;
+
+	if (logged++ < 16) {
+		hakios_tl("backlight: the framebuffer's power change: %s\n", on ? "on" : "off");
+	}
+	if (on && coordinated) {
+		if (!hakios_screen_power(true)) {
+			return EIO;
+		}
+		hakios_gpu_screen(true);
+	}
+	if (!on) {
+		if (gBacklight != NULL) {
+			gBacklight->displayPower(false);
+		}
+		power(false, !coordinated);
+	}
+	if (panelSleep) {
+		if (coordinated) {
+			error = hakios_munch_panel_power_coordinated(on, &panelAwake);
+		} else if (hakios_munch_panel_power != NULL) {
+			error = hakios_munch_panel_power(on);
+		}
+	}
+	if (coordinated) {
+		/* A failed edge can leave the panel blanked with the active DDR vote. */
+		const bool lit = error <= 0 ? on : panelAwake;
+		if (lit) {
+			power(true, false);
+		} else {
+			if (on) {
+				power(false, false);
+			}
+			hakios_screen_power(false);
+			hakios_gpu_screen(false);
+		}
+	} else if ((on && error <= 0) || (!on && error > 0)) {
+		power(true);
+	}
+	if (gBacklight != NULL && !__atomic_load_n(&gDisplayDark, __ATOMIC_ACQUIRE)) {
+		gBacklight->displayPower(true);
+	}
+	return error;
 }
 
 /*
@@ -4685,7 +4957,7 @@ MiniIOMobileFramebufferStart(IOService * provider)
 	if (fb->start(provider)) {
 		publishDisplayNode();
 		publishAccelerator(provider);
-		publishBacklight(provider);
+		publishBacklight(fb);
 	} else {
 		fb->detach(provider);
 	}
