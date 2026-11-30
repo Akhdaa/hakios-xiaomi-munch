@@ -101,7 +101,7 @@ yours:
 |---|---|
 | Model | POCO F4, `22021211RG` (Global), `hwc=GLOBAL` |
 | Memory, storage | 8 GB RAM, 256 GB UFS |
-| Android on it | HyperOS `OS4.0.24.0`, a port by `@Jnt100` (the build of 2026-02-11; not Xiaomi's own build for munch) |
+| Android on it | HyperOS 4, the Ki project's port (ID) by `@lukzy_kyy` (not Xiaomi's own build for munch) |
 | Modem firmware | `2.5.1.c1-14.1-0324_0657_6488b87c` (Android's baseband version) |
 | `reserved-memory` | as in [`prebuilt/device-tree.dtb`](devices/munch/prebuilt/device-tree.dtb): `removed_region@80b00000` (0x5300000 long), then `pil_gpu_region@8681a000`, `pil_slpi_region@88c00000`, `pil_adsp_region@8bb00000`, `cont_splash_region@9c000000` among the others |
 
