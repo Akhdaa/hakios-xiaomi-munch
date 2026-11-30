@@ -1210,6 +1210,7 @@ static vm_offset_t smmu_context_maps[256];
 static uint64_t frames_bytes;
 static uint32_t smmu_match[IFE_MATCHES] = { ~0u, ~0u, ~0u, ~0u }, smmu_old_smr[IFE_MATCHES], smmu_old_s2cr[IFE_MATCHES];
 static uint32_t smmu_matches, smmu_set, smmu_context_n, smmu_pages_size, smmu_pages, page_table_pages;
+static uint32_t smmu_taken;      /* bit i: match register smmu_match[i] has our stream (the hypervisor does not take all four) */
 static bool smmu_on;
 
 /* Taken at the thread's start, while the memory is still in large pieces. */
@@ -1268,6 +1269,7 @@ smmu_find(void)
 		return false;
 	}
 	smmu_matches = 0;
+	smmu_taken = 0;
 	for (uint32_t n = 0; n < (idr0 & 0xff) && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = rd(smmu + SMMU_SMR(n)), s2cr = rd(smmu + SMMU_S2CR(n));
 
@@ -1400,6 +1402,8 @@ smmu_up(void)
 				wr(smmu + SMMU_SMR(smmu_match[i]), smmu_old_smr[i]);
 				wr(smmu + SMMU_S2CR(smmu_match[i]), smmu_old_s2cr[i]);
 				ok = i != 0;
+			} else {
+				smmu_taken |= 1u << i;
 			}
 		}
 	} else {
@@ -1438,10 +1442,22 @@ smmu_down(void)
 	if (!leaving) {
 		lck_mtx_lock(&hakios_smmu_lock);
 	}
+	/*
+	 * Only the match registers that are ours. One that the hypervisor did not take was given back at once (smmu_up()) and is
+	 * free to anyone from then on: the sound takes the first free one, and written here it would lose its stream.
+	 */
 	for (unsigned i = 0; i < smmu_set; i++) {
+		if (!(smmu_taken >> i & 1)) {
+			if (rd(smmu + SMMU_SMR(smmu_match[i])) >> 31) {
+				say("munch-cam: SMMU match register %u is somebody else's now (%#x): left alone\n", smmu_match[i],
+				    rd(smmu + SMMU_SMR(smmu_match[i])));
+			}
+			continue;
+		}
 		wr(smmu + SMMU_SMR(smmu_match[i]), smmu_old_smr[i]);
 		wr(smmu + SMMU_S2CR(smmu_match[i]), smmu_old_s2cr[i]);
 	}
+	smmu_taken = 0;
 	if (smmu_on) {
 		wr(smmu_context + SMMU_CB_SCTLR, 0);
 		wr(smmu_context + SMMU_CB_TLBIASID, smmu_context_n);
