@@ -1225,7 +1225,7 @@ std::vector<DamageVerdict> runDamage(const DamageCase& c, hakios_metal_program* 
     hakios_metal_close(d);
     return out;
 }
-// tri_flat linked for BGRA8Unorm, nullptr without the compiler (or its bitcode)
+// tri_flat compiled for the A650 and linked for BGRA8Unorm, nullptr without the compiler (or its bitcode)
 hakios_metal_program* damageProgram() {
     if (!hakios_metal_has_compiler()) return nullptr;
     auto read = [](const char* path) {
@@ -1239,7 +1239,11 @@ hakios_metal_program* damageProgram() {
     };
     std::vector<uint8_t> vs = read("out/host/kernels/tri_flat_vs.bc"), fs = read("out/host/kernels/tri_flat_fs.bc");
     if (vs.empty() || fs.empty()) return nullptr;
-    return hakios_metal_program_new_bitcode(vs.data(), vs.size(), fs.data(), fs.size(), kBGRA8Unorm);
+    hakios_metal_device* d = hakios_metal_open_fake_chip(kA650);
+    hakios_metal_program* p = hakios_metal_program_new_bitcode_on_device(d, vs.data(), vs.size(), nullptr, 0,
+                                                                        fs.data(), fs.size(), nullptr, 0, kBGRA8Unorm);
+    hakios_metal_close(d);
+    return p;
 }
 DamageOp clearDamage(unsigned t) {
     DamageOp o;
@@ -1411,15 +1415,15 @@ uint64_t combineStreams(const std::vector<uint64_t>& s) {
     }
     return h;
 }
-// the rounds' stream hashes observed on the code before the fix
+// the rounds' stream hashes, with A650 sysmem encoding in the draw cases
 const std::vector<uint64_t> kWholeDamageStreams = {
     0x0c8d24d107069f50ull, 0xf5a3d423c664ab77ull, 0x3605b3e7ecf62427ull, 0x2c4f8270e973230dull, 0x0f1ba9e7fa118ea2ull,
     0x6955f2bb8ea8e003ull, 0x93d564455a37a5daull, 0x7366fbedd963cc1full, 0x01a786051aa856c3ull, 0x03ac46feafa5762aull,
     0x02a6954f1691e024ull, 0x2b8f23752aef0690ull, 0xbf36c890c6c7c405ull, 0xabdac13ec932cb06ull,
 };
 const std::vector<uint64_t> kWholeDamageStreamsWithDraws = {
-    0x9e075d5166ff0b44ull, 0x72eb79fd550afb4aull, 0x94b117a249af0416ull, 0x502d511941365b20ull, 0xa3562a1f99bfd1a8ull,
-    0xebd2886d1ca17963ull, 0x6036d794b6f2c147ull, 0x5679d14a97451788ull, 0x79ace34b0e117e64ull, 0xc19c9b56bd2ecbe2ull,
+    0x9c0e4ea5577416cfull, 0xe4197ad3fbbe2508ull, 0x5a9bfdc9b02847dfull, 0x621cc831c09d5055ull, 0xcfea78f9045663dbull,
+    0x909e185d0f60d531ull, 0x313207134d2837ddull, 0x8007aafcaa00be5full, 0x068394d8ce4410cbull, 0x2894dbe3aedac9d9ull,
 };
 }  // namespace
 
@@ -1460,7 +1464,7 @@ TEST(surface_target_damage_property_2_whole_damage_stream_word_for_word) {
             if (size_t(round) < golden.size() && golden[size_t(round)] != h) {
                 streamWrong++;
                 if (printed++ < 5)
-                    std::fprintf(stderr, "  counterexample (round %d%s): command stream 0x%016llx, observed before the fix 0x%016llx\n", round,
+                    std::fprintf(stderr, "  counterexample (round %d%s): command stream 0x%016llx, expected 0x%016llx\n", round,
                                  withDraws ? ", with draws" : "", (unsigned long long)h, (unsigned long long)golden[size_t(round)]);
             }
         }
@@ -1575,8 +1579,8 @@ const std::vector<uint64_t> kDamageOffStreams = {
     0x900205034bf24d46ull, 0x5ba6dbe81ee9cab2ull, 0x51c92376832bfae8ull, 0xb9a4ad765a616d00ull,
 };
 const std::vector<uint64_t> kDamageOffStreamsWithDraws = {
-    0x64670adad3596980ull, 0x70f2b722987a50afull, 0x466705c80de35688ull, 0xce0e8d7320bcd6c1ull,
-    0xedee9fe88befa26full, 0xcb9dcac93f276b1full, 0x962a45f0fdf3ca3eull, 0xede629c34dfbb037ull,
+    0x80be696717104035ull, 0x05b39a14e4ca1c42ull, 0x52ed6855786b4b98ull, 0x7c842c9cdb79741full, 0xe8a892a1c647e93aull,
+    0xe21cf2a55e71e7feull, 0x7d69876dcbaf03cbull, 0x12f64b209f25dd38ull,
 };
 }  // namespace
 
@@ -1615,7 +1619,7 @@ TEST(surface_target_damage_off_whole_copy_stream_word_for_word) {
             if (size_t(round) < golden.size() && golden[size_t(round)] != h) {
                 streamWrong++;
                 if (printed++ < 5)
-                    std::fprintf(stderr, "  counterexample (round %d%s): command stream 0x%016llx, observed before the fix 0x%016llx\n", round,
+                    std::fprintf(stderr, "  counterexample (round %d%s): command stream 0x%016llx, expected 0x%016llx\n", round,
                                  withDraws ? ", with draws" : "", (unsigned long long)h, (unsigned long long)golden[size_t(round)]);
             }
         }

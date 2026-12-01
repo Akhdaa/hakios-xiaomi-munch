@@ -29,20 +29,82 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 static Class gBase;                     /* Metal's private _MTLDevice */
 static unsigned int gPort;              /* the IOAcceleratorES service this device was made for */
 static id gDevice;                      /* the device, once made: there is one */
 
+#if TARGET_OS_IPHONE
+static BOOL
+consoleLogAllowed(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static uint64_t window;
+	static unsigned lines;
+	BOOL allowed;
+
+	pthread_mutex_lock(&lock);
+	const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	if (now - window >= 1000000000ULL) {
+		window = now;
+		lines = 0;
+	}
+	allowed = lines < 24;
+	if (allowed) {
+		lines++;
+	}
+	pthread_mutex_unlock(&lock);
+	return allowed;
+}
+#endif
+
+/* Call sites that already limit their diagnostics can reserve their first report. */
 static void
-say(NSString * text)
+sayToLog(NSString *text, __unused BOOL rateLimit)
 {
 	NSLog(@"HakiosMetal: %@", text);
+#if TARGET_OS_IPHONE
+	if (rateLimit && !consoleLogAllowed()) {
+		return;
+	}
+
+	/* The kernel mirrors /dev/console output into the loader's fetched log. */
+	const char *name = getprogname();
+	const char *message = [text UTF8String];
+	char line[512];
+	int n = snprintf(line, sizeof(line), "HakiosMetal[%s %d]: %s",
+	    name != NULL ? name : "unknown", getpid(), message != NULL ? message : "");
+	if (n < 0) {
+		return;
+	}
+	size_t length = strnlen(line, sizeof(line) - 1);
+	for (size_t i = 0; i < length; i++) {
+		if (line[i] == '\r' || line[i] == '\n') {
+			line[i] = ' ';
+		}
+	}
+	line[length++] = '\n';
+
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	if (fd >= 0) {
+		(void)write(fd, line, length);
+		close(fd);
+	}
+#endif
+}
+
+static void
+say(NSString *text)
+{
+	sayToLog(text, YES);
 }
 
 /* -initWithAcceleratorPort: the fifth step of how Metal finds a device. */

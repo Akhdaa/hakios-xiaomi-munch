@@ -175,6 +175,7 @@ struct HmSurfaceTargets {
 
 struct hakios_metal_device {
     std::shared_ptr<Gpu> gpu;
+    uint32_t chipId = 0;
     std::shared_ptr<HmSurfaceTargets> targets = std::make_shared<HmSurfaceTargets>();
     std::shared_ptr<CommandQueue> fillQueue;   // the device's own queue for the targets' first fill (destroyed before gpu)
 };
@@ -192,10 +193,12 @@ struct hakios_metal_queue {
     std::shared_ptr<CommandQueue> queue;
     std::shared_ptr<Deferrer> deferrer;   // hakios_metal_queue_set_deferred's; destroyed first (its thread drains)
     std::shared_ptr<HmSurfaceTargets> targets;   // its device's
+    bool a650 = false;
     ~hakios_metal_queue() { deferrer.reset(); }
 };
 struct hakios_metal_cb {
     std::shared_ptr<CommandBuffer> cb;
+    bool a650 = false;
     // hakios_metal_cb_set_vertex_textures's tables, sticky as an encoder's state is: the texture objects held so that
     // what a later draw names is alive, the samplers copied (their four words are all a draw takes)
     std::vector<std::shared_ptr<Texture>> vsTextures;
@@ -315,13 +318,17 @@ void hakios_metal_buffer_counts(unsigned* made, unsigned* reused, unsigned long 
 
 const char* hakios_metal_error(void) { return lastError.c_str(); }
 
-// Tiles, GMEM offsets and the shader compiler are built for one chip (a6xx.hpp). A kernel that does not say (0) is taken at its
-// word that it is that one: only a chip it names as another is refused, so that the window server stays on OpenGL ES there.
-bool hakios_metal_chip_known(uint32_t chip) { return chip == 0 || chip == a6xx::kChipId; }
+// A kernel that does not report a chip ID keeps the Redwood defaults.
+bool hakios_metal_chip_known(uint32_t chip) { return chip == 0 || chip == a6xx::kChipId || chip == a6xx::kA650ChipId; }
+
+static uint32_t compilerChip(const hakios_metal_device* d) {
+    return d == nullptr || d->chipId == 0 ? a6xx::kChipId : d->chipId;
+}
 
 static hakios_metal_device* deviceOn(std::unique_ptr<Transport> t) {
     auto* d = new hakios_metal_device;
     d->gpu = std::make_shared<Gpu>(std::move(t));
+    d->chipId = d->gpu->chipId();
     return d;
 }
 
@@ -335,11 +342,14 @@ static hakios_metal_device* openDevice(bool a650BlitProbe) {
         return nullptr;
     }
     hakios_metal_device* d = deviceOn(std::move(t));
-    const uint32_t chipId = d->gpu->chipId();
+    const uint32_t chipId = d->chipId;
     if (a650BlitProbe ? chipId != a6xx::kA650ChipId : !hakios_metal_chip_known(chipId)) {
         char text[160];
-        snprintf(text, sizeof(text), "the GPU's chip ID is %#x, expected %#x",
-                 chipId, a650BlitProbe ? a6xx::kA650ChipId : a6xx::kChipId);
+        if (a650BlitProbe) {
+            snprintf(text, sizeof(text), "the GPU's chip ID is %#x, expected %#x", chipId, a6xx::kA650ChipId);
+        } else {
+            snprintf(text, sizeof(text), "the GPU's chip ID is %#x, expected %#x or %#x", chipId, a6xx::kChipId, a6xx::kA650ChipId);
+        }
         failed(text);
         delete d;
         return nullptr;
@@ -457,7 +467,7 @@ int hakios_metal_fake_add_surface_planes(hakios_metal_device* d, unsigned id, un
 
 void hakios_metal_close(hakios_metal_device* d) { delete d; }
 
-uint64_t hakios_metal_gpu_id(hakios_metal_device* d) { return d->gpu->chipId(); }
+uint64_t hakios_metal_gpu_id(hakios_metal_device* d) { return d->chipId; }
 
 int hakios_metal_has_compiler(void) { return hasCompiler() ? 1 : 0; }
 
@@ -494,8 +504,13 @@ hakios_metal_kernel* hakios_metal_kernel_compile_bitcode(const void* bitcode, si
 }
 
 hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_constants(const void* bitcode, size_t size, const hakios_metal_constant* constants, unsigned count) {
+    return hakios_metal_kernel_compile_bitcode_on_device(nullptr, bitcode, size, constants, count);
+}
+
+hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_on_device(hakios_metal_device* d, const void* bitcode, size_t size,
+                                                                  const hakios_metal_constant* constants, unsigned count) {
     std::string why;
-    std::unique_ptr<CompiledKernel> k = compileAir(bitcode, size, &why, constantsOf(constants, count));
+    std::unique_ptr<CompiledKernel> k = compileAirForChip(bitcode, size, compilerChip(d), &why, constantsOf(constants, count));
     if (k == nullptr) {
         failed(why);
         return nullptr;
@@ -506,6 +521,10 @@ hakios_metal_kernel* hakios_metal_kernel_compile_bitcode_constants(const void* b
 }
 
 hakios_metal_kernel* hakios_metal_kernel_compile(hakios_metal_library* l, const char* function) {
+    return hakios_metal_kernel_compile_on_device(nullptr, l, function);
+}
+
+hakios_metal_kernel* hakios_metal_kernel_compile_on_device(hakios_metal_device* d, hakios_metal_library* l, const char* function) {
     const MetalFunction* f = l->lib.find(function != nullptr ? function : "");
     const uint8_t* bytes = nullptr;
     uint64_t length = 0;
@@ -517,7 +536,7 @@ hakios_metal_kernel* hakios_metal_kernel_compile(hakios_metal_library* l, const 
         failed(std::string(function) + " is not a kernel (TYPE " + std::to_string(f->type) + "); only those run here yet");
         return nullptr;
     }
-    return hakios_metal_kernel_compile_bitcode(bytes, size_t(length));
+    return hakios_metal_kernel_compile_bitcode_on_device(d, bytes, size_t(length), nullptr, 0);
 }
 
 void hakios_metal_kernel_free(hakios_metal_kernel* k) { delete k; }
@@ -834,7 +853,7 @@ hakios_metal_texture* hakios_metal_texture_new_iosurface_target(hakios_metal_dev
     if (targeted != nullptr) *targeted = 0;
     hakios_metal_texture* s = textureOverSurface(d, surfaceId, 0, pixelFormat, width, height, usage, nullptr);
     if (s == nullptr) return nullptr;
-    const uint64_t chip = d->gpu->chipId();
+    const uint32_t chip = d->chipId;
     if (chip != a6xx::kA650ChipId || blitOn == 0) return s;   // (nothing more is asked of the kernel off the A650 or with metal_blit=0)
     SurfaceInfo info;
     std::string why;
@@ -1145,6 +1164,7 @@ hakios_metal_queue* hakios_metal_queue_new(hakios_metal_device* d) {
     auto* r = new hakios_metal_queue;
     r->queue = std::move(q);
     r->targets = d->targets;
+    r->a650 = d->chipId == a6xx::kA650ChipId;
     return r;
 }
 
@@ -1168,6 +1188,7 @@ hakios_metal_cb* hakios_metal_cb_new(hakios_metal_queue* q) {
     r->cb = q->queue->commandBuffer();
     r->deferrer = q->deferrer;
     r->targets = q->targets;
+    r->a650 = q->a650;
     return r;
 }
 
@@ -1531,8 +1552,10 @@ int hakios_metal_cb_dispatch2(hakios_metal_cb* cb, hakios_metal_kernel* k, const
                               hakios_metal_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
     const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
+    compute::Options options;
+    if (cb->a650) options.tail = false;
     return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
-                        [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
+                        [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b, nullptr, options); });
 }
 
 int hakios_metal_cb_dispatch_indirect(hakios_metal_cb* cb, hakios_metal_kernel* k, hakios_metal_buffer* args, uint64_t argsOffset, const unsigned threads[3],
@@ -1541,8 +1564,10 @@ int hakios_metal_cb_dispatch_indirect(hakios_metal_cb* cb, hakios_metal_kernel* 
                                       hakios_metal_sampler* const* samplers, unsigned samplerCount) {
     syncAll(cb);
     const uint32_t t[3] = {threads[0], threads[1], threads[2]};
+    compute::Options options;
+    if (cb->a650) options.tail = false;
     const int r = dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
-                               [&](const Bindings& b) { return cb->cb->dispatchIndirect(k->kernel->kernel, *args->buffer, argsOffset, t, b); });
+                               [&](const Bindings& b) { return cb->cb->dispatchIndirect(k->kernel->kernel, *args->buffer, argsOffset, t, b, nullptr, options); });
     if (r == 0) cb->cb->keep(args->buffer);   // the GPU reads the counts out of it as it runs
     return r;
 }
@@ -1594,14 +1619,22 @@ hakios_metal_program* hakios_metal_program_new_bitcode(const void* vsBitcode, si
     return hakios_metal_program_new_bitcode_constants(vsBitcode, vsSize, nullptr, 0, fsBitcode, fsSize, nullptr, 0, colorPixelFormat);
 }
 
-static hakios_metal_program* newBitcodeProgram(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
+static hakios_metal_program* newBitcodeProgram(uint32_t chipId, const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
                                                const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
                                                unsigned colorPixelFormat, const KnownBuffer* known);
 
 hakios_metal_program* hakios_metal_program_new_bitcode_constants(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
                                                                  const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
                                                                  unsigned colorPixelFormat) {
-    return newBitcodeProgram(vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, nullptr);
+    return hakios_metal_program_new_bitcode_on_device(nullptr, vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount,
+                                                      colorPixelFormat);
+}
+
+hakios_metal_program* hakios_metal_program_new_bitcode_on_device(hakios_metal_device* d, const void* vsBitcode, size_t vsSize,
+                                                                 const hakios_metal_constant* vsConstants, unsigned vsCount,
+                                                                 const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants,
+                                                                 unsigned fsCount, unsigned colorPixelFormat) {
+    return newBitcodeProgram(compilerChip(d), vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, nullptr);
 }
 
 // metal-ca-uber-variants D2 (a): the fragment stage compiled for the LENGTH BYTES of its constant buffer at BINDING from
@@ -1610,6 +1643,15 @@ hakios_metal_program* hakios_metal_program_new_bitcode_constants(const void* vsB
 hakios_metal_program* hakios_metal_program_new_bitcode_known(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
                                                              const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
                                                              unsigned colorPixelFormat, unsigned binding, const void* bytes, size_t length) {
+    return hakios_metal_program_new_bitcode_known_on_device(nullptr, vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount,
+                                                            colorPixelFormat, binding, bytes, length);
+}
+
+hakios_metal_program* hakios_metal_program_new_bitcode_known_on_device(hakios_metal_device* d, const void* vsBitcode, size_t vsSize,
+                                                                       const hakios_metal_constant* vsConstants, unsigned vsCount,
+                                                                       const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants,
+                                                                       unsigned fsCount, unsigned colorPixelFormat, unsigned binding,
+                                                                       const void* bytes, size_t length) {
     if (fsBitcode == nullptr || fsSize == 0 || bytes == nullptr || length == 0) {
         failed("a pipeline for a known buffer needs the fragment function's bitcode and the buffer's bytes");
         return nullptr;
@@ -1617,14 +1659,14 @@ hakios_metal_program* hakios_metal_program_new_bitcode_known(const void* vsBitco
     KnownBuffer known;
     known.binding = binding;
     known.bytes.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + length);
-    return newBitcodeProgram(vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, &known);
+    return newBitcodeProgram(compilerChip(d), vsBitcode, vsSize, vsConstants, vsCount, fsBitcode, fsSize, fsConstants, fsCount, colorPixelFormat, &known);
 }
 
-static hakios_metal_program* newBitcodeProgram(const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
+static hakios_metal_program* newBitcodeProgram(uint32_t chipId, const void* vsBitcode, size_t vsSize, const hakios_metal_constant* vsConstants, unsigned vsCount,
                                                const void* fsBitcode, size_t fsSize, const hakios_metal_constant* fsConstants, unsigned fsCount,
                                                unsigned colorPixelFormat, const KnownBuffer* known) {
     std::string why;
-    std::unique_ptr<CompiledStage> vs = compileStage(vsBitcode, vsSize, &why, constantsOf(vsConstants, vsCount));
+    std::unique_ptr<CompiledStage> vs = compileStageForChip(vsBitcode, vsSize, chipId, &why, constantsOf(vsConstants, vsCount));
     noteStage(0, vs.get(), vsBitcode, vsSize, vsConstants, vsCount, 0, nullptr);
     if (vs == nullptr) {
         failed(why);
@@ -1639,7 +1681,8 @@ static hakios_metal_program* newBitcodeProgram(const void* vsBitcode, size_t vsS
         fsCount = 0;
     }
     // the FS's device buffers past the VS's in the one IBO table the two share
-    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), vs->stage.k.numSsbos, known);
+    std::unique_ptr<CompiledStage> fs = compileStageForChip(fsBitcode, fsSize, chipId, &why, constantsOf(fsConstants, fsCount),
+                                                           vs->stage.k.numSsbos, known);
     noteStage(1, fs.get(), fsBitcode, fsSize, fsConstants, fsCount, vs->stage.k.numSsbos, known);
     if (fs == nullptr) {
         failed(why);
@@ -1682,7 +1725,8 @@ hakios_metal_program* hakios_metal_program_specialize_part(hakios_metal_program*
     known.bytes.assign(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + length);
     if (fold != nullptr) known.fold.assign(fold, fold + length);
     const Program& was = base->program->program;
-    std::unique_ptr<CompiledStage> fs = compileStage(fsBitcode, fsSize, &why, constantsOf(fsConstants, fsCount), was.fsIboBase, &known);
+    std::unique_ptr<CompiledStage> fs = compileStageForChip(fsBitcode, fsSize, base->program->vs->chipId, &why, constantsOf(fsConstants, fsCount),
+                                                           was.fsIboBase, &known);
     noteStage(1, fs.get(), fsBitcode, fsSize, fsConstants, fsCount, was.fsIboBase, &known);
     if (fs == nullptr) {
         failed(why);
@@ -1744,13 +1788,19 @@ static bool functionBitcode(hakios_metal_library* l, const char* function, Metal
 
 hakios_metal_program* hakios_metal_program_new(hakios_metal_library* vsLibrary, const char* vs, hakios_metal_library* fsLibrary, const char* fs,
                                                unsigned colorPixelFormat) {
+    return hakios_metal_program_new_on_device(nullptr, vsLibrary, vs, fsLibrary, fs, colorPixelFormat);
+}
+
+hakios_metal_program* hakios_metal_program_new_on_device(hakios_metal_device* d, hakios_metal_library* vsLibrary, const char* vs,
+                                                         hakios_metal_library* fsLibrary, const char* fs, unsigned colorPixelFormat) {
     const uint8_t* vsBytes = nullptr;
     const uint8_t* fsBytes = nullptr;
     uint64_t vsLength = 0, fsLength = 0;
     if (!functionBitcode(vsLibrary, vs, MetalFunction::kVertex, &vsBytes, &vsLength) || !functionBitcode(fsLibrary, fs, MetalFunction::kFragment, &fsBytes, &fsLength)) {
         return nullptr;
     }
-    return hakios_metal_program_new_bitcode(vsBytes, size_t(vsLength), fsBytes, size_t(fsLength), colorPixelFormat);
+    return hakios_metal_program_new_bitcode_on_device(d, vsBytes, size_t(vsLength), nullptr, 0, fsBytes, size_t(fsLength), nullptr, 0,
+                                                      colorPixelFormat);
 }
 
 void hakios_metal_program_free(hakios_metal_program* p) { delete p; }
@@ -1986,7 +2036,12 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
             d.visibilityReset = pass->visibility_reset != 0;
         }
     }
-    if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb)) {
+    render::Options options;
+    if (cb->a650) {
+        options.a650Sysmem = true;
+        options.gmem = false;
+    }
+    if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb, options)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }

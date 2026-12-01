@@ -140,6 +140,11 @@ typedef struct hakios_metal_constant {
 } hakios_metal_constant;
 hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_constants(const void *bitcode, size_t size,
     const hakios_metal_constant *constants, unsigned count);
+/* The _on_device compile calls use DEVICE's chip. A NULL device or an unreported chip ID uses the Redwood defaults,
+ * as do the compile calls without a device argument. */
+hakios_metal_kernel *hakios_metal_kernel_compile_on_device(hakios_metal_device *device, hakios_metal_library *library, const char *function);
+hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_on_device(hakios_metal_device *device, const void *bitcode, size_t size,
+    const hakios_metal_constant *constants, unsigned count);
 void hakios_metal_kernel_free(hakios_metal_kernel *kernel);
 const char *hakios_metal_kernel_name(hakios_metal_kernel *kernel);
 /* the argument buffer at [[buffer(SET)]] of the function in BITCODE, as MTLFunction's -newArgumentEncoderWithBufferIndex:
@@ -354,6 +359,16 @@ hakios_metal_program *hakios_metal_program_new_bitcode_constants(const void *vs_
  * (compileStage's KnownBuffer), with no general program compiled first: draws must bind exactly these bytes there.
  * CoreAnimation's uber shader for one configuration (metal-ca-uber-variants D2 (a)). NULL with the reason. */
 hakios_metal_program *hakios_metal_program_new_bitcode_known(const void *vs_bitcode, size_t vs_size,
+    const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format, unsigned binding,
+    const void *bytes, size_t length);
+/* Compile the library functions or bitcode for DEVICE's chip, including any built-in or specialized stage. */
+hakios_metal_program *hakios_metal_program_new_on_device(hakios_metal_device *device, hakios_metal_library *vs_library, const char *vs,
+    hakios_metal_library *fs_library, const char *fs, unsigned color_pixel_format);
+hakios_metal_program *hakios_metal_program_new_bitcode_on_device(hakios_metal_device *device, const void *vs_bitcode, size_t vs_size,
+    const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format);
+hakios_metal_program *hakios_metal_program_new_bitcode_known_on_device(hakios_metal_device *device, const void *vs_bitcode, size_t vs_size,
     const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format, unsigned binding,
     const void *bytes, size_t length);
