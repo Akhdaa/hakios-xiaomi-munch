@@ -104,6 +104,21 @@ Two programs check the path before the window server is involved:
 | `TURNIP=1 RC_JOBS=rc.jobs.vktest` | `gpu=1` | `userland/src/vk_test.c`: Turnip once round | `Adreno 7c+ Gen 3`, Vulkan 1.3.305, a 4 MB `vkCmdFillBuffer` checked word by word, a submission and its fence wait 0.5 ms at best, 2.0 on average: PASS |
 | `TURNIP=1 M2V=1 RC_JOBS=rc.jobs.m2vtest` | `gpu=1` | `userland/src/m2v_test.m`: the Metal device, a blit, a clear, surfaces and own pages as textures | the device in 134 ms, a 4 MB blit fill and a 1080 x 2400 clear checked word by word and pixel by pixel, a full-screen clear committed and waited for in 1.08 ms: PASS |
 
+## App drivers on Munch
+
+The Munch preset selects Alioth with `metal_driver=alioth`. Build with
+`GL=1 REST=1 METAL=1 REDWOOD_METAL=1 userland/build.sh` to include both app drivers.
+They use the same Mesa 25.0.7 AIR dylib. The build stages the AIR dylib in the
+system image and the two app loaders and drivers in the root image.
+
+Choose `metal_driver=redwood` for the Redwood app driver on the Adreno 650.
+The Redwood loader targets the `SystemCheck` executable by default.
+`REDWOOD_METAL_EXECS` can list other executable basenames or use `*.app`.
+An explicit `INJECT` supplies the injection rows in full. Both drivers use
+`metal_apps` for a comma-separated bundle allow-list, with optional `-bundle.id`
+exclusions. Alioth registers in apps installed in a bundle container.
+Redwood also accepts apps under `/Applications`.
+
 ## Boot arguments
 
 Every argument is in [the catalogue](../boot-args.md), which is made from the source; this table says what the ones of Metal do.
@@ -113,6 +128,8 @@ Every argument is in [the catalogue](../boot-args.md), which is made from the so
 | `metal=N` | kernel, user space | `0` or omitted disables Metal. Munch defaults to `1`, which enables Alioth Metal for eligible installed apps. For `metal_driver=hakios`, a nonzero value enables the accelerator plug-in and keeps its existing level semantics. |
 | `metal_driver=alioth` or `metal_driver=hakios` | kernel, user space | Omit the selector or use `alioth` for app Metal. Use `hakios` for the accelerator-published `HakiosMetal.bundle`. With `METAL_PLUGIN=ca` the window server alone is shown the Hakios device (`metal_all=1`: every process). |
 | `metal_apps=LIST` | Alioth injector | Select installed apps by comma-separated bundle IDs. The default is `*` when no app list is present. |
+| `metal_driver=redwood` | app loaders | Selects the Redwood app driver (an image built with `REDWOOD_METAL=1`); the compositor stays on OpenGL ES. |
+| `metal_gmem_binning=0` | Redwood loader | Sets Gallium’s `nobin` flag if the app has no `FD_MESA_DEBUG` override. |
 | `ca_metallib=PATH` | `inject.c` | QuartzCore's library for the window server |
 | `metal_m2v=1` | plug-in | the window server's device is metal2vulkan's. Needs an image built with `M2V=1` |
 | `tu_debug=FLAGS` | plug-in | Turnip's `TU_DEBUG` in the window server (`sysmem`, `gmem`, `perf`, ...); with `metal_m2v=1` |

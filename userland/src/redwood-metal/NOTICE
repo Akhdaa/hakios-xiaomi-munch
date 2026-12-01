@@ -1,0 +1,6 @@
+Stage A ports metal_driver.m and rw_null.ll from oosexgang/hakios-xnu-kernel
+components/metal, revision 62e09f850f1f713192228cb9031da256033ede93.
+drawable.m and drawable.h come from the same revision's userland/userland/src.
+App registration uses xiongnemo/hakios-alioth's approach, as adapted by munch.
+The driver uses the same Mesa 25.0.7 libhakios.air.dylib and AIR sources as Alioth.
+Retained license texts are packaged alongside this notice.

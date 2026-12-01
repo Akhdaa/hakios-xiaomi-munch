@@ -84,6 +84,10 @@
 #                    That root.apfs is for a flash boot; a RAM boot wants one built without FLASHBOOT=1,
 #                    or launchd will fail to start those few when something asks for them.
 #
+#   REDWOOD_METAL=1  Build and package the Mesa-backed Redwood app driver alongside Alioth.
+#                    REDWOOD_METAL_EXECS selects executable names or bundle patterns (default: SystemCheck).
+#                    Use metal_driver=redwood and optionally metal_apps= to select bundle IDs.
+#
 #   PREBUILT=1       do not compile anything: take our programs from ../prebuilt/userland (this is also
 #                    what happens when the cross toolchain is not set up, see ../xnu-deps/setup.sh);
 #                    the images are then made of them and of the Darwin files alone (python3)
@@ -200,6 +204,17 @@ fi
 if [ "$GL" = 1 ] && [ -z "$INJECT_SET" ]; then
 	INJECT="$INJECT
 /redwood/lib/libhakios.appgl-inject.dylib *.app *.appex"
+fi
+if [ "${REDWOOD_METAL:-0}" = 1 ]; then
+	if [ -n "$PREBUILT" ]; then
+		echo "build.sh: REDWOOD_METAL=1 requires the iOS cross toolchain" >&2
+		exit 1
+	fi
+	if [ -z "$INJECT_SET" ]; then
+		INJECT="$INJECT
+/redwood/lib/libhakios.rw-app.dylib ${REDWOOD_METAL_EXECS-SystemCheck}"
+	fi
+	./build-redwood-metal.sh
 fi
 if [ -n "$PREBUILT" ]; then
 	echo "build.sh: not compiling, using the programs in prebuilt/userland"
@@ -657,6 +672,14 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		done
 		mkdir -p root/share/alioth-metal
 		cp ../tools/mesa/metal/LICENSE.* root/share/alioth-metal/
+	fi
+	if [ "${REDWOOD_METAL:-0}" = 1 ]; then
+		if [ "${METAL:-0}" != 1 ]; then
+			cp ../xnu-deps/build/mesa-metal/out/libhakios.air.dylib root/lib/
+		fi
+		cp obj/redwood-metal/libhakios.redwood-metal.dylib obj/redwood-metal/libhakios.rw-app.dylib root/lib/
+		mkdir -p root/share/redwood-metal
+		cp ../tools/mesa/metal/LICENSE.* src/redwood-metal/NOTICE root/share/redwood-metal/
 	fi
 	# a program is not started with a library that is not there: it would not start at all
 	echo "$INJECT" | while read -r library names; do

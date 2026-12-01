@@ -282,7 +282,7 @@ def markdown(found, config):
         "that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, "
         "`docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change "
         "with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS=\"name=value ...\"`, which checks "
-        "that each name is in this list. What the arguments of the two Metal paths do: "
+        "that each name is in this list. What the Metal arguments do: "
         "[Metal on the Adreno](reference/metal.md#boot-arguments).",
         "",
         "Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl kern.bootargs`).",
