@@ -28,6 +28,8 @@
 /* Project the active SDX55 subscription and Internet bearer into 20F66 CommCenter. */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -156,7 +158,9 @@ typedef void (*ContextMethod)(id self, SEL name, id context, Result result);
 /* The iOS 16.5 SDK does not ship the XPC headers. These are the same
  * libSystem entry points the legacy provider uses. */
 typedef void *MunchXPC;
-extern const char _xpc_type_dictionary, _xpc_type_bool;
+extern const char _xpc_type_dictionary, _xpc_type_bool, _xpc_type_uint64;
+extern uint64_t xpc_uint64_get_value(void *);
+extern void xpc_dictionary_set_uint64(void *, const char *, uint64_t);
 extern const void *xpc_get_type(MunchXPC);
 extern MunchXPC xpc_dictionary_create_reply(MunchXPC);
 extern const char *xpc_dictionary_get_string(MunchXPC, const char *);
@@ -175,9 +179,39 @@ static const char firmware_key[] = "kRadioModuleFirmwareVersion";
 static const char valid_key[] = "kRadioModuleValid";
 static const char firmware_reply_key[] = "com.hakios.munch.firmware-reply";
 
+static const char dual_reply_key[] = "com.hakios.munch.dual-reply";
+
+/* Trace the distinct legacy kRequest names CommCenter answers (names only). */
+static void trace_legacy_request(const char *name)
+{
+    static char seen[24][48];
+    static unsigned count;
+    static dispatch_once_t once;
+    static dispatch_queue_t queue;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("munch.cc.legacy-trace", NULL); });
+    NSString *copy = [NSString stringWithUTF8String:name];
+    dispatch_async(queue, ^{
+        const char *text = copy.UTF8String;
+        if (!text) return;
+        for (unsigned i = 0; i < count; i++) if (!strncmp(seen[i], text, sizeof(seen[0]) - 1)) return;
+        if (count >= sizeof(seen) / sizeof(seen[0])) return;
+        strlcpy(seen[count++], text, sizeof(seen[0]));
+        cc_log("Munch CC state: legacy request %.47s\n", text);
+    });
+}
+
 static MunchXPC track_firmware_reply(MunchXPC request)
 {
     MunchXPC reply = xpc_dictionary_create_reply(request);
+    const char *request_name = reply ? xpc_dictionary_get_string(request, "kRequest") : NULL;
+    if (request_name) {
+        trace_legacy_request(request_name);
+        /* Settings asks through _CTServerConnectionCopyDualSimCapability, not the
+         * CTXPCClientHandler selector. Mark the reply and fill it after the stock handler. */
+        if (!strcmp(request_name, "kSubscriberGetDualSimCapability")) {
+            xpc_dictionary_set_bool(reply, dual_reply_key, true);
+        }
+    }
     if (reply && xpc_dictionary_get_value(request, firmware_key)) {
         const char *name = xpc_dictionary_get_string(request, "kRequest");
         static unsigned seen;
@@ -237,14 +271,49 @@ static void supply_firmware_version(MunchXPC reply)
     }
 }
 
+static bool take_dual_marker(MunchXPC reply)
+{
+    if (!reply || xpc_get_type(reply) != &_xpc_type_dictionary ||
+        !xpc_dictionary_get_bool(reply, dual_reply_key)) return false;
+    xpc_dictionary_set_value(reply, dual_reply_key, NULL);
+    return true;
+}
+
+static BOOL read_cell(struct x55_sim_status *cell);
+
+/* 20F66 kCTServerConnectionDualSimCapability: 1 single SIM, 2 dual SIM (the legacy provider's
+ * hk_telephony.m answer). Report dual only while both X55 cards are ready. */
+static void supply_dual_capability(MunchXPC reply)
+{
+    struct x55_sim_status cell;
+    MunchXPC stock = xpc_dictionary_get_value(reply, "kSubscriberDualSimCapabilityKey");
+    uint64_t stock_value = stock && xpc_get_type(stock) == &_xpc_type_uint64 ? xpc_uint64_get_value(stock) : 99;
+    BOOL dual = read_cell(&cell) && munch_cc_slots(&cell, true).physical[1] == 2;
+    if (dual) xpc_dictionary_set_uint64(reply, "kSubscriberDualSimCapabilityKey", 2);
+    static unsigned traced;
+    if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 6) {
+        cc_log("Munch CC state: legacy dual SIM capability stock %llu reported %llu\n",
+            (unsigned long long)stock_value, (unsigned long long)(dual ? 2 : stock_value));
+    }
+}
+
 static void send_firmware_reply(MunchXPC peer, MunchXPC reply)
 {
     if (take_firmware_marker(reply)) supply_firmware_version(reply);
+    if (take_dual_marker(reply)) supply_dual_capability(reply);
     xpc_connection_send_message(peer, reply);
 }
 
 static void handoff_firmware_reply(MunchXPC reply, dispatch_queue_t queue, dispatch_block_t handler)
 {
+    if (take_dual_marker(reply)) {
+        id retained_dual = (__bridge id)reply;
+        xpc_dictionary_handoff_reply(reply, queue, ^{
+            handler();
+            supply_dual_capability((__bridge MunchXPC)retained_dual);
+        });
+        return;
+    }
     if (!take_firmware_marker(reply)) {
         xpc_dictionary_handoff_reply(reply, queue, handler);
         return;
@@ -594,6 +663,20 @@ static void report_bundle_value(id self, SEL name, id context, id keys, id type,
         NSString *joined = [keys isKindOfClass:NSArray.class] ? [keys componentsJoinedByString:@"/"] : @"?";
         cc_log("Munch CC state: bundle key %.80s from %s\n", joined.UTF8String, current_peer(who));
     }
+    /* No carrier bundle matches the X55 SIMs, so Settings hides the APN entry
+     * (Cellular Data Network). Allow editing whatever the bundle says. */
+    if (result && [keys isKindOfClass:NSArray.class] && [keys isEqualToArray:@[@"AllowEDGEEditing"]]) {
+        original_bundle_value(self, name, context, keys, type, ^(id value, NSError *error) {
+            BOOL stock = [value respondsToSelector:@selector(boolValue)] && [value boolValue];
+            static unsigned traced;
+            if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 4) {
+                cc_log("Munch CC state: AllowEDGEEditing stock %s error %ld, reported yes\n",
+                    value ? (stock ? "yes" : "no") : "unset", (long)error.code);
+            }
+            result(@YES, nil);
+        });
+        return;
+    }
     if (!result || ![keys isKindOfClass:NSArray.class] || ![keys isEqualToArray:@[@"CarrierName"]]) {
         original_bundle_value(self, name, context, keys, type, result);
         return;
@@ -639,6 +722,67 @@ static void report_dual_capability(id self, SEL name, Result result)
         }
         result(value, error);
     });
+}
+
+/* The dialer sends *#06# to CommCenter as a CallKit MMI action, and 20F66 CommCenter
+ * passes it to the baseband as a USSD string. The SDX55 does not answer it locally, so
+ * show the device identity from DMS here and fulfil the action. Never log the digits. */
+typedef SInt32 (*DisplayNotice)(CFTimeInterval timeout, CFOptionFlags flags, CFURLRef icon, CFURLRef sound,
+    CFURLRef localization, CFStringRef header, CFStringRef message, CFStringRef button);
+
+/* Show the DMS device identity for a *#06# action. Returns NO when the caller should run
+ * the stock action (another code, or no identity yet). */
+static BOOL show_device_identity(id action, BOOL start_call, NSString *code)
+{
+    BOOL identity = [code isKindOfClass:NSString.class] && [code isEqualToString:@"*#06#"];
+    static unsigned traced;
+    if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 12) {
+        cc_log("Munch CC state: %s action, %lu characters, device identity code %d\n",
+            start_call ? "start call" : "MMI code",
+            (unsigned long)([code isKindOfClass:NSString.class] ? code.length : 0), identity);
+    }
+    SEL finish = start_call ? @selector(fail) : @selector(fulfill);
+    if (!identity || ![action respondsToSelector:finish]) return NO;
+    char digits[15];
+    size_t length = sizeof(digits);
+    NSString *imei = nil;
+    if (!sysctlbyname("kern.hakios.munch_imei", digits, &length, NULL, 0) && length == sizeof(digits)) {
+        imei = [[NSString alloc] initWithBytes:digits length:length encoding:NSASCIIStringEncoding];
+    }
+    memset_s(digits, sizeof(digits), 0, sizeof(digits));
+    if (!imei) {
+        munch_commcenter_console("Munch CC state: device identity code without a DMS identity\n");
+        return NO;
+    }
+    /* A start-call action for *#06# places no call: fail it, as the stock manufacturer MMI path does. */
+    ((void (*)(id, SEL))objc_msgSend)(action, finish);
+    /* CFUserNotification is SPI on iOS; 20F66 CommCenter already links and uses it. */
+    DisplayNotice display = (DisplayNotice)dlsym(RTLD_DEFAULT, "CFUserNotificationDisplayNotice");
+    if (!display) {
+        munch_commcenter_console("Munch CC state: device identity notice unavailable\n");
+        return YES;
+    }
+    NSString *message = [@"IMEI: " stringByAppendingString:imei];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        SInt32 status = display(0, 0, NULL, NULL, NULL, CFSTR("Device Info"), (__bridge CFStringRef)message, CFSTR("OK"));
+        cc_log("Munch CC state: device identity notice status %d\n", (int)status);
+    });
+    return YES;
+}
+
+static void (*original_mmi_action)(id, SEL, id, id);
+static void report_mmi_action(id self, SEL name, id provider, id action)
+{
+    id code = [action respondsToSelector:@selector(code)] ? [action valueForKey:@"code"] : nil;
+    if (!show_device_identity(action, NO, code)) original_mmi_action(self, name, provider, action);
+}
+
+static void (*original_start_call)(id, SEL, id, id);
+static void report_start_call(id self, SEL name, id provider, id action)
+{
+    id handle = [action respondsToSelector:@selector(handle)] ? [action valueForKey:@"handle"] : nil;
+    id value = [handle respondsToSelector:@selector(value)] ? [handle valueForKey:@"value"] : nil;
+    if (!show_device_identity(action, YES, value)) original_start_call(self, name, provider, action);
 }
 
 /* These 20F66 NAS selectors and states also appear in the earlier Munch provider. */
@@ -869,6 +1013,19 @@ void munch_commcenter_install_state_bridge(void)
         original_dual_capability = (void (*)(id, SEL, Result))method_setImplementation(dual, (IMP)report_dual_capability);
     } else {
         cc_log("Munch CC state: dual SIM capability method %s\n", dual ? method_getTypeEncoding(dual) : "(none)");
+    }
+    Class telephony_provider = NSClassFromString(@"TelephonyProviderDelegate");
+    Method mmi = class_getInstanceMethod(telephony_provider, sel_registerName("provider:performSendMMIOrUSSDCodeAction:"));
+    if (mmi && !strcmp(method_getTypeEncoding(mmi), "v32@0:8@16@24")) {
+        original_mmi_action = (void (*)(id, SEL, id, id))method_setImplementation(mmi, (IMP)report_mmi_action);
+    } else {
+        cc_log("Munch CC state: MMI action method %s\n", mmi ? method_getTypeEncoding(mmi) : "(none)");
+    }
+    Method start_call = class_getInstanceMethod(telephony_provider, sel_registerName("provider:performStartCallAction:"));
+    if (start_call && !strcmp(method_getTypeEncoding(start_call), "v32@0:8@16@24")) {
+        original_start_call = (void (*)(id, SEL, id, id))method_setImplementation(start_call, (IMP)report_start_call);
+    } else {
+        cc_log("Munch CC state: start call method %s\n", start_call ? method_getTypeEncoding(start_call) : "(none)");
     }
     const char *signal_names[] = {"getSignalStrengthInfo:completion:", "getPublicSignalStrength:completion:"};
     ContextMethod *signal_originals[] = {&original_signal, &original_public_signal};
