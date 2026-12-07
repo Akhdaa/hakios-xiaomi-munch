@@ -35,6 +35,7 @@
 #include "vo-amrwbenc/enc_if.h"
 
 #define LOG(fmt, ...) do { printf("volte_rtp: " fmt "\n", ##__VA_ARGS__); fflush(stdout); } while (0)
+#define VOLTE_ACTIVE_FLAG "/var/tmp/hakios_volte_active"
 
 /* ---- RFC 4867 AMR-NB & AMR-WB bit-length tables (speech bits, excluding 4b CMR & 6b TOC) ---- */
 static const uint16_t amrnb_bits[16] = {
@@ -192,6 +193,7 @@ typedef struct {
     uint64_t rx_decoded;
     uint64_t rx_bad;
     uint64_t rx_audio_writes;
+    uint64_t rx_fill;
     int32_t  rx_peak;
     uint32_t rx_last_ssrc;
     uint64_t tx_pkts;
@@ -229,6 +231,7 @@ static void *rx_thread_fn(void *arg) {
     int16_t stereo48[960 * 2];
     int16_t prev_sample = 0;
     uint64_t last_log_pkts = 0;
+    uint64_t last_write_us = 0;
 
     LOG("RX thread started: codec=%s rate=%u pt=%u oa=%u data_fd=%d audio_fd=%d",
         is_wb ? "AMR-WB" : (is_pcmu ? "PCMU" : (is_pcma ? "PCMA" : "AMR-NB")),
@@ -236,8 +239,35 @@ static void *rx_thread_fn(void *arg) {
 
     while (s->running) {
         ssize_t n = read(s->data_fd, pkt, sizeof(pkt));
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                uint64_t t_now = now_us();
+                if (s->rx_pkts > 0 && last_write_us != 0 && s->audio_fd >= 0 &&
+                    (t_now - last_write_us) >= 80000ULL) {
+                    int32_t cur = prev_sample;
+                    memset(stereo48, 0, sizeof(stereo48));
+                    for (int i = 0; i < 16 && cur != 0; i++) {
+                        cur = (cur * 3) / 4;
+                        int32_t smp = cur >> 1;
+                        stereo48[i * 2] = (int16_t)smp;
+                        stereo48[i * 2 + 1] = (int16_t)smp;
+                    }
+                    prev_sample = 0;
+                    ssize_t w = write(s->audio_fd, stereo48, 960u * HAKIOS_AUDIO_FRAME);
+                    if (w > 0) {
+                        s->rx_audio_writes++;
+                        s->rx_fill++;
+                        last_write_us = now_us();
+                    }
+                } else {
+                    usleep(4000);
+                }
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
             break; /* EOF when SET_ROUTE(active=0) */
         }
         if (n < 13) continue;
@@ -314,6 +344,7 @@ static void *rx_thread_fn(void *arg) {
             int32_t prev = prev_sample;
             for (int k = 0; k < factor; k++) {
                 int32_t smp = prev + ((cur - prev) * (k + 1)) / factor;
+                smp >>= 1;
                 if (smp > 32767) smp = 32767;
                 if (smp < -32768) smp = -32768;
                 int idx = (i * factor + k) * 2;
@@ -325,23 +356,27 @@ static void *rx_thread_fn(void *arg) {
 
         if (s->audio_fd >= 0) {
             ssize_t w = write(s->audio_fd, stereo48, (size_t)out_frames * HAKIOS_AUDIO_FRAME);
-            if (w > 0) s->rx_audio_writes++;
+            if (w > 0) {
+                s->rx_audio_writes++;
+                last_write_us = now_us();
+            }
         }
 
         if (s->rx_pkts == 1 || s->rx_pkts - last_log_pkts >= 200) {
             last_log_pkts = s->rx_pkts;
-            LOG("RX stats: pkts=%llu decoded=%llu bad=%llu writes=%llu peak=%d frame_peak=%d",
+            LOG("RX stats: pkts=%llu decoded=%llu bad=%llu writes=%llu fill=%llu peak=%d frame_peak=%d",
                 (unsigned long long)s->rx_pkts, (unsigned long long)s->rx_decoded,
                 (unsigned long long)s->rx_bad, (unsigned long long)s->rx_audio_writes,
-                s->rx_peak, fpeak);
+                (unsigned long long)s->rx_fill, s->rx_peak, fpeak);
         }
     }
 
     if (amrnb_dec) Decoder_Interface_exit(amrnb_dec);
     if (amrwb_dec) D_IF_exit(amrwb_dec);
-    LOG("RX thread exit: pkts=%llu decoded=%llu bad=%llu writes=%llu peak=%d",
+    LOG("RX thread exit: pkts=%llu decoded=%llu bad=%llu writes=%llu fill=%llu peak=%d",
         (unsigned long long)s->rx_pkts, (unsigned long long)s->rx_decoded,
-        (unsigned long long)s->rx_bad, (unsigned long long)s->rx_audio_writes, s->rx_peak);
+        (unsigned long long)s->rx_bad, (unsigned long long)s->rx_audio_writes,
+        (unsigned long long)s->rx_fill, s->rx_peak);
     return NULL;
 }
 
@@ -529,9 +564,19 @@ static void *tx_thread_fn(void *arg) {
     return NULL;
 }
 
+static void on_exit_signal(int sig) {
+    (void)sig;
+    unlink(VOLTE_ACTIVE_FLAG);
+    _exit(0);
+}
+
 static void call_stop(void) {
-    if (!g_call.running && g_call.data_fd < 0 && g_call.audio_fd < 0 && g_call.mic_fd < 0) return;
+    if (!g_call.running && g_call.data_fd < 0 && g_call.audio_fd < 0 && g_call.mic_fd < 0) {
+        unlink(VOLTE_ACTIVE_FLAG);
+        return;
+    }
     g_call.running = 0;
+    unlink(VOLTE_ACTIVE_FLAG);
     if (g_call.data_fd >= 0) {
         struct hakios_imsrtp_route off = {0};
         (void)ioctl(g_call.data_fd, HAKIOS_IMSRTP_SET_ROUTE, &off);
@@ -547,10 +592,10 @@ static void call_stop(void) {
     if (g_call.data_fd >= 0) { close(g_call.data_fd); g_call.data_fd = -1; }
     if (g_call.audio_fd >= 0) { close(g_call.audio_fd); g_call.audio_fd = -1; }
     if (g_call.mic_fd >= 0) { close(g_call.mic_fd); g_call.mic_fd = -1; }
-    LOG("call stopped (rx=%llu/%llu writes=%llu peak=%d tx=%llu mic_peak=%d)",
+    LOG("call stopped (rx=%llu/%llu writes=%llu fill=%llu peak=%d tx=%llu mic_peak=%d)",
         (unsigned long long)g_call.rx_decoded, (unsigned long long)g_call.rx_pkts,
-        (unsigned long long)g_call.rx_audio_writes, g_call.rx_peak,
-        (unsigned long long)g_call.tx_pkts, g_call.tx_mic_peak);
+        (unsigned long long)g_call.rx_audio_writes, (unsigned long long)g_call.rx_fill,
+        g_call.rx_peak, (unsigned long long)g_call.tx_pkts, g_call.tx_mic_peak);
 }
 
 static void call_start(const struct hakios_imsrtp_event *ev) {
@@ -581,7 +626,7 @@ static void call_start(const struct hakios_imsrtp_event *ev) {
         return;
     }
 
-    g_call.data_fd = open(HAKIOS_IMSRTP_DATA_DEVICE, O_RDWR);
+    g_call.data_fd = open(HAKIOS_IMSRTP_DATA_DEVICE, O_RDWR | O_NONBLOCK);
     if (g_call.data_fd < 0) {
         LOG("open %s failed: %s", HAKIOS_IMSRTP_DATA_DEVICE, strerror(errno));
         return;
@@ -594,7 +639,12 @@ static void call_start(const struct hakios_imsrtp_event *ev) {
     }
 
     g_call.audio_fd = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
-    if (g_call.audio_fd < 0) LOG("open %s failed: %s", HAKIOS_AUDIO_DEVICE, strerror(errno));
+    if (g_call.audio_fd < 0) {
+        LOG("open %s failed: %s", HAKIOS_AUDIO_DEVICE, strerror(errno));
+    } else {
+        int flag_fd = open(VOLTE_ACTIVE_FLAG, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (flag_fd >= 0) close(flag_fd);
+    }
     g_call.mic_fd = open("/dev/hakios-mic", O_RDONLY);
     if (g_call.mic_fd < 0) LOG("open /dev/hakios-mic failed: %s", strerror(errno));
 
@@ -676,6 +726,9 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "tone") == 0) return run_tone_test();
 
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, on_exit_signal);
+    signal(SIGINT, on_exit_signal);
+    unlink(VOLTE_ACTIVE_FLAG);
     memset(&g_call, 0, sizeof(g_call));
     g_call.data_fd = g_call.audio_fd = g_call.mic_fd = -1;
     pthread_mutex_init(&g_call.dtmf_mtx, NULL);

@@ -66,6 +66,7 @@
 #include <unistd.h>
 
 #include "hakios.audio.h"
+#define VOLTE_ACTIVE_FLAG "/var/tmp/hakios_volte_active"
 
 /* ---- the AudioServerPlugIn interface (macOS: CoreAudio/AudioServerPlugIn.h, AudioHardwareBase.h) ---- */
 
@@ -1016,6 +1017,10 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
 		actuator_write(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
+		if (access(VOLTE_ACTIVE_FLAG, F_OK) == 0) {
+			written += frames;
+			return 0;
+		}
 		/* the kernel takes it all or leaves it: this thread must not wait */
 		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
 			refused += frames;

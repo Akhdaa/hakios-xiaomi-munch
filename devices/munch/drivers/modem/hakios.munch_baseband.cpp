@@ -125,6 +125,7 @@ struct bb_nas_pending {
   uint32_t sent_ms;
 };
 static uint8_t bb_nas_sub[CBQ_MAX_CLIENTS];
+static uint8_t bb_nas_ind_on[2][0x40];
 static bool bb_nas_mux_bound[2];
 static uint16_t bb_nas_mux_txn;
 static bb_nas_pending bb_nas_pend[BB_NAS_PENDING_MAX];
@@ -174,6 +175,7 @@ static struct hakios_imsrtp_event imsrtp_ring[IMSRTP_RING_LEN];
 static uint32_t imsrtp_ring_head, imsrtp_ring_count;
 static struct hakios_imsrtp_route imsrtp_route;
 static volatile uint32_t imsrtp_route_active_fast;
+static volatile uint32_t imsrtp_pdp_unit = 1u;
 static struct imsrtp_rx_slot *imsrtp_rx_ring;
 static uint32_t imsrtp_rx_head, imsrtp_rx_count;
 static uint32_t imsrtp_rx_tapped, imsrtp_rx_dropped, imsrtp_tx_sent, imsrtp_tx_err;
@@ -273,6 +275,7 @@ static int imsrtp_dev_close(dev_t dev, int, int, struct proc *)
              imsrtp_rx_tapped, imsrtp_rx_dropped, imsrtp_tx_sent, imsrtp_tx_err);
       bzero(&imsrtp_route, sizeof imsrtp_route);
       imsrtp_route_active_fast = 0;
+      imsrtp_pdp_unit = 1u;
       imsrtp_rx_head = imsrtp_rx_count = 0;
       IOLockWakeup(imsrtp_dev_lock, &imsrtp_rx_ring, false);
     }
@@ -349,7 +352,9 @@ static int imsrtp_dev_write(dev_t dev, struct uio *uio, int)
   r = imsrtp_route;
   IOLockUnlock(imsrtp_dev_lock);
   if (!r.active || !r.local_port || !r.remote_port) return ENETDOWN;
-  if (!bb_pdp_ifaces[1].ifp) return ENETDOWN;
+  uint32_t pdp_unit = __atomic_load_n(&imsrtp_pdp_unit, __ATOMIC_RELAXED);
+  if (pdp_unit >= CBP_INTERFACES || !bb_pdp_ifaces[pdp_unit].ifp) pdp_unit = 1u;
+  if (!bb_pdp_ifaces[pdp_unit].ifp) return ENETDOWN;
 
   const bool is_rtcp = (ubuf[0] & HAKIOS_IMSRTP_DATA_RTCP) != 0;
   const uint8_t *pay = ubuf + 1;
@@ -419,7 +424,7 @@ static int imsrtp_dev_write(dev_t dev, struct uio *uio, int)
     imsrtp_tx_err++;
     return ENOBUFS;
   }
-  errno_t rc = bb_pdp_output(bb_pdp_ifaces[1].ifp, m);
+  errno_t rc = bb_pdp_output(bb_pdp_ifaces[pdp_unit].ifp, m);
   if (rc) { imsrtp_tx_err++; return rc; }
   imsrtp_tx_sent++;
   return 0;
@@ -435,6 +440,7 @@ static int imsrtp_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int, struct pro
     imsrtp_route = *nr;
     imsrtp_rx_head = imsrtp_rx_count = 0;
     imsrtp_rx_tapped = imsrtp_rx_dropped = imsrtp_tx_sent = imsrtp_tx_err = 0;
+    imsrtp_pdp_unit = 1u;
     imsrtp_route_active_fast = 1;
     BB_LOG("imsrtp-data: route ON v%u local_port=%u remote_port=%u rtcp=%u\n",
            nr->ip_version, nr->local_port, nr->remote_port, nr->remote_rtcp);
@@ -443,6 +449,7 @@ static int imsrtp_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int, struct pro
            imsrtp_rx_tapped, imsrtp_rx_dropped, imsrtp_tx_sent, imsrtp_tx_err);
     bzero(&imsrtp_route, sizeof imsrtp_route);
     imsrtp_route_active_fast = 0;
+    imsrtp_pdp_unit = 1u;
     imsrtp_rx_head = imsrtp_rx_count = 0;
     IOLockWakeup(imsrtp_dev_lock, &imsrtp_rx_ring, false);
   }
@@ -1008,6 +1015,19 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         if (++bb_nas_mux_txn == 0u) bb_nas_mux_txn = 1u;
         const uint16_t mtxn = bb_nas_mux_txn, otxn = (uint16_t)cbd_rd16(sdu + 1);
         memcpy(bb_fix, sdu, n);
+        if (nas_msg == 0x0003u && n > CBQ_SDU_HDR) {
+          uint32_t off = CBQ_SDU_HDR;
+          while (off + 3u <= n) {
+            const uint8_t t = bb_fix[off];
+            const uint16_t l = (uint16_t)(bb_fix[off + 1u] | (bb_fix[off + 2u] << 8));
+            if (off + 3u + l > n) break;
+            if (l == 1u && t >= 0x10u && t < 0x40u) {
+              if (bb_fix[off + 3u] != 0u) bb_nas_ind_on[sub][t] = 1u;
+              else if (bb_nas_ind_on[sub][t]) bb_fix[off + 3u] = 1u;
+            }
+            off += 3u + l;
+          }
+        }
         bb_fix[1] = (uint8_t)(mtxn & 0xffu);
         bb_fix[2] = (uint8_t)(mtxn >> 8);
         bb_nas_pend[pi] = { 1, (uint8_t)r.channel, r.cid, sub, mtxn, otxn, (uint16_t)nas_msg, bb_now_ms() };
@@ -1585,6 +1605,7 @@ IOReturn AppleBasebandUserClient::nativeMethod(uint32_t selector, IOExternalMeth
         if (bb_qmux.client[i].used && bb_qmux.client[i].channel < CBQ_CHANNELS) ubp_forget(&bb_pending, CBQ_PORT_BASE + i);
       const uint32_t freed = cbq_reset_host_clients(&bb_qmux);
       bzero(bb_nas_sub, sizeof bb_nas_sub);
+      bzero(bb_nas_ind_on, sizeof bb_nas_ind_on);
       bzero(bb_nas_pend, sizeof bb_nas_pend);
       bzero(bb_wds_sim_slot, sizeof bb_wds_sim_slot);
       cellinfo_prune();
@@ -1816,8 +1837,9 @@ extern "C" int munch_alt_bb_data_input(uint32_t mux, const uint8_t *ip, uint32_t
   if (!usable) p->dropped++;
   IOLockUnlock(bb_pdp_lock);
   if (!usable || !(ifnet_flags(p->ifp) & IFF_UP)) return 0;
-  if (mux == 2u && imsrtp_route_active_fast) {
+  if (mux >= 1u && mux <= CBP_INTERFACES && imsrtp_route_active_fast) {
     if (imsrtp_rx_try_tap(version, ip, n)) {
+      __atomic_store_n(&imsrtp_pdp_unit, mux - 1u, __ATOMIC_RELAXED);
       p->rx++;
       return 1;
     }
@@ -2059,6 +2081,7 @@ extern "C" void munch_alt_bb_modem_lost(void)
   bzero(bb_wds_bindings, sizeof bb_wds_bindings);
   bzero(bb_wds_sim_slot, sizeof bb_wds_sim_slot);
   bzero(bb_nas_sub, sizeof bb_nas_sub);
+  bzero(bb_nas_ind_on, sizeof bb_nas_ind_on);
   bzero(bb_nas_pend, sizeof bb_nas_pend);
   ims_audit.registration = -1; ims_audit.pending = false; ims_audit.bound = false;
   ims_audit.release = false; ims_audit.port = 0; ims_audit.next_at = bb_now_ms();
@@ -2100,7 +2123,7 @@ extern "C" void munch_alt_bb_del_server(uint32_t service, uint32_t node, uint32_
     cellinfo_finish(3); cellinfo.pending = false; cellinfo.port = 0; cellinfo.sampled = false; cellinfo.release = true;
   }
   if (service == CBD_SVC_WDS) { bzero(bb_pdp_clients, sizeof bb_pdp_clients); bzero(bb_wds_bindings, sizeof bb_wds_bindings); bzero(bb_wds_sim_slot, sizeof bb_wds_sim_slot); }
-  if (service == CBD_SVC_NAS) { bzero(bb_nas_sub, sizeof bb_nas_sub); bzero(bb_nas_pend, sizeof bb_nas_pend); bb_nas_mux_bound[0] = bb_nas_mux_bound[1] = false; }
+  if (service == CBD_SVC_NAS) { bzero(bb_nas_sub, sizeof bb_nas_sub); bzero(bb_nas_ind_on, sizeof bb_nas_ind_on); bzero(bb_nas_pend, sizeof bb_nas_pend); bb_nas_mux_bound[0] = bb_nas_mux_bound[1] = false; }
   IOLockUnlock(bb_lock);
   BB_LOG("X55 service %u left (node %u port %u)\n", service, node, port);
 }

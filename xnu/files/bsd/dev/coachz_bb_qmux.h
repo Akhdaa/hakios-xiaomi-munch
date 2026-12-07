@@ -56,7 +56,7 @@
 #define CBQ_CHANNELS 2u                /* qmux1, qmux2 */
 #define CBQ_INTERNAL CBQ_CHANNELS      /* clients the bridge itself holds */
 #define CBQ_MAX_SERVERS 64u
-#define CBQ_MAX_CLIENTS 96u
+#define CBQ_MAX_CLIENTS 128u
 #define CBQ_PORT_BASE 0x4100u          /* local QRTR ports: base + client slot (Wi-Fi and IPA use 0x4000..0x4003) */
 #define CBQ_SVC_IMSRTP 0x28u           /* Apple's QMI IMSRTP (Bambi's baseband RTP stack); the X55 has no such service */
 
