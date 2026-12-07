@@ -54,15 +54,18 @@ Experimental and not tested, outside the kit: booting the system from storage in
 | Camera | partial | wide and front in Camera.app; the ultra-wide is not started |
 | Flashlight | works | from Control Center, with its levels |
 | Haptics | works | Awinic AW86927 |
-| Sensors | works | light, motion, gyroscope, compass and rotation |
+| Sensors | works | light, motion, gyroscope, compass and rotation; proximity (`prox=1`) starts its service but finds no sensor in SEE yet |
 | Battery | works | level and charging (`munch_charge=1`); slow from a computer's port |
 | Auto-Lock | works | follows the Settings timeout; no dimming before the lock |
 | Thermal | partial | the prime core and the GPU slow down when hot; the stop at 105 °C is not yet seen |
-| Cellular | partial | the X55 modem boots, then restarts about a minute later: no signal, SIM or data. The kit does not start it |
+| Cellular | partial | X55, dual SIM: both SIMs register, each with its own operator name and signal bars in the status bar; mobile data works over the SIM. Settings > Cellular shows one SIM so far; calls and *#06# are being worked on. The modem needs a cold start (power the phone fully off first) and its first start still fails now and then. The kit does not start it |
 | IPA Installer | works | installs an app from a file picked with Choose File |
 | Sileo | works | with the `JB=1` image (Procursus bootstrap) |
 | Deep sleep | no | idle cores wait; no system suspend |
-| Passcode, Apple ID, Face ID | no | there is no Secure Enclave |
+| Passcode | works | set, change and unlock with a passcode (`MUNCH_PASSCODE=1` image) |
+| NFC | partial | NXP SN100 answers and the reader comes up (`nfc=2`); Core NFC reader sessions for apps (`corenfc`); reading cards and tags not yet tried on this phone |
+| Tap to Wake | built | Settings > Accessibility > Touch > Tap to Wake (`touch_wake=3`); not yet tried |
+| Apple ID, Face ID | no | no Apple services; there is no Secure Enclave |
 | Data across reboots | no, by design | everything lives in RAM |
 
 Known problems: the music panel on the lock screen flickers (MediaRemoteUI crashes and is started again); a tear
