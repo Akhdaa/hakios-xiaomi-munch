@@ -1,3 +1,4 @@
+/* Based on xiongnemo/hakios-alioth a26de6c devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adreno.c. */
 /* Ported from xiongnemo/hakios-alioth 78a91a4 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adreno.c), APSL 2.0. */
 /*
  * GPU diagnostics and governor based on xiongnemo/hakios-alioth 1102b85.
@@ -158,6 +159,59 @@ static void
 sleep_ms(uint32_t ms)
 {
 	delay_for_interval(ms, NSEC_PER_MSEC);
+}
+
+/*
+ * (2026-12-06, W8) Boot-arg gpu_fixes=MASK (default 0: none, as before): upstream's review fixes of the GPU driver
+ * (their 11-17..19 round, compared by hand with this tree, which diverged from theirs both ways), using the reference bit assignments. Existing Munch bounds and lifetime guards remain active at mask zero:
+ *   0x001  a buffer named more than once in a submission is pushed out of the cache once (hakios.gpu.cpp)
+ *          -- from oosexgang/hakios-xnu-kernel common d502c6c7: gpu: a buffer named more than once in a submission is
+ *          pushed out of the cache once
+ *   0x002  a closing client waits for its own last submission, not for all the GPU was given (hakios.gpu.cpp) -- d502c6c7
+ *   0x004  a command buffer of more words than CP_INDIRECT_BUFFER's 20-bit size field is refused (hakios.gpu.cpp)
+ *          -- from oosexgang/hakios-xnu-kernel common 0afd3499: gpu: a command buffer of more words than an indirect
+ *          buffer's size field holds (2^20) is refused
+ *   0x008  a closed client makes nothing more: closed before anything is given back, its calls refused, nothing mapped,
+ *          nothing kept, and what a call on its way made given back (hakios.gpu.cpp)
+ *          -- from oosexgang/hakios-xnu-kernel common 51fc677c: gpu: a client closed makes nothing more; and b12ed454:
+ *          iokit: the user clients ... refuse calls once closed; ... a GPU buffer made while its client closes is given back
+ *   0x010  pages the SMMU's TLB may still hold stay the GPU's: the unmap's TLB sync waited for by the clock (10 ms) and
+ *          said when it does not end, the pages and addresses then kept (here and hakios.gpu.cpp); and nothing of a GPU
+ *          given back touched -- no unmap's, submission's or report's register access once gpu_kept is gone (a submission
+ *          that looked at hakios_gpu_ready() before taking gGPULock, as HakiosGPUStop() gave the GPU back)
+ *          -- from oosexgang/hakios-xnu-kernel common fc83e188: adreno, BoardGPU: pages the SMMU's TLB may still hold
+ *          stay the GPU's, not given back; and 16254b65: adreno: no register of a GPU given back; ...
+ *   0x020  a buffer the GPU may still write and nowhere to keep keeps its own memory and its surface, not the surface's
+ *          state page (hakios.gpu.cpp) -- from oosexgang/hakios-xnu-kernel common 4b013877: gpu: a buffer the GPU may
+ *          still write keeps its own memory and its surface, not the surface's state page
+ *   0x040  a client's refused requests said for the first 64 of a boot only (hakios.gpu.cpp)
+ *          -- from oosexgang/hakios-xnu-kernel common 7a9ecefe: gpu: a refused request of a client's is said in the log
+ *          for the first 64 of a boot
+ *   0x080  bounds here: a GPU address of no size (or one within a granule of 2^64) refused, the zap file's first bytes not
+ *          read past its end, the GMU's queue read for as many messages as it holds at most, and at a run's end the 3D
+ *          core's and the GMU's SMMU streams sent to fault, not only their translation skipped
+ *          -- from oosexgang/hakios-xnu-kernel common 840bad88: adreno: a GPU address of no size, a submission past the
+ *          ring and a short zap file not taken as they came; and 16254b65: adreno: ... bounded waits; quiesce faults the
+ *          SMMU's streams
+ *   0x100  kHakiosShow (pixels onto the panel) is root's: only gl_test (root) asks it (hakios.gpu.cpp) -- b12ed454
+ * Read once (no line here: hakios_adreno_init() says it, never with interrupts off).
+ */
+#define GPU_FIX_BOUNDS          0x080u
+#define GPU_FIX_TLB_KEEP        0x010u
+static int gpu_fixes_value = -1;
+
+uint32_t hakios_gpu_fixes(void);
+
+uint32_t
+hakios_gpu_fixes(void)
+{
+	if (gpu_fixes_value < 0) {
+		uint32_t value = 0;
+
+		PE_parse_boot_argn("gpu_fixes", &value, sizeof(value));
+		gpu_fixes_value = (int)(value & 0x1ff);
+	}
+	return (uint32_t)gpu_fixes_value;
 }
 
 /* ---- register access ------------------------------------------------------------------------------- */
@@ -2953,7 +3007,8 @@ step_zap_load(void)
 		return false;
 	}
 	printf("adreno: %u: the reserved memory begins %02x %02x %02x %02x, the zap shader %02x %02x %02x %02x\n", step,
-	    memory[0], memory[1], memory[2], memory[3], segment[0], segment[1], segment[2], segment[3]);
+	    memory[0], memory[1], memory[2], memory[3], size > 0 ? segment[0] : 0, size > 1 ? segment[1] : 0,
+	    size > 2 ? segment[2] : 0, size > 3 ? segment[3] : 0);
 	printf("adreno: %u: about to write %llu bytes at %#llx\n", step, size, zap_phys);
 	snprintf(last_write, sizeof(last_write), "step %u wrote the zap shader into memory at %#llx", step, zap_phys);
 	hold(true);
@@ -5443,6 +5498,10 @@ hakios_gpu_report(const char *why)
 {
 	uint32_t context = smmu_context(&core_space);
 
+	if ((hakios_gpu_fixes() & GPU_FIX_TLB_KEEP) && !gpu_kept) {
+		printf("adreno: gpu: %s: the GPU has been given back: nothing of it is read (gpu_fixes 0x10)\n", why);
+		return;
+	}
 	if (gpu_asleep) {
 		/* (the core's registers without power: reading them would hang the bus) */
 		printf("adreno: gpu: %s: submission %u is the last, the core has done %u; THE GPU SLEEPS\n", why, gpu_fence,
@@ -5799,6 +5858,11 @@ hakios_adreno_init(void)
 	}
 	PE_parse_boot_argn("adreno_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("adreno_fine", &fine, sizeof(fine));
+	if (hakios_gpu_fixes() != 0) {
+		/* (read here, with interrupts on: hakios_adreno_quiesce() only looks at the value) */
+		printf("adreno: gpu_fixes=%#x: upstream's review fixes of the GPU driver on (see hakios_gpu_fixes())\n",
+		    hakios_gpu_fixes());
+	}
 	if (last_step == 0) {
 		return;                                 /* (adreno=0: the GPU is left alone) */
 	}
