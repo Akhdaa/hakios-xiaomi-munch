@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **804 arguments**: 615 read by the kernel, 36 by the loader, 218 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **808 arguments**: 617 read by the kernel, 36 by the loader, 220 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -12,6 +12,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 
 | Argument | Behavior |
 |---|---|
+| `bb_state` | 1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0. |
 | `blk_wfe` | 1 enables an event-stream wait in the loader's block mailbox loop. Default 0. |
 | `ca_metal` | 1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0. |
 | `corenfc` | Core NFC service is enabled when nfc=2. Set 0 to disable the service. |
@@ -22,12 +23,15 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `fpd_hfs` | 0 disables File Provider eligibility for the Munch RAM or HFS+ data volume. Default 1. |
 | `gov_idle_pct` | Set the CPU load threshold for governor idle waits to 10–90%. Omit to keep the built-in threshold. |
 | `gov_why` | Report why the CPU governor could not take an idle wait. Set 0 to suppress the report. |
+| `haptic_trim` | Override the Munch AW86927 resonance trim (0–63). Omit for the stock trim. |
 | `hfs_fpfs` | 0 disables the HFS+ and RAM sync-root compatibility and the two neutral VFS read replies. Default 1. |
 | `iokit_miss` | 0 suppresses the bounded IOKit missing-provider class census. Default 1. |
 | `keys_dark_ms` | Poll buttons every 20–100 ms while the panel is blanked. Omit for the normal interval. |
+| `lang` | Seed RAM preferences before launchd, for example zh-Hans or zh-Hant. Default is unset. |
 | `logsave` | Capture the console into RAM-backed /private/var/log/hakios on Munch. Set 0 to disable. |
 | `logsave_dark_ms` | Poll the console every 200–2000 ms while blanked. Omit for the normal 100 ms interval. |
 | `logsave_rotate` | Rotate logs at the requested size in MiB and compress closed segments. Default 0. |
+| `mad_eap` | 1 makes the 802.1X client's MobileActivation query return an unavailable result immediately. Default 0. |
 | `mad_fast` | 0 disables the immediate unactivated identity reply to apsd. Default 1. |
 | `metal_memoryless` | 0 disables the Metal memoryless render-target capability. Default 1. |
 | `nfc` | 0 disables NFC, 1 runs the NCI handshake, and 2 starts the reader. Default 0 on Munch. |
@@ -581,7 +585,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `net_trace` | K | `hakios.net.c` | `CONFIG_NET_TRACE` |  |
 | `virtio_net` | K | `hakios.virtio_net.c` | `CONFIG_VIRTIO_NET` |  |
 
-## Haptics and torch (11)
+## Haptics and torch (12)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -592,6 +596,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `haptic_recover` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_RECOVER` |  |
 | `haptic_tap_floor` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_TAP_FLOOR` |  |
 | `haptic_tap_wave` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_TAP_WAVE` |  |
+| `haptic_trim` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_TRIM` |  |
 | `haptic_warm` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_WARM` |  |
 | `torch` | KL | `hakios.torch.c`, `loader.c` | `CONFIG_TORCH` |  |
 | `torch_max_s` | K | `hakios.munch_torch.c`, `hakios.torch.c` | `CONFIG_TORCH_MAX_S` |  |
@@ -686,7 +691,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs` | LU | `init.c`, `loader.c` | `CONFIG_UFS` |  |
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 
-## User space (247)
+## User space (250)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -704,6 +709,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `apps_token` | U | `ipainstall.m` | `CONFIG_APPS_TOKEN` |  |
 | `at_home` | U | `inject_at.c` | `CONFIG_AT_HOME` |  |
 | `autounlock` | U | `inject_sb.c` | `CONFIG_AUTOUNLOCK` |  |
+| `bb_state` | K | `hakios.munch_baseband.cpp` | `CONFIG_BB_STATE` |  |
 | `bt` | K | `hakios.bt.c` | `CONFIG_BT` |  |
 | `bt_again` | K | `hakios.bt.c` | `CONFIG_BT_AGAIN` |  |
 | `bt_idle` | K | `hakios.munch_bt.c` | `CONFIG_BT_IDLE` |  |
@@ -746,12 +752,14 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ipa_inspect` | U | `ipa_inspect_boot.h` | `CONFIG_IPA_INSPECT` |  |
 | `ipa_sign` | U | `ipainstall.m` | `CONFIG_IPA_SIGN` |  |
 | `jb` | U | `init.c` | `CONFIG_JB` |  |
+| `lang` | U | `init.c` | `CONFIG_LANG` |  |
 | `layercheck` | U | `inject_ui.c` | `CONFIG_LAYERCHECK` |  |
 | `loc_poll` | U | `loc_enable.m` | `CONFIG_LOC_POLL` |  |
 | `logsave` | U | `logsave.c` | `CONFIG_LOGSAVE` |  |
 | `logsave_dark_ms` | U | `logsave.c` | `CONFIG_LOGSAVE_DARK_MS` |  |
 | `logsave_rotate` | U | `logsave.c` | `CONFIG_LOGSAVE_ROTATE` |  |
 | `m2v_utrace` | U | `HakiosMetalCA.m` | `CONFIG_M2V_UTRACE` |  |
+| `mad_eap` | U | `inject_mad.m` | `CONFIG_MAD_EAP` |  |
 | `mad_fast` | U | `inject_mad.m` | `CONFIG_MAD_FAST` |  |
 | `mdm_idle` | K | `hakios.munch_modem.c`, `hakios.munch_x55.c` | `CONFIG_MDM_IDLE` |  |
 | `mdm_irq` | K | `hakios.munch_modem.c` | `CONFIG_MDM_IRQ` |  |

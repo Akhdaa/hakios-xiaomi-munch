@@ -224,6 +224,7 @@ def _sentence(text, limit=150):
 UNFINISHED = re.compile(r"(,|\band|\bor|\bwhich is what|\bthe|\bof|\bto|\bwith|\bin|\bfor|\bis|\bas|\ba|\bby|\bwhere|\bthat|\bnot|\bit|\(\w*)$")
 
 MUNCH_FEATURE_ARGS = {
+    "bb_state": "1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0.",
     "blk_wfe": "1 enables an event-stream wait in the loader's block mailbox loop. Default 0.",
     "ca_metal": "1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0.",
     "corenfc": "Core NFC service is enabled when nfc=2. Set 0 to disable the service.",
@@ -234,12 +235,15 @@ MUNCH_FEATURE_ARGS = {
     "fpd_hfs": "0 disables File Provider eligibility for the Munch RAM or HFS+ data volume. Default 1.",
     "gov_idle_pct": "Set the CPU load threshold for governor idle waits to 10–90%. Omit to keep the built-in threshold.",
     "gov_why": "Report why the CPU governor could not take an idle wait. Set 0 to suppress the report.",
+    "haptic_trim": "Override the Munch AW86927 resonance trim (0–63). Omit for the stock trim.",
     "hfs_fpfs": "0 disables the HFS+ and RAM sync-root compatibility and the two neutral VFS read replies. Default 1.",
     "iokit_miss": "0 suppresses the bounded IOKit missing-provider class census. Default 1.",
     "keys_dark_ms": "Poll buttons every 20–100 ms while the panel is blanked. Omit for the normal interval.",
+    "lang": "Seed RAM preferences before launchd, for example zh-Hans or zh-Hant. Default is unset.",
     "logsave": "Capture the console into RAM-backed /private/var/log/hakios on Munch. Set 0 to disable.",
     "logsave_dark_ms": "Poll the console every 200–2000 ms while blanked. Omit for the normal 100 ms interval.",
     "logsave_rotate": "Rotate logs at the requested size in MiB and compress closed segments. Default 0.",
+    "mad_eap": "1 makes the 802.1X client's MobileActivation query return an unavailable result immediately. Default 0.",
     "mad_fast": "0 disables the immediate unactivated identity reply to apsd. Default 1.",
     "metal_memoryless": "0 disables the Metal memoryless render-target capability. Default 1.",
     "nfc": "0 disables NFC, 1 runs the NCI handshake, and 2 starts the reader. Default 0 on Munch.",

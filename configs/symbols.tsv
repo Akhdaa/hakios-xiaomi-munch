@@ -85,6 +85,7 @@ AUTOUNLOCK	arg	autounlock	User space	u	inject_sb.c
 BASEBAND	arg	baseband	Loader	klu	hakios.munch_x55.c,init.c,loader.c	
 BATTERY	arg	battery	Audio and battery	kl	hakios.adsp.c,hakios.battery.c,hakios.munch_battery.c,loader.c	
 BATTMGR	arg	battmgr	Audio and battery	k	hakios.adsp.c	every property once, for the log (which number is which on this phone's firmware)
+BB_STATE	arg	bb_state	User space	k	hakios.munch_baseband.cpp	1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0.
 BL_AUTO_PCT	arg	bl_auto_pct	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 BL_DIM_MS	arg	bl_dim_ms	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 BL_PANEL_DIM	arg	bl_panel_dim	GPU and display	k	MiniIOMobileFramebuffer.cpp	
@@ -292,6 +293,7 @@ HAPTIC_IDLE	arg	haptic_idle	Haptics and torch	k	hakios.haptic.c
 HAPTIC_RECOVER	arg	haptic_recover	Haptics and torch	k	hakios.haptic.c	Reinitialize the Munch AW86927 after an isolated boost short in service, with a lower gain cap
 HAPTIC_TAP_FLOOR	arg	haptic_tap_floor	Haptics and torch	k	hakios.haptic.c	Sets the minimum service gain to P percent of the stock cap (1..100, 0: five eighths)
 HAPTIC_TAP_WAVE	arg	haptic_tap_wave	Haptics and torch	k	hakios.haptic.c	Selects a short RAM waveform (1..10, default 1)
+HAPTIC_TRIM	arg	haptic_trim	Haptics and torch	k	hakios.haptic.c	Override the Munch AW86927 resonance trim (0–63). Omit for the stock trim.
 HAPTIC_WARM	arg	haptic_warm	Haptics and torch	k	hakios.haptic.c	Plays waveform 11 once at low gain before serving requests (default off)
 HDB_SCREEN	arg	hdb_screen	GPU and display	k	MiniIOMobileFramebuffer.cpp	allow a root-only RAM snapshot of the latched scan-out source (default 0)
 HFS_FPFS	arg	hfs_fpfs	CPU, memory and boot	k	(patch),ramfs.c	0 disables the HFS+ and RAM sync-root compatibility and the two neutral VFS read replies. Default 1.
@@ -302,6 +304,7 @@ IPA_INSPECT	arg	ipa_inspect	User space	u	ipa_inspect_boot.h	Show an IPA compatib
 IPA_SIGN	arg	ipa_sign	User space	u	ipainstall.m	
 JB	arg	jb	User space	u	init.c	an image with the prefix boots without it (the kit's start.bat asks at each boot)
 KEYS_DARK_MS	arg	keys_dark_ms	Touch and buttons	k	hakios.buttons.c	Poll buttons every 20–100 ms while the panel is blanked. Omit for the normal interval.
+LANG	arg	lang	User space	u	init.c	Seed RAM preferences before launchd, for example zh-Hans or zh-Hant. Default is unset.
 LAYERCHECK	arg	layercheck	User space	u	inject_ui.c	
 LOADER_LEAVE	arg	loader_leave	Touch and buttons	k	hakios.input.c	Let root write 1 to kern.hakios.leave to return to the loader (default off)
 LOADER_QUIESCE_IRQOFF	arg	loader_quiesce_irqoff	CPU, memory and boot	k	loader_return.c	Mask interrupts before driver quiesce, including on single-core boots (default 0)
@@ -311,6 +314,7 @@ LOGSAVE_DARK_MS	arg	logsave_dark_ms	User space	u	logsave.c	Poll the console ever
 LOGSAVE_ROTATE	arg	logsave_rotate	User space	u	logsave.c	Rotate logs at the requested size in MiB and compress closed segments. Default 0.
 M2V_UTRACE	arg	m2v_utrace	User space	u	HakiosMetalCA.m	Turnip's GPU trace of every render pass (u_trace) into a file, printed during the run
 MACHINE_NAME	arg	machine_name	CPU, memory and boot	k	GenericARMPE.cpp	
+MAD_EAP	arg	mad_eap	User space	u	inject_mad.m	1 makes the 802.1X client's MobileActivation query return an unavailable result immediately. Default 0.
 MAD_FAST	arg	mad_fast	User space	u	inject_mad.m	0 disables the immediate unactivated identity reply to apsd. Default 1.
 MDM_IDLE	arg	mdm_idle	User space	k	hakios.munch_modem.c,hakios.munch_x55.c	
 MDM_IRQ	arg	mdm_irq	User space	k	hakios.munch_modem.c	Wake the X55 mission on PCIe2 MSI when mdm_idle is enabled

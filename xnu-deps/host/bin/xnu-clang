@@ -1,4 +1,5 @@
 #!/bin/bash
+# Based on xiongnemo/hakios-alioth 5808ba5 xnu-deps/host/bin/xnu-clang.
 # clang wrapper for cross-building XNU on Linux:
 #  - forces an Apple Mach-O target (stock Linux clang defaults to ELF)
 #  - drops flags only Apple's clang understands
@@ -14,5 +15,9 @@ for a in "$@"; do
     *) args+=("$a");;
   esac
 done
+if [[ -n "${XNU_KERNEL_CPU_FLAGS:-}" ]]; then
+  IFS=$' \t\n' read -r -d '' -a cpu_flags <<< "$XNU_KERNEL_CPU_FLAGS" || :
+  args+=("${cpu_flags[@]}")
+fi
 exec /usr/bin/$drv -include "$HB/../../hostinc/xnu_clang_compat.h" -target arm64-apple-ios${XNU_SDK_VERSION:-16.5} --ld-path="$HB/ld64" \
   -w "${extra[@]}" "${args[@]}"

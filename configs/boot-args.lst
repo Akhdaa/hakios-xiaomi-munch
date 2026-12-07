@@ -89,6 +89,7 @@ battery_shared_pa	k
 battery_stop	k
 battery_stop_poll	k
 battmgr	k
+bb_state	k
 bl_auto_pct	k
 bl_dim_ms	k
 bl_panel_dim	k
@@ -304,6 +305,7 @@ haptic_idle	k
 haptic_recover	k
 haptic_tap_floor	k
 haptic_tap_wave	k
+haptic_trim	k
 haptic_warm	k
 hdb_screen	k
 hfs_fpfs	k
@@ -315,6 +317,7 @@ ipa_inspect	u
 ipa_sign	u
 jb	u
 keys_dark_ms	k
+lang	u
 layercheck	u
 loader_leave	k
 loader_quiesce_irqoff	k
@@ -325,6 +328,7 @@ logsave_dark_ms	u
 logsave_rotate	u
 m2v_utrace	u
 machine_name	k
+mad_eap	u
 mad_fast	u
 mdm_idle	k
 mdm_irq	k
