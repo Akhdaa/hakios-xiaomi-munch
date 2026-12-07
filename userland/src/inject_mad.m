@@ -1,3 +1,5 @@
+/* Based on xiongnemo/hakios-alioth 3e2a831 devices/redmi-k40/overlays/userland/src/inject_mad.m. */
+/* Based on xiongnemo/hakios-alioth 9a28ce2 devices/redmi-k40/overlays/userland/src/inject_mad.m. */
 /* Ported from xiongnemo/hakios-alioth 687ed2d overlays/userland/src/inject_mad.m. */
 /*
  * libhakios.mad.dylib: inside apsd (etc/inject.conf), the push daemon -- what kept "On My iPhone" out of the Files app
@@ -15,6 +17,9 @@
  * the port fakes no activation -- alioth-no-activation-bypass), and its activation record the same; apsd goes on
  * without an identity (it cannot reach Apple's push service here anyway) and answers its local clients.
  * mad_fast=0: as before.
+ *
+ * (2026-12-06) Also inside eapolclient (iOS's 802.1X client), with mad_eap=1 (off by default): MobileInBoxUpdate's
+ * activation question answered at once with "no answer" -- see get_activation_state() below.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -111,6 +116,30 @@ copy_activation_record(id gate, SEL selector, NSError **error)
 	return nil;
 }
 
+/*
+ * (2026-12-06) Inside eapolclient: iOS's 802.1X client weak-links MobileInBoxUpdate, whose -[MIBUClient _isActivated:]
+ * asks MAEGetActivationStateWithError -> getActivationStateThroughMAD -> -[MadGate getActivationState:]. With
+ * /private/var carried over from an earlier boot, mobileactivationd ends at its start every ten seconds ("Failed to
+ * create data ark.", work TODO A7) and that call never returns: eapolclient sent not one 802.1X frame and every
+ * WPA2-Enterprise join timed out (-3905; an 802.1X test run of 12-06). On a fresh /private/var the daemon answers
+ * "Unactivated" at once and the join goes on (11-20). Here: no state, with an error, at once -- the same "not
+ * activated" branch (_isActivated: compares the state with a constant); nothing is claimed. mad_eap=1, off by default.
+ */
+static id
+get_activation_state(id gate, SEL selector, NSError **error)
+{
+	static unsigned said;
+
+	(void)gate, (void)selector;
+	if (said++ < 2) {
+		say("mad_eap: -[MadGate getActivationState:]: none, at once (mobileactivationd does not answer here)\n");
+	}
+	if (error != NULL) {
+		*error = no_answer();
+	}
+	return nil;
+}
+
 static bool
 replace(Class c, const char *name, IMP imp, const char *expect)
 {
@@ -143,6 +172,12 @@ install(void)
 		return false;                   /* (MobileActivation not loaded yet: image_added tries again) */
 	}
 	done = true;
+	if (strcmp(getprogname(), "eapolclient") == 0) {
+		bool s = replace(gate, "getActivationState:", (IMP)get_activation_state, "@24@0:8^@16");
+
+		say("mad_eap: 802.1X activation query hook %s\n", s ? "installed" : "unavailable");
+		return true;
+	}
 	bool a = replace(gate, "copyLegacyDeviceIdentity:", (IMP)copy_legacy_identity, "^{__SecIdentity=}24@0:8^@16");
 	bool b = replace(gate, "copyActivationRecord:", (IMP)copy_activation_record, "@24@0:8^@16");
 
@@ -162,7 +197,10 @@ __attribute__((constructor))
 static void
 mad_init(void)
 {
-	if (strcmp(getprogname(), "apsd") != 0 || !boot_arg_on("mad_fast", true)) {
+	const char *name = getprogname();
+
+	if (!(strcmp(name, "apsd") == 0 && boot_arg_on("mad_fast", true)) &&
+	    !(strcmp(name, "eapolclient") == 0 && boot_arg_on("mad_eap", false))) {
 		return;
 	}
 	if (!install()) {

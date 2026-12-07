@@ -1,4 +1,5 @@
 /*
+ * Based on xiongnemo/hakios-alioth f2fcb79 devices/redmi-k40/overlays/userland/src/init.c (RAM language seed).
  * Process 1 of the Darwin bring-up, until it hands over to the real launchd.
  * Munch's volatile preference seeds follow xiongnemo/hakios-alioth (17ffadb, 5920ee5, a97e9ce).
  * The injection list capacity follows xiongnemo/hakios-alioth (226b0f0).
@@ -912,6 +913,7 @@ read_whole(const char *path, char *buf, size_t size)
  * Journaled: a phone reset in the middle of a write finds the volume whole at the next mount. If it does not mount
  * (no volume made there yet, or this kernel cannot write it), the memory filesystem as before.
  */
+static int var_in_ram;          /* mount_writable mounted ramfs on /private/var */
 static int var_kept;            /* /private/var is the volume on the flash: what is in it stays */
 
 static int
@@ -1008,7 +1010,8 @@ mount_writable(void)
 		ok = 1;
 		check(ok, "mount the data volume on /private/var");
 	} else {
-		ok = mount("ramfs", "/private/var", 0, NULL) == 0;
+		var_in_ram = mount("ramfs", "/private/var", 0, NULL) == 0;
+		ok = var_in_ram;
 		if (!ok) {
 			printf("  mount: %s\n", strerror(errno));
 		}
@@ -1678,6 +1681,109 @@ fresh_gestalt_cache(void)
 	}
 }
 
+/* Seed mobile preferences before launchd, only on the RAM data volume.
+ * O_EXCL preserves any preferences restored into that volume.
+ */
+#define GLOBAL_PREFS "/private/var/mobile/Library/Preferences/.GlobalPreferences.plist"
+
+static void
+system_language(void)
+{
+	static const char head[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+		"<plist version=\"1.0\">\n<dict>\n\t<key>AppleLanguages</key>\n\t<array>\n\t\t<string>";
+	static char text[1024];
+	const char *lang = boot_arg("lang");
+	char tag[40], locale[40];
+	const char *region = "";
+	size_t n, cut;
+	int fd, ok;
+
+	if (lang == NULL || lang[0] == 0 || strcmp(lang, "0") == 0) {
+		return;
+	}
+	n = strlen(lang);
+	ok = n >= 2 && n < 24;
+	for (size_t i = 0; ok && i < n; i++) {
+		char c = lang[i];
+
+		ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		     ((c == '-' || c == '_') && i > 0 && i + 1 < n && lang[i - 1] != '-' && lang[i - 1] != '_');
+	}
+	if (!ok) {
+		printf("  lang: invalid language tag, ignored\n");
+		return;
+	}
+	strcpy(tag, lang);
+	for (char *p = tag; *p; p++) {
+		if (*p == '_') {
+			*p = '-';
+		}
+	}
+	/* the region: a last part of two capitals or three digits, else the script's own (Hans: China, Hant: Taiwan) */
+	cut = n;
+	{
+		size_t last = n, ln;
+		int hans = 0, hant = 0;
+		const char *l;
+
+		for (size_t i = 0; i < n; i++) {
+			if (tag[i] == '-') {
+				last = i;
+				hans = hans || (strncmp(tag + i, "-Hans", 5) == 0 && (tag[i + 5] == 0 || tag[i + 5] == '-'));
+				hant = hant || (strncmp(tag + i, "-Hant", 5) == 0 && (tag[i + 5] == 0 || tag[i + 5] == '-'));
+			}
+		}
+		ln = last < n ? n - last - 1 : 0;
+		l = last < n ? tag + last + 1 : "";
+		if (last < n && ((ln == 2 && l[0] >= 'A' && l[0] <= 'Z' && l[1] >= 'A' && l[1] <= 'Z') ||
+		                 (ln == 3 && l[0] >= '0' && l[0] <= '9' &&
+		                  l[1] >= '0' && l[1] <= '9' && l[2] >= '0' && l[2] <= '9'))) {
+			region = l;
+			cut = last;
+		} else if (hans) {
+			region = "CN";
+		} else if (hant) {
+			region = "TW";
+		}
+	}
+	/* AppleLocale: LANG_REGION (zh-Hans_CN), as Settings writes a language with a region */
+	memcpy(locale, tag, cut);
+	locale[cut] = 0;
+	if (region[0]) {
+		strcpy(locale + cut, "_");
+		strcpy(locale + cut + 1, region);
+		if (cut == n) {             /* the region was not in lang=: LANG-REGION for AppleLanguages too */
+			strcpy(tag + n, "-");
+			strcpy(tag + n + 1, region);
+		}
+	}
+	strcpy(text, head);
+	strcpy(text + strlen(text), tag);
+	/* English after it (what an app without that language falls back to), unless it is English itself */
+	strcpy(text + strlen(text), strncmp(tag, "en", 2) == 0 && (tag[2] == 0 || tag[2] == '-') ?
+	       "</string>\n\t</array>\n\t<key>AppleLocale</key>\n\t<string>" :
+	       "</string>\n\t\t<string>en</string>\n\t</array>\n\t<key>AppleLocale</key>\n\t<string>");
+	strcpy(text + strlen(text), locale);
+	strcpy(text + strlen(text), "</string>\n</dict>\n</plist>\n");
+
+	fd = open(GLOBAL_PREFS, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	if (fd < 0) {
+		if (errno != 17 /* EEXIST */) {
+			printf("  lang: could not create preferences (%s)\n", strerror(errno));
+		}
+		return;
+	}
+	n = strlen(text);
+	ok = write(fd, text, n) == (ssize_t)n;
+	ok = (close(fd) == 0) && ok;
+	ok = ok && chown(GLOBAL_PREFS, 501, 501) == 0 && chmod(GLOBAL_PREFS, 0600) == 0;
+	if (!ok) {
+		unlink(GLOBAL_PREFS);
+	}
+	printf("  lang: %s\n", ok ? "seeded RAM preferences" : "could not seed RAM preferences");
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -1735,6 +1841,9 @@ main(int argc, char **argv, char **envp)
 	restore_var();
 	if (!var_kept && !flash_root_mode && boot_arg("root_apfs") == NULL) {
 		fresh_gestalt_cache();
+		if (var_in_ram) {
+			system_language();
+		}
 	}
 	if (!flash_root_mode && boot_arg("root_apfs") == NULL) {
 		select_ram_telephony_jobs(passcode);

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Based on xiongnemo/hakios-alioth f2fcb79 sysimage/select-system.py.
 """Choose the part of the Darwin root filesystem that goes into the in-memory system image.
 
 usage: select-system.py rootfs.slt system.files system.manifest
@@ -21,7 +22,7 @@ The whole root is 7.9 GB and the kernel on the phone has about 4 GB of RAM for e
     Weather, ...) are put straight into /Applications, where they are system applications like
     the rest: system.files names them where they are in the image, system.manifest where they go
     (userland/build.sh moves the extracted files);
-  - machine-learning models, other languages' localizations, media and GPU shader libraries
+  - machine-learning models, localizations outside English and Chinese, media and GPU shader libraries
     are left out, and so are a few very big daemons that have nothing to do with the display;
   - /Library (the wallpapers, regional tables) without its sounds;
   - of pictures, what the user interface itself is drawn with: small images, asset catalogs of
@@ -106,7 +107,9 @@ BIG_PROGRAMS_USED = {'usr/libexec/locationd'}  # the GNSS=1 image's opted-in lau
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/D22/', 'Library/Audio/Tunings/Generic/',
          'System/Library/Audio/UISounds/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
-KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
+# Empty localization directories advertise the language when strings live in a .loctable.
+KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB',
+             'zh_CN', 'zh-Hans', 'zh_Hans', 'zh_TW', 'zh-Hant', 'zh_Hant', 'zh_HK', 'zh-HK')
 
 
 def entries(listing):

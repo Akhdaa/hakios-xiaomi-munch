@@ -1,6 +1,9 @@
 #!/bin/bash
 # Munch cellular integration follows JopangJovan/hackios-xnu-kernel-umi (MIT).
 # X55 RTP media staging follows printlndarling/hakios-thyme f5561db.
+# Based on xiongnemo/hakios-alioth 2de2be2 devices/redmi-k40/overlays/userland/build.sh (MODEM boolean).
+# Based on xiongnemo/hakios-alioth 3e2a831 devices/redmi-k40/overlays/userland/build.sh (eapolclient hook).
+# Based on xiongnemo/hakios-alioth 39af317 devices/redmi-k40/overlays/userland/build.sh (baseband helper logging).
 # Build the user-space side of the bring-up.
 # RAM keybag setup follows JopangJovan/hackios-xnu-kernel-umi 0afc2bf.
 # USB volume mounting follows xiongnemo/hakios-alioth 63f25b7.
@@ -78,7 +81,8 @@
 #                                   the kernel. adsp=1 needs none of it: the system image has the firmware in /fw.
 #                      USB_IPHONE=1 build USB serial and iPhone pairing support for RAM boots.
 #                      MUNCH_BT_AUDIO=1  stage the stock Bluetooth HAL for munch_bt_audio=1 in RAM boots.
-#                      MODEM=1      stage checked local MPSS firmware from ../fw-modem in system.apfs /fw.
+#                      MODEM=1      stage checked local MPSS firmware in system.apfs /fw on Redwood.
+#                                   On Munch with MUNCH_COMMCENTER=1, enable baseband helper console logs.
 #                                   This does not start the modem; the XNU MPSS driver is still required.
 #   system.apfs      the system image, the root filesystem (the resident RAM disk, /dev/md0), an
 #                    APFS container: the part of Darwin userland 16.5 chosen by ../sysimage/select-system.py at
@@ -193,7 +197,7 @@ if is_munch && [ -z "$FLASHBOOT" ] && [ -z "$PREBUILT" ] && [ -d "$DARWIN/rootfs
 	fi
 	if [ -z "$INJECT_SET" ]; then
 		INJECT="$INJECT
-/redwood/lib/libhakios.mad.dylib apsd
+/redwood/lib/libhakios.mad.dylib apsd eapolclient
 /redwood/lib/libhakios.fpd.dylib fileproviderd"
 		if [ "${LIVEFS:-0}" = 1 ]; then
 			INJECT="$INJECT
@@ -979,7 +983,11 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	fi
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $DARWIN/rootfs.slt ] && VOLUME="--root-volume $DARWIN/rootfs.slt"
-	[ -n "$DARWIN_JOBS" ] && USB_IPHONE="$USB_IPHONE" OSLOG=${OSLOG-com.apple.backboardd} OSLOG_DEBUG="${OSLOG_DEBUG:-}" ./mkjobs.py ${REST:+--rest} $VOLUME "${STAGED_JOBS[@]}" $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
+	OSLOG_DEFAULT=com.apple.backboardd
+	if [ "${MUNCH_COMMCENTER:-0}" = 1 ] && [ "${MODEM:-0}" = 1 ]; then
+		OSLOG_DEFAULT="$OSLOG_DEFAULT com.apple.CommCenter com.apple.abm-helper com.apple.CommCenterRootHelper com.apple.WirelessRadioManager"
+	fi
+	[ -n "$DARWIN_JOBS" ] && USB_IPHONE="$USB_IPHONE" OSLOG=${OSLOG-"$OSLOG_DEFAULT"} OSLOG_DEBUG="${OSLOG_DEBUG:-}" ./mkjobs.py ${REST:+--rest} $VOLUME "${STAGED_JOBS[@]}" $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
 	if is_munch && [ "${LIVEFS:-0}" = 1 ] && [ -x root/bin/livefs_mounter ]; then
 		install -m 0644 com.apple.filesystems.livefileproviderd.livefs.plist \
 		    root/LaunchDaemons/com.apple.filesystems.livefileproviderd.plist
@@ -1262,20 +1270,30 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	done
 	# launchd can start the job while the bridge waits. Keep Mach lookups
 	# from queuing against a daemon whose main has yet to run.
-	python3 - "root/LaunchDaemons.munch-commcenter/$(basename "$commcenter_job")" <<'PYTHON'
+	OSLOG=${OSLOG-"$OSLOG_DEFAULT"} python3 - root/LaunchDaemons.munch-commcenter <<'PYTHON'
+import os
 import plistlib
 import sys
 from pathlib import Path
 
-path = Path(sys.argv[1])
-job = plistlib.loads(path.read_bytes())
-for name, options in job["MachServices"].items():
-    if options is True:
-        options = {}
-        job["MachServices"][name] = options
-    if isinstance(options, dict):
-        options["HideUntilCheckIn"] = True
-path.write_bytes(plistlib.dumps(job))
+directory = Path(sys.argv[1])
+oslog = os.environ.get("OSLOG", "").split()
+for label in ("com.apple.CommCenter", "com.apple.CommCenterRootHelper"):
+    path = directory / f"{label}.plist"
+    job = plistlib.loads(path.read_bytes())
+    if label == "com.apple.CommCenter":
+        for name, options in job["MachServices"].items():
+            if options is True:
+                options = {}
+                job["MachServices"][name] = options
+            if isinstance(options, dict):
+                options["HideUntilCheckIn"] = True
+    elif "all" not in oslog and label not in oslog:
+        continue
+    if "all" in oslog or label in oslog:
+        job["StandardErrorPath"] = "/dev/console"
+        job.setdefault("EnvironmentVariables", {})["OS_ACTIVITY_DT_MODE"] = "YES"
+    path.write_bytes(plistlib.dumps(job))
 PYTHON
 	# The reference disables the stock Visual Voicemail job for SDX55 calls and SMS.
 	rm -f root/LaunchDaemons.munch-commcenter/com.apple.voicemail.vmd.plist
@@ -1514,7 +1532,7 @@ PYTHON
 	# MPSS firmware is much too large for the small boot image. Keep it in the system APFS,
 	# only when explicitly requested, after checking every loadable segment against this DTB.
 	# This stages the files; a separate XNU MPSS driver is still required to start the modem.
-	if [ -n "$MODEM" ]; then
+	if ! is_munch && [ "${MODEM:-0}" = 1 ]; then
 		[ -f ../fw-modem/modem.mdt ] || { echo "build.sh: MODEM=1 needs ../fw-modem/modem.mdt" >&2; exit 1; }
 		../devices/redwood/tools/modem_firmware.py --dtb ../devices/redwood/prebuilt/device-tree.dtb --firmware-dir ../fw-modem \
 			--node /soc/qcom,mss@4080000 >/dev/null
@@ -1534,7 +1552,7 @@ PYTHON
 		    sysroot/fw/sdx55m "${x55_efs_args[@]}"
 		# ... and the firmware partition's image/ (its modem_pr/mcfg carrier configurations), which the X55 reads over TFTP
 		# (hakios.munch_x55.c; fw-modem/image, pulled read only from the phone's /vendor/firmware_mnt/image)
-		if [ -d ../fw-modem/image ] && [ -z "$MODEM" ]; then
+		if [ -d ../fw-modem/image ] && { is_munch || [ "${MODEM:-0}" != 1 ]; }; then
 			rm -rf sysroot/fw/image && cp -R ../fw-modem/image sysroot/fw/image
 		fi
 	fi
