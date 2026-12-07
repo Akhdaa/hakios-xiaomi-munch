@@ -110,6 +110,8 @@ say(const char *format, ...)
 #define THERMAL_BATTERY_WARM    450
 #define THERMAL_BATTERY_HOT     500
 #define THERMAL_BATTERY_DANGER  580
+#define THERMAL_BATTERY_MAX_VALID 800   /* tenths of C: at or above, a gauge glitch */
+#define THERMAL_BATTERY_STOP_MS 2000    /* thermal_battery_stop holds this long before the stop */
 
 /* made by tools/dt-thermal.py from the phone's device tree: name, block, sensor, slow down at, gives up at (millidegrees) */
 struct sensor_info {
@@ -413,9 +415,35 @@ look(void)
 	int level = hottest >= 1000 ? 3 : hottest >= 900 ? 2 : hottest >= 800 ? 1 : 0;
 	int battery = INT32_MIN, rising = -1;
 	enum thermal_managed_exit managed_exit = THERMAL_MANAGED_CONTINUE;
-	const bool battery_valid = munch_thermal && hakios_battery_fresh_temperature(&battery);
-	const bool battery_hot = battery_valid && thermal_battery_stop != 0 &&
-	    battery >= (int)thermal_battery_stop * 10;
+	bool battery_valid = munch_thermal && hakios_battery_fresh_temperature(&battery);
+	static unsigned implausible_battery_logs;
+	static uint64_t battery_over_since_ms;
+
+	/*
+	 * A gauge reading of 80 C or more is an open-circuit glitch (125.0 C), not the battery: ignore it. The
+	 * battery stop also needs THERMAL_BATTERY_STOP_MS at or above thermal_battery_stop, not one sample.
+	 * Based on printlndarling/hakios-thyme 8551993 (hakios.thyme_thermal.c).
+	 */
+	if (battery_valid && battery >= THERMAL_BATTERY_MAX_VALID) {
+		if (implausible_battery_logs < 8) {
+			implausible_battery_logs++;
+			text_of(one, sizeof(one), battery);
+			say("thermal: ignoring implausible battery reading %s C\n", one);
+		}
+		battery_valid = false;
+		battery = INT32_MIN;
+	}
+	bool battery_hot = false;
+	if (battery_valid && thermal_battery_stop != 0 && battery >= (int)thermal_battery_stop * 10) {
+		const uint64_t over_now_ms = elapsed_ns(now, 0) / NSEC_PER_MSEC;
+
+		if (battery_over_since_ms == 0) {
+			battery_over_since_ms = over_now_ms ? over_now_ms : 1;
+		}
+		battery_hot = over_now_ms - battery_over_since_ms >= THERMAL_BATTERY_STOP_MS;
+	} else {
+		battery_over_since_ms = 0;
+	}
 	const bool managed = thermal_rise_stop == 2 && battery_valid;
 
 	if (thermal_rise_stop != 0) {
@@ -502,8 +530,8 @@ check_stop:
 		}
 		if (battery_hot) {
 			text_of(one, sizeof(one), battery);
-			say("thermal: battery reads %s C at thermal_battery_stop=%u: back to the loader\n",
-			    one, thermal_battery_stop);
+			say("thermal: battery reads %s C at thermal_battery_stop=%u for %d ms: back to the loader\n",
+			    one, thermal_battery_stop, THERMAL_BATTERY_STOP_MS);
 		} else if (rise_exit) {
 			const struct thermal_rise_observation *trip = &rise_guard.trip;
 
