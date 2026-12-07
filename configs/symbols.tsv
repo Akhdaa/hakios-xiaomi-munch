@@ -456,7 +456,7 @@ MUNCH_MODEM_IMPL	arg	munch_modem_impl	Loader	klu	hakios.munch_modem.c,loader.c,m
 MUNCH_MODEM_IMPL2_DUMP	arg	munch_modem_impl2_dump	User space	k	hakios.munch_pcie2.c	Answer X55 Sahara crash dumps with bounded RAM diagnostics and restart the image list (impl=2, default 1)
 MUNCH_MODEM_IPV6	arg	munch_modem_ipv6	User space	ku	hakios.munch_x55.c,hk_telephony.m,net_test.m	Select an IPv6 PDN on IP_HW0 when modem data is enabled
 MUNCH_MODEM_KEEP	arg	munch_modem_keep	User space	k	hakios.munch_modem.c	
-MUNCH_MODEM_L23_ROUNDS	arg	munch_modem_l23_rounds	User space	k	hakios.munch_modem.c,hakios.munch_pcie2.c	Number of PME requests during mission PM.
+MUNCH_MODEM_L23_ROUNDS	arg	munch_modem_l23_rounds	User space	k	hakios.munch_modem.c,hakios.munch_pcie2.c	Number of PME requests during mission PM (1..15)
 MUNCH_MODEM_LIVE_HANDOFF	arg	munch_modem_live_handoff	User space	k	hakios.munch_x55.c	Keep the live AMSS link with the legacy SIM profile L0 vote
 MUNCH_MODEM_LOC	arg	munch_modem_loc	User space	ku	gnss_feed.m,hakios.munch_x55.c,loc_enable.m	
 MUNCH_MODEM_M3_LINUX	arg	munch_modem_m3_linux	User space	k	hakios.munch_x55.c	

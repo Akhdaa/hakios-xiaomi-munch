@@ -16517,13 +16517,14 @@ pcie2_pm_cycle(bool mission)
 		if (mission && !android_pm && !d3hot) {
 			return EIO;
 		}
-		uint32_t rounds = android_pm ? 1 : 15;
+		/* Up to 15 PME_Turn_Off rounds until L23 ready, also with android_pm (see hakios.munch_modem.c). */
+		uint32_t rounds = 15;
 		bool ready = false;
 
 		if (mission) {
 			PE_parse_boot_argn("munch_modem_l23_rounds", &rounds, sizeof(rounds));
 			if (rounds == 0 || rounds > 15) {
-				rounds = android_pm ? 1 : 15;
+				rounds = 15;
 			}
 		}
 		for (unsigned round = 0; round < (mission ? rounds : 1u) && !ready; round++) {

@@ -2015,12 +2015,18 @@ pcie2_pm_cycle(bool mission)
 			put(dbi, CONF_COMMAND, rd(dbi + CONF_COMMAND) & 0xfffb);
 		}
 		bool d3hot = x55_pci_power(3, android_pm);
-		uint32_t l23_rounds = android_pm ? 1 : 3;
+		/*
+		 * Keep sending PME_Turn_Off until the X55 acknowledges with L23 ready, up to 15 rounds of 100 ms, as
+		 * dekefake/hackios-op8pro 37f3812 (instantnoodle_modem.c) does. A single round timed out now and then
+		 * (PM status 0xc0000400, runs 122/124/126/128); the link then trained only to Polling.Compliance and
+		 * every post-Sahara relink failed. With L23 ready (0xd0000a20) the relink comes up in 15 ms.
+		 */
+		uint32_t l23_rounds = 15;
 
-		/* munch_modem_l23_rounds=1  Number of PME requests during mission PM. */
+		/* munch_modem_l23_rounds=15  Number of PME requests during mission PM (1..15). */
 		PE_parse_boot_argn("munch_modem_l23_rounds", &l23_rounds, sizeof(l23_rounds));
 		if (l23_rounds == 0 || l23_rounds > 15) {
-			l23_rounds = android_pm ? 1 : 3;
+			l23_rounds = 15;
 		}
 		hakios_munch_modem_progress("%s: D3hot %s", phase, d3hot ? "confirmed" : "not confirmed, going on");
 		for (unsigned round = 0; round < (mission ? l23_rounds : 1u); round++) {
