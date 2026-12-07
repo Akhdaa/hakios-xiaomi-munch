@@ -1,3 +1,4 @@
+/* Based on xiongnemo/hakios-alioth a26de6c devices/redmi-k40/overlays/xnu/files/osfmk/arm64/gic_v3_irq.c. */
 /*
  * Minimal GICv3 support for generic (non-Apple) ARMv8 boards.
  *
@@ -15,14 +16,25 @@
  *     is attached (gic_v3_spi_attach()): configured, routed to the processor that
  *     attaches it, enabled, and its handler called in interrupt context for each
  *     one that arrives, before it is ended
- *   - any other interrupt that fires is masked and counted, until a real
- *     driver registers a handler for it
+ *   - any other interrupt that fires is masked (an LPI cannot be, here) and
+ *     counted, until a real driver registers a handler for it
  *
  * Every processor has its own CPU interface, redistributor frame and timer,
  * and sets them up for itself (gic_v3_irq_cpu_init(), from PE_init_cpu()).
  *
  * Registers come from the device tree node /arm-io/gic:
  *   reg = <distributor offset, size, redistributor offset, size>
+ *
+ * (W8, 12-06) The review round's fixes of upstream's copy of this file, from oosexgang/hakios-xnu-kernel common:
+ * 299eb9c9 "gic: an interrupt past 1023 (an extended SPI, an LPI) is ended and an extended SPI masked ...; a core
+ * started again gets its per-core setup again; the distributor's size ... checked and the walk cannot wrap; the SPI
+ * handler and detach agree with full barriers", 3409f9be "gic: an unowned extended SPI or LPI not masked through
+ * registers that are not its; a signal to a core with Aff0 of 16 or more", c3a08157 "gic: an SPI past the
+ * distributor's lines (GICD_TYPER) refused at attach", ef8f52ad "gic: an SPI's group, mode and trigger bits changed
+ * under the lock, not undone by another attach"; and of 8637bd1a "sleep: the system sleeps (syssleep=1)" the
+ * per-core shutdown that leaves the drivers' interrupts alone, the set-up again after CPU_ON and the sleeping boot
+ * processor's priority mask (gic_v3_irq_sleep_enter()). None of them acts on this phone's paths of today: it has no
+ * extended SPI or LPI, its Aff0 is 0, and a core is switched off within a run only for the system's sleep.
  */
 #include <mach/mach_types.h>
 #include <kern/debug.h>
@@ -53,9 +65,10 @@
 #define GICD_IPRIORITYR(n)      (0x0400 + (n))
 #define GICD_ICFGR(n)           (0x0c00 + 4 * (n))
 #define GICD_IGRPMODR(n)        (0x0d00 + 4 * (n))
-#define GICD_TYPER              0x0004
-#define GICD_ICENABLERE(n)     (0x1400 + 4 * (n))
 #define GICD_IROUTER(n)         (0x6000 + 8 * (n))
+#define GICD_ICENABLERE(n)      (0x1400 + 4 * (n))  /* the extended SPIs', from GIC_INTID_ESPI_MIN on */
+#define GICD_TYPER              0x0004      /* [4:0] ITLinesNumber: SPIs up to 32 * (N + 1) - 1 */
+#define GICD_SIZE_LEAST         0x10000     /* every register above lies in the first 64 KB */
 
 #define GICR_FRAME_SIZE         0x20000     /* RD_base + SGI_base per CPU */
 #define GICR_TYPER              0x0008
@@ -77,14 +90,24 @@
 #define GIC_INTID_VTIMER        27          /* EL1 virtual timer PPI */
 #define GIC_INTID_SPI_MIN       32
 #define GIC_INTID_SPURIOUS_MAX  1023
-#define GIC_INTID_ESPI_MIN      4096
 #define GIC_INTID_SPURIOUS_MIN  1020
+#define GIC_INTID_ESPI_MIN      4096        /* extended SPIs (GICv3.1): 4096 to 5119 */
 #define GIC_SPI_MOST            48          /* attached at a time */
 #define GIC_PRIORITY_DEFAULT    0xa0
 
 static vm_offset_t gicd_base, gicr_base;
+static uint32_t gic_intid_most = 1019;  /* the last INTID the distributor has, from GICD_TYPER */
 static vm_size_t   gicr_size;
 static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
+/*
+ * Its CPU interface and its redistributor's part set up (gic_v3_irq_cpu_init()), and not shut down since: a processor
+ * switched off for the system's sleep (gic_v3_irq_cpu_shutdown()) and started again on waking is set up again -- upstream
+ * saw one that was not wait for ever for its first signal, with its interrupts all disabled. (W8, from
+ * oosexgang/hakios-xnu-kernel common 8637bd1a: sleep: the system sleeps (syssleep=1).) Until 12-06 a processor this
+ * function had seen was never set up again; a core comes back here only from CPU_ON after CPU_OFF, which only the
+ * system's sleep does within a run (the idle states' power-down comes back through gic_v3_irq_cpu_resume()).
+ */
+static bool gic_cpu_up[MAX_CPUS];
 
 /*
  * Acknowledged, not yet EOI'd; 0: none. The signal between processors is interrupt 0 and reads
@@ -122,6 +145,8 @@ void gic_v3_spi_unmask(uint32_t intid);
 void gic_v3_spi_detach(uint32_t intid);
 uint64_t gic_v3_spi_count(uint32_t intid);
 void gic_v3_irq_cpu_shutdown(void);
+void gic_v3_irq_sleep_enter(void);
+void gic_v3_irq_sleep_exit(void);
 void gic_v3_irq_signal(uint32_t phys_id);
 void gic_v3_irq_signal_stop(uint32_t phys_id);
 
@@ -147,20 +172,29 @@ gic_mask(uint32_t intid)
 	} else if (intid >= GIC_INTID_ESPI_MIN && intid <= gic_espi_max) {
 		gic_write32(gicd_base + GICD_ICENABLERE((intid - GIC_INTID_ESPI_MIN) / 32), 1u << (intid % 32));
 	}
+	/*
+	 * (an extended SPI has registers of its own, which only a distributor that says it has extended SPIs has; written
+	 * as if it were an SPI, its bit landed on others -- the active or the priority registers -- or past the
+	 * distributor's mapping. An LPI the firmware left enabled is switched on in a table in memory, not in the
+	 * distributor: it is only counted. From oosexgang/hakios-xnu-kernel common 3409f9be and 299eb9c9.)
+	 */
 }
 
 /*
- * A software-generated interrupt for the processor with that MPIDR (its two
- * low affinity fields, as in the device tree's "reg").
- * ICC_SGI1R_EL1: Aff1 in [23:16], the interrupt in [27:24], and in [15:0] a
- * bit for every Aff0 addressed -- which is why Aff0 has to be below 16.
+ * A software-generated interrupt for the processor with that MPIDR (its
+ * affinity fields, as in the device tree's "reg").
+ * ICC_SGI1R_EL1: Aff2 in [39:32], Aff1 in [23:16], the interrupt in [27:24], and in [15:0] a bit for every Aff0
+ * addressed within the range of sixteen RS in [47:44] says. (An Aff0 of 16 or more: its range in RS, else the signal
+ * goes to another core, or to none. From oosexgang/hakios-xnu-kernel common 3409f9be: gic: ... a signal to a core
+ * with Aff0 of 16 or more.)
  */
 static void
 gic_send_sgi(uint32_t phys_id, uint32_t sgi)
 {
-	uint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff;
+	uint64_t aff0 = phys_id & 0xff, aff1 = (phys_id >> 8) & 0xff, aff2 = (phys_id >> 16) & 0xff;
 
-	__builtin_arm_wsr64("ICC_SGI1R_EL1", ((uint64_t)sgi << 24) | (aff1 << 16) | (1ULL << (aff0 & 15)));
+	__builtin_arm_wsr64("ICC_SGI1R_EL1", ((aff0 >> 4) << 44) | ((uint64_t)sgi << 24) | (aff2 << 32) | (aff1 << 16) |
+	    (1ULL << (aff0 & 15)));
 	__builtin_arm_isb(ISB_SY);
 }
 
@@ -236,7 +270,9 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	struct gic_spi *slot = NULL;
 	uint32_t config;
 
-	if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid >= GIC_INTID_SPURIOUS_MIN || handler == NULL) {
+	/* (past the distributor's lines: never raised, and its registers ignore writes -- c3a08157) */
+	if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid >= GIC_INTID_SPURIOUS_MIN || intid > gic_intid_most ||
+	    handler == NULL) {
 		return KERN_INVALID_ARGUMENT;
 	}
 	simple_lock(&gic_spi_lock, LCK_GRP_NULL);
@@ -257,8 +293,12 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	slot->context = context;
 	slot->count = 0;
 	os_atomic_store(&slot->intid, intid, release);
-	simple_unlock(&gic_spi_lock);
 
+	/*
+	 * (the group, its mode and the trigger are bits in words that 32, or 16, interrupts share: read, changed and written
+	 * back under the lock, so that two drivers attaching at once on two processors do not undo each other's. From
+	 * oosexgang/hakios-xnu-kernel common ef8f52ad.)
+	 */
 	gic_v3_spi_mask(intid);
 	gic_write32(gicd_base + GICD_ICPENDR(intid / 32), 1u << (intid % 32));
 	gic_write32(gicd_base + GICD_ICACTIVER(intid / 32), 1u << (intid % 32));
@@ -269,6 +309,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	gic_write32(gicd_base + GICD_ICFGR(intid / 16), config | (edge ? 2u : 0u) << (intid % 16 * 2));
 	/* GICD_IROUTER: Aff3 in [39:32], Aff2.Aff1.Aff0 in [23:0]; bit 31 (any processor) clear */
 	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);
+	simple_unlock(&gic_spi_lock);
 	gic_distributor_settle();
 	gic_v3_spi_unmask(intid);
 	return KERN_SUCCESS;
@@ -374,30 +415,79 @@ gic_v3_irq_quiesce(void)
 }
 
 /*
- * This processor is leaving for good: the firmware is about to be asked to switch it off
- * (psci_smp_cpu_off(), and the boot processor in the loader's stub when the kernel has a core of
- * its own). Nothing may be left that could interrupt it. The redistributor outlives the core, and
- * so does what is pending in it: the "stop" signal that reached a core whose interrupts were off
- * (every core is in that state while another one panics), or its timer. A core asked to go with
- * an interrupt pending and the CPU interface still passing it on does not go cleanly, and the
- * next kernel that is started on it hangs.
+ * This processor is leaving: the firmware is about to be asked to switch it off (psci_smp_cpu_off(), the boot processor
+ * in the loader's stub when the kernel has a core of its own, and each other one for the system's sleep). Nothing may be
+ * left that could interrupt it. The redistributor outlives the core, and so does what is pending in it: the "stop" signal
+ * that reached a core whose interrupts were off (every core is in that state while another one panics), or its timer. A
+ * core asked to go with an interrupt pending and the CPU interface still passing it on does not go cleanly, and the next
+ * kernel that is started on it hangs.
+ *
+ * Only this processor's part: the drivers' shared interrupts are the system's, and go with it (gic_v3_irq_quiesce(), by
+ * whoever ends it: psci_smp_cpu_off() and loader_return.c's loader_jump() call it first). Upstream's core that went to
+ * sleep took them all with it, and the system woke without its storage's, its screen's or its touch's. (W8, from
+ * oosexgang/hakios-xnu-kernel common 8637bd1a: sleep: the system sleeps (syssleep=1). Every way to the end of the
+ * system quiesces as before; only a core going to sleep -- psci_smp_cpu_sleep(), syssleep=1 -- leaves them.)
  */
 void
 gic_v3_irq_cpu_shutdown(void)
 {
 	vm_offset_t gicr;
+	int cpu;
 
 	if (gicd_base == 0) {
 		return;
 	}
-	gic_v3_irq_quiesce();
-	gicr = gicr_cpu_base[cpu_number()];
+	cpu = cpu_number();
+	if (gic_active_iar[cpu] != 0) {
+		__builtin_arm_wsr64("ICC_EOIR1_EL1", gic_active_iar[cpu] & ~GIC_IAR_TAKEN);
+		__builtin_arm_isb(ISB_SY);
+		gic_active_iar[cpu] = 0;
+	}
+	gicr = gicr_cpu_base[cpu];
 	if (gicr != 0) {
 		gic_write32(gicr + GICR_ICENABLER0, 0xffffffffu);
 		gic_write32(gicr + GICR_ICPENDR0, 0xffffffffu);
 		gic_write32(gicr + GICR_ICACTIVER0, 0xffffffffu);
 	}
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 0);
+	__builtin_arm_isb(ISB_SY);
+	gic_cpu_up[cpu] = false;        /* started again (the system's wake), it is set up again */
+}
+
+/*
+ * The system's sleep, on the boot processor alone (psci_smp.c psci_smp_sleep_boot_cpu(), syssleep=1): of its interrupts
+ * only its own virtual timer may wake it, which it sets itself to look at the power button and the clock. Every other
+ * interrupt -- the devices', the other processors' signals -- has the default priority, which the priority mask then
+ * holds back: it stays pending in the distributor and is taken once the system is awake, and the processor's WFI is not
+ * ended by it meanwhile (it would be, whatever PSTATE masks, by anything the CPU interface signals). (W8, from
+ * oosexgang/hakios-xnu-kernel common 8637bd1a: sleep: the system sleeps (syssleep=1).)
+ */
+#define GIC_PRIORITY_SLEEP_TIMER        0x00
+#define GIC_PRIORITY_SLEEP_MASK         0x40
+
+void
+gic_v3_irq_sleep_enter(void)
+{
+	vm_offset_t gicr = gicd_base != 0 ? gicr_cpu_base[cpu_number()] : 0;
+
+	if (gicr != 0) {
+		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_SLEEP_TIMER;
+	}
+	__builtin_arm_dsb(DSB_SY);
+	__builtin_arm_wsr64("ICC_PMR_EL1", GIC_PRIORITY_SLEEP_MASK);
+	__builtin_arm_isb(ISB_SY);
+}
+
+void
+gic_v3_irq_sleep_exit(void)
+{
+	vm_offset_t gicr = gicd_base != 0 ? gicr_cpu_base[cpu_number()] : 0;
+
+	if (gicr != 0) {
+		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+	}
+	__builtin_arm_dsb(DSB_SY);
+	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
 	__builtin_arm_isb(ISB_SY);
 }
 
@@ -437,11 +527,12 @@ gic_find_redistributor(void)
 	/* GICR_TYPER[63:32] packs Aff3.Aff2.Aff1.Aff0 */
 	uint32_t affinity = (uint32_t)(((mpidr >> 32) & 0xff) << 24 | (mpidr & 0xffffff));
 
-	for (vm_offset_t frame = gicr_base; frame + GICR_FRAME_SIZE <= gicr_base + gicr_size; frame += GICR_FRAME_SIZE) {
-		uint64_t typer = *(volatile uint64_t *)(frame + GICR_TYPER);
+	/* (by the distance from the start: a sum of addresses could wrap around -- 299eb9c9) */
+	for (vm_size_t at = 0; gicr_size >= GICR_FRAME_SIZE && at <= gicr_size - GICR_FRAME_SIZE; at += GICR_FRAME_SIZE) {
+		uint64_t typer = *(volatile uint64_t *)(gicr_base + at + GICR_TYPER);
 
 		if ((uint32_t)(typer >> 32) == affinity) {
-			return frame;
+			return gicr_base + at;
 		}
 		if (typer & GICR_TYPER_LAST) {
 			break;
@@ -450,7 +541,12 @@ gic_find_redistributor(void)
 	panic("gic: no redistributor for MPIDR 0x%llx", mpidr);
 }
 
-/* Per-CPU bring-up: every processor calls this for itself, the boot processor first. */
+/*
+ * Per-CPU bring-up: every processor calls this for itself, the boot processor first. The device tree's node is read
+ * once, by the boot processor; the rest is done every time a processor comes up, also one that the firmware switched
+ * off (gic_v3_irq_cpu_shutdown(): the system's sleep) and has started again -- its CPU interface and its
+ * redistributor were left with everything off. (299eb9c9, 8637bd1a; a processor already up returns at once.)
+ */
 void
 gic_v3_irq_cpu_init(void)
 {
@@ -469,20 +565,34 @@ gic_v3_irq_cpu_init(void)
 			panic("gic: no usable /arm-io/gic node in the device tree");
 		}
 		uint64_t const *reg = prop;
-		vm_offset_t soc_base = pe_arm_get_soc_base_phys();
+		uint64_t soc_base = pe_arm_get_soc_base_phys(), gicd_phys, gicr_phys, end;
 
+		/*
+		 * (a distributor smaller than its registers, or a place that wraps around, is refused rather than written
+		 * past -- from oosexgang/hakios-xnu-kernel common 299eb9c9)
+		 */
+		if (reg[1] < GICD_SIZE_LEAST || __builtin_add_overflow(soc_base, reg[0], &gicd_phys) ||
+		    __builtin_add_overflow(gicd_phys, reg[1], &end) || __builtin_add_overflow(soc_base, reg[2], &gicr_phys) ||
+		    __builtin_add_overflow(gicr_phys, reg[3], &end)) {
+			panic("gic: the device tree's /arm-io/gic reg is unusable: distributor 0x%llx size 0x%llx, "
+			    "redistributors 0x%llx size 0x%llx", reg[0], reg[1], reg[2], reg[3]);
+		}
 		simple_lock_init(&gic_spi_lock, 0);
-		gicd_base = ml_io_map(soc_base + reg[0], reg[1]);
-		gicr_base = ml_io_map(soc_base + reg[2], reg[3]);
+		gicd_base = ml_io_map(gicd_phys, reg[1]);
+		gicr_base = ml_io_map(gicr_phys, reg[3]);
 		gicr_size = reg[3];
 		if (gicd_base == 0 || gicr_base == 0) {
 			panic("gic: cannot map the distributor/redistributor");
 		}
 		uint32_t typer = gic_read32(gicd_base + GICD_TYPER);
+		uint32_t most = 32 * ((typer & 0x1f) + 1) - 1;
 
+		gic_intid_most = MIN(most, GIC_INTID_SPURIOUS_MIN - 1);
 		if ((typer & (1u << 8)) && reg[1] >= GICD_ICENABLERE(31) + sizeof(uint32_t)) {
 			gic_espi_max = GIC_INTID_ESPI_MIN - 1 + 32 * ((typer >> 27) + 1);
 		}
+	} else if (gic_cpu_up[cpu]) {
+		return;                 /* already set up, and not shut down since */
 	}
 
 	/* System-register CPU interface */
@@ -544,6 +654,7 @@ gic_v3_irq_cpu_init(void)
 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
 	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
 	__builtin_arm_isb(ISB_SY);
+	gic_cpu_up[cpu] = true;
 
 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",

@@ -225,3 +225,67 @@
  	} else {
  		kr = kIOReturnBadArgument;
  	}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6905,7 +6905,22 @@
+ 		 */
+ 		static TUNABLE(uint32_t, xpcproxy_idversion, "xpcproxy_idversion", 0);
+ 
+-		if (xpcproxy_idversion || strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) != 0) {
++		/* Based on xiongnemo/hakios-alioth a26de6c devices/redmi-k40/xnu-device.patch.
++		 * Preserve the version only for launchd's xpcproxy from the system volume.
++		 */
++		static TUNABLE(uint32_t, xpcproxy_strict, "xpcproxy_strict", 0);
++		bool preserve_version = !xpcproxy_idversion && strncmp(p->p_comm, "xpcproxy", sizeof(p->p_comm)) == 0;
++
++		if (preserve_version && xpcproxy_strict) {
++			proc_t self = current_proc();
++			preserve_version = proc_ppid(self) == 1 && self->p_textvp != NULLVP &&
++			    rootvnode != NULLVP && vnode_mount(self->p_textvp) == vnode_mount(rootvnode);
++			static volatile SInt32 denied;
++			if (!preserve_version && denied < 16 && OSIncrementAtomic(&denied) <= 16) {
++				printf("exec: xpcproxy identity version renewed (xpcproxy_strict=1)\n");
++			}
++		}
++		if (!preserve_version) {
+ 			proc_setpidversion(p, OSIncrementAtomic(&nextpidversion));
+ 		}
+ 	}
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,9 @@
+  * Boot-arg syssleep=1 gives the old behaviour back.
+  */
+ static uint32_t         gSleepDisabledFlag = 1;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++extern "C" bool         hakios_sleep_allowed(void);
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -7396,7 +7399,11 @@
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
+-		if (gSleepDisabledFlag) {
++		if (gSleepDisabledFlag
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++		    || !hakios_sleep_allowed()
++#endif
++		    ) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+ 		}
+diff --git a/iokit/conf/files b/iokit/conf/files
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -96,6 +96,7 @@
+ # end of the HakiOS drivers
+ iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
+ iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
++iokit/Kernel/MiniIOReport.cpp			optional iokitcpp
+ iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+ 
+ iokit/Kernel/IOCPU.cpp					optional iokitcpp

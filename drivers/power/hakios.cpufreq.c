@@ -1,3 +1,4 @@
+/* Based on xiongnemo/hakios-alioth 88691a0 devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.cpufreq.c. */
 /* Ported from xiongnemo/hakios-alioth 86bf981 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.cpufreq.c), APSL 2.0. */
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.cpufreq.c), APSL 2.0.
@@ -240,6 +241,43 @@ gov_ceiling_row(uint32_t domain, uint32_t row, uint32_t ceiling_khz)
 		row--;
 	}
 	return row;
+}
+
+/*
+ * (2026-12-06, W8) The system's sleep (syssleep=1, osfmk/arm64/psci_smp.c psci_sleep_clock_hook): the boot processor's
+ * group at its lowest row for as long as it sleeps, and its votes back as they were on waking -- an A77 waiting in WFI at
+ * a high row and voltage leaks much of what the sleep saves (upstream common 8637bd1a left it out). Called with
+ * interrupts off and every other core switched off, so nothing else writes the group's votes meanwhile: the words are
+ * saved and written back as they were, with no lock (apply_row_locked()'s mutex may not be taken there; the thermal
+ * cap and the screen's rows are therefore untouched -- what was voted comes back). sleep_clock=0: not set.
+ */
+extern void (*psci_sleep_clock_hook)(bool asleep);
+static uint32_t sleep_saved[4];
+static uint32_t sleep_saved_domain = EPSS_DOMAINS;
+
+static void
+sleep_clock(bool asleep)
+{
+	uint32_t domain = domain_of((uint32_t)__builtin_arm_rsr64("MPIDR_EL1"));
+	uint32_t words;
+
+	if (domain >= EPSS_DOMAINS || gov_base[domain] == 0) {
+		return;
+	}
+	words = gov_vote_words[domain];
+	if (asleep) {
+		for (uint32_t i = 0; i < words && i < 4; i++) {
+			sleep_saved[i] = *(volatile uint32_t *)(gov_base[domain] + EPSS_PERF_STATE + 4 * i);
+		}
+		sleep_saved_domain = domain;
+		epss_write(domain, gov_bottom[domain]);
+	} else if (sleep_saved_domain == domain) {
+		for (uint32_t i = 0; i < words && i < 4; i++) {
+			*(volatile uint32_t *)(gov_base[domain] + EPSS_PERF_STATE + 4 * i) = sleep_saved[i];
+		}
+		sleep_saved_domain = EPSS_DOMAINS;
+	}
+	__builtin_arm_dsb(15);
 }
 
 /* Lowest permitted row that can meet a load estimate. */
@@ -1325,6 +1363,18 @@ hakios_cpufreq_init(void)
 		}
 	}
 	printf("cpufreq: on core %u a loop ran at %u, now at %u\n", here, before, loop_speed());
+
+	{
+		uint32_t sleep_on = 0, clock_on = 1;
+
+		PE_parse_boot_argn("syssleep", &sleep_on, sizeof(sleep_on));
+		PE_parse_boot_argn("sleep_clock", &clock_on, sizeof(clock_on));
+		if (sleep_on && clock_on) {
+			psci_sleep_clock_hook = sleep_clock;
+			printf("cpufreq: sleep_clock=1: save the boot group's votes and use its lowest permitted row in sleep\n");
+		}
+	}
+
 	{
 		uint32_t gov = hakios_soc_is("sm8250") ? 1 : 0;
 		thread_t thread;

@@ -1,3 +1,4 @@
+/* Based on xiongnemo/hakios-alioth a26de6c devices/redmi-k40/overlays/xnu/files/osfmk/arm64/loader_return.c. */
 /* APSS watchdog lease adapted from printlndarling/hakios-thyme dc1cc4e. */
 /* OTG quiesce from xiongnemo/hakios-alioth 086d6e3. */
 /* Threaded X55 shutdown follows JopangJovan/hackios-xnu-kernel-umi 4b09a24 (APSL 2.0). */
@@ -110,6 +111,13 @@ static char     loader_log_scratch[LOADER_LOG_RING];
  * writing one. The lock is of the simplest kind, good from the first line of C code to the
  * last of a panic; whoever cannot have it for a long while (its holder is gone: a panic
  * inside this very function) goes ahead without it.
+ *
+ * It holds its holder's MPIDR affinity, plus one (0: free), read from the processor itself and so there from the first
+ * instruction: a processor that finds it holds the lock already (a panic while it was writing) goes ahead at once. And
+ * once somebody has waited the long while in vain, nobody waits for it again: the processor that holds it is not coming
+ * back, and without that every later character, of every processor, would wait as long -- upstream saw hours for the
+ * rest of a log. (From oosexgang/hakios-xnu-kernel common 299eb9c9: loader_return: the log's lock knows its holder and,
+ * once timed out, is not waited for again.)
  */
 static uint32_t loader_log_lock;
 static bool loader_log_lock_broken;
@@ -919,12 +927,9 @@ memory_report(void)
 	hakios_adreno_minute();                /* (and how warm the GPU is, if it is in use) */
 }
 
-/* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */
 static void
-hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+hv_wdt_feed(void)
 {
-	uint64_t deadline;
-
 	if (hv_wdt_enabled) {
 		register uint64_t x0 __asm__("x0") = VIRT_WDT_PET;
 		register uint64_t x1 __asm__("x1") = 0;
@@ -938,6 +943,34 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		apss_wdt[APSS_WDT_RST] = 1;
 		__asm__ volatile ("dsb sy" : : : "memory");
 	}
+}
+
+/*
+ * For the boot processor while the system sleeps (psci_smp.c psci_smp_sleep_boot_cpu(), syssleep=1), when no thread call
+ * runs: the watchdog fed and the heartbeat raised (FEED), as hv_wdt_pet() does, so that neither the hypervisor nor a
+ * watching loader takes a sleeping kernel for a hung one. Says whether the host has asked for the run to end: the system
+ * wakes for that, and loader_stop_poll() ends the run as usual a second later. Interrupts off, nothing else running.
+ * (W8, from oosexgang/hakios-xnu-kernel common 8637bd1a: sleep: the system sleeps (syssleep=1).)
+ */
+bool hakios_sleep_alive(bool feed);
+
+bool
+hakios_sleep_alive(bool feed)
+{
+	if (feed) {
+		hv_wdt_feed();
+		loader_live.heartbeat++;
+	}
+	return loader_live.stop != 0;
+}
+
+/* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */
+static void
+hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint64_t deadline;
+
+	hv_wdt_feed();
 	if (++loader_live.heartbeat % MEMORY_REPORT_BEATS == 0) {
 		memory_report();
 	}

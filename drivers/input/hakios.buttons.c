@@ -1,3 +1,4 @@
+/* Based on xiongnemo/hakios-alioth a26de6c devices/redmi-k40/overlays/xnu/files/bsd/dev/umi_keys.c. */
 /*
  * The buttons of the POCO X5 Pro (redwood) -- power, volume up, volume down -- as a source of
  * button records for /dev/hakios-touch (sys/hakios.input.h). Only with boot-arg buttons=1:
@@ -51,6 +52,7 @@
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.version.h>
@@ -256,7 +258,17 @@ static uint8_t pon_subtype = PON_SUBTYPE_HLOS, pon_kpdpwr = PON_KPDPWR, pon_resi
 
 /* Ported from xiongnemo/hakios-alioth 8c3ae66 overlays/xnu/files/bsd/dev/umi_keys.c. */
 extern bool hakios_munch_panel_dark(void) __attribute__((weak));
-static uint32_t keys_dark_ms;
+static uint32_t keys_dark_ms, keys_let_go;
+#define KEY_LET_GO_MS 1000
+#define USBIN_VBUS_PRESENT (1u << 4)
+
+static struct peripheral sleep_usbin = { .name = "PM8150B USB input", .id = 0x213 };
+static bool sleep_keys_ready;
+volatile bool hakios_buttons_sleep_woke;
+
+bool hakios_buttons_sleep_ready(void);
+int hakios_buttons_sleep_power(void);
+int hakios_buttons_sleep_vbus(void);
 
 #define POLL_MS                 16
 #define MINUTE_TICKS            (60 * 1000 / POLL_MS)
@@ -268,6 +280,7 @@ static struct button {
 	bool            live;           /* it has been seen released */
 	bool            last;           /* the look before this one */
 	bool            down;           /* as reported */
+	uint64_t        unread_since;   /* first failed status read with a key held */
 	uint64_t        since;          /* when it went down */
 	uint32_t        presses;
 } power = { .name = "power", .record = HAKIOS_BUTTON_LOCK },
@@ -295,6 +308,7 @@ button_look(struct button *b, bool pressed)
 	bool steady = pressed == b->last;
 	char when[64];
 
+	b->unread_since = 0;
 	b->last = pressed;
 	if (!b->usable || !steady) {
 		return;
@@ -322,6 +336,57 @@ button_look(struct button *b, bool pressed)
 	hakios_touch_post(pressed ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, b->record, 0, 0);
 }
 
+bool
+hakios_buttons_sleep_ready(void)
+{
+	return os_atomic_load(&sleep_keys_ready, acquire) && power.live;
+}
+
+/* The sleeping CPU polls the read-only observer for both wake sources. */
+int
+hakios_buttons_sleep_power(void)
+{
+	uint8_t status;
+
+	if (!hakios_buttons_sleep_ready() || spmi_read(&pon, REG_RT_STATUS, &status, 1) != NULL) {
+		return -1;
+	}
+	return (status & pon_kpdpwr) != 0;
+}
+
+int
+hakios_buttons_sleep_vbus(void)
+{
+	uint8_t status;
+
+	if (!os_atomic_load(&sleep_keys_ready, acquire) || !sleep_usbin.found ||
+	    spmi_read(&sleep_usbin, REG_RT_STATUS, &status, 1) != NULL) {
+		return -1;
+	}
+	return (status & USBIN_VBUS_PRESENT) != 0;
+}
+
+/* A missing peripheral cannot leave its last reported key held indefinitely. */
+static void
+button_unread(struct button *b, bool giving_up)
+{
+	uint64_t now, deadline;
+
+	if (!keys_let_go || !b->down) {
+		return;
+	}
+	now = mach_absolute_time();
+	if (b->unread_since == 0) {
+		b->unread_since = now;
+	}
+	nanoseconds_to_absolutetime(KEY_LET_GO_MS * (uint64_t)NSEC_PER_MSEC, &deadline);
+	if (giving_up || now - b->unread_since >= deadline) {
+		b->down = b->last = false;
+		hakios_touch_post(HAKIOS_BUTTON_UP, b->record, 0, 0);
+		printf("buttons: %s released after failed reads (keys_let_go=1)\n", b->name);
+	}
+}
+
 /* One look at both peripherals. */
 static void
 buttons_poll(void)
@@ -333,20 +398,37 @@ buttons_poll(void)
 	if (power.usable || volume_down.usable) {
 		problem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
 		if (problem == NULL) {
+			if (hakios_buttons_sleep_woke) {
+				hakios_buttons_sleep_woke = false;
+				if (power.live && !power.down && !(status & pon_kpdpwr)) {
+					power.last = true;
+					button_look(&power, true);
+					power.last = false;
+					button_look(&power, false);
+					printf("buttons: replayed the power key that woke the system\n");
+				}
+			}
 			button_look(&power, status & pon_kpdpwr);
 			button_look(&volume_down, status & pon_resin);
-		} else if (said < 8) {
-			said++;
-			printf("buttons: reading %s: %s\n", pon.name, problem);
+		} else {
+			button_unread(&power, false);
+			button_unread(&volume_down, false);
+			if (said < 8) {
+				said++;
+				printf("buttons: reading %s: %s\n", pon.name, problem);
+			}
 		}
 	}
 	if (volume_up.usable) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
 		if (problem == NULL) {
 			button_look(&volume_up, !(status & GPIO_LEVEL));
-		} else if (said < 8) {
-			said++;
-			printf("buttons: reading %s: %s\n", pin.name, problem);
+		} else {
+			button_unread(&volume_up, false);
+			if (said < 8) {
+				said++;
+				printf("buttons: reading %s: %s\n", pin.name, problem);
+			}
 		}
 	}
 }
@@ -474,6 +556,10 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	printf("buttons: step 2: look through the arbiter's table for the channels of the two peripherals\n");
 	find_channel(&pon, channels);
 	find_channel(&pin, channels);
+	uint32_t sleep_on = 0;
+	if (hakios_soc_is("sm8250") && PE_parse_boot_argn("syssleep", &sleep_on, sizeof(sleep_on)) && sleep_on) {
+		find_channel(&sleep_usbin, channels);
+	}
 	if (steps < 3) {
 		goto out;
 	}
@@ -511,6 +597,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 
 	printf("buttons: step 5: watching%s%s%s, every %u ms: power is the side button\n", power.usable ? " power" : "",
 	    volume_up.usable ? " volume-up" : "", volume_down.usable ? " volume-down" : "", POLL_MS);
+	os_atomic_store(&sleep_keys_ready, sleep_on != 0 && power.usable, release);
 	for (unsigned tick = 1;; tick++) {
 		buttons_poll();
 		/* once early on as well: a short run is to say what the reads cost too */
@@ -518,6 +605,9 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			say_summary();
 		}
 		if (bus.failed >= 1000 && bus.failed * 2 > bus.reads) {
+			button_unread(&power, true);
+			button_unread(&volume_down, true);
+			button_unread(&volume_up, true);
 			printf("buttons: more than half of %llu reads have failed: giving up\n", bus.reads);
 			break;
 		}
@@ -525,6 +615,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		    keys_dark_ms : POLL_MS, NSEC_PER_MSEC);
 	}
 out:
+	os_atomic_store(&sleep_keys_ready, false, release);
 	if (steps < 5) {
 		printf("buttons: stopping here (buttons_steps=%u)\n", steps);
 	}
@@ -980,6 +1071,7 @@ hakios_buttons_init(void)
 	uint32_t enabled = 0, steps = 5;
 	thread_t thread;
 
+	PE_parse_boot_argn("keys_let_go", &keys_let_go, sizeof(keys_let_go));
 	PE_parse_boot_argn("keys_dark_ms", &keys_dark_ms, sizeof(keys_dark_ms));
 	if (keys_dark_ms < 20 || keys_dark_ms > 100) {
 		keys_dark_ms = 0;
