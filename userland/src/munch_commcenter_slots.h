@@ -7,7 +7,7 @@
 #define MUNCH_COMMCENTER_SLOTS_H
 
 #include <stdbool.h>
-#include <sys/hakios.munch_sim.h>
+#include "../../xnu/files/bsd/sys/hakios.munch_sim.h"
 
 struct munch_cc_slots {
     unsigned physical[X55_SIM_LINES]; /* Indexed by logical slot minus one. */
