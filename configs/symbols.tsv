@@ -84,6 +84,7 @@ AT_HOME	arg	at_home	User space	u	inject_at.c	Route AssistiveTouch Home to /dev/h
 AUTOUNLOCK	arg	autounlock	User space	u	inject_sb.c	
 BASEBAND	arg	baseband	Loader	klu	hakios.munch_x55.c,init.c,loader.c	
 BATTERY	arg	battery	Audio and battery	kl	hakios.adsp.c,hakios.battery.c,hakios.munch_battery.c,loader.c	
+BATTERY_TIME	arg	battery_time	Audio and battery	k	hakios.battery.cpp	
 BATTMGR	arg	battmgr	Audio and battery	k	hakios.adsp.c	every property once, for the log (which number is which on this phone's firmware)
 BB_STATE	arg	bb_state	User space	k	hakios.munch_baseband.cpp	1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0.
 BL_AUTO_PCT	arg	bl_auto_pct	GPU and display	k	MiniIOMobileFramebuffer.cpp	
@@ -129,6 +130,7 @@ CAM_VBLANK	arg	cam_vblank	Cameras	k	hakios.camera.c
 CBLOG	arg	cblog	User space	u	inject.c	CoreBrightness's own words on the console
 CC_FADE	arg	cc_fade	User space	u	inject_sb.c	
 CELL_IPV4_GUARD	arg	cell_ipv4_guard	Cellular	k	hakios.cell.c	route only IPv4 unicast, validate local DHCP, and refresh changed leases (upstream 41e9deb0 and 95e2d6d2)
+CLOCK_FLOOR	arg	clock_floor	CPU, memory and boot	k	GenericARMPE.cpp	
 CORENFC	arg	corenfc	NFC and sensors	u	corenfc_server.m	Core NFC service is enabled when nfc=2. Set 0 to disable the service.
 CORENFC_NDEF	arg	corenfc_ndef	NFC and sensors	u	corenfc_server.m	1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0.
 CPU0_RAM	arg	cpu0_ram	CPU, memory and boot	kl	loader.c,loader_return.c	Inherit the loader's untimed Munch APSS watchdog lease (default 0)
@@ -260,6 +262,7 @@ GPU_ANIM_FLOOR	arg	gpu_anim_floor	GPU and display	k	hakios.adreno.c	the lowest s
 GPU_CACHED	arg	gpu_cached	GPU and display	k	hakios.gpu.cpp	
 GPU_DCVS	arg	gpu_dcvs	GPU and display	k	hakios.adreno.c	
 GPU_EXACT	arg	gpu_exact	GPU and display	k	hakios.adreno.c	
+GPU_FIXES	arg	gpu_fixes	GPU and display	k	hakios.adreno.c	
 GPU_HWCG	arg	gpu_hwcg	GPU and display	k	hakios.adreno.c	
 GPU_INVAL_SCAN	arg	gpu_inval_scan	GPU and display	k	hakios.gpu.cpp	
 GPU_IRQ	arg	gpu_irq	GPU and display	k	hakios.adreno.c	
@@ -300,10 +303,12 @@ HFS_FPFS	arg	hfs_fpfs	CPU, memory and boot	k	(patch),ramfs.c	0 disables the HFS+
 HW	arg	hw	USB	ku	hakios.otg.c,hakios.usb.c,init.c,inject.c,inject_prefs.c,inject_sb.c,inject_search.m	
 IDLE_SET	arg	idle_set	User space	k	hakios.idle.h	
 IOKIT_MISS	arg	iokit_miss	CPU, memory and boot	k	(patch)	0 suppresses the bounded IOKit missing-provider class census. Default 1.
+IOREPORT	arg	ioreport	User space	k	MiniIOReport.cpp	
 IPA_INSPECT	arg	ipa_inspect	User space	u	ipa_inspect_boot.h	Show an IPA compatibility report before installation (RAM-only, default 0)
 IPA_SIGN	arg	ipa_sign	User space	u	ipainstall.m	
 JB	arg	jb	User space	u	init.c	an image with the prefix boots without it (the kit's start.bat asks at each boot)
 KEYS_DARK_MS	arg	keys_dark_ms	Touch and buttons	k	hakios.buttons.c	Poll buttons every 20–100 ms while the panel is blanked. Omit for the normal interval.
+KEYS_LET_GO	arg	keys_let_go	Touch and buttons	k	hakios.buttons.c	
 LANG	arg	lang	User space	u	init.c	Seed RAM preferences before launchd, for example zh-Hans or zh-Hant. Default is unset.
 LAYERCHECK	arg	layercheck	User space	u	inject_ui.c	
 LOADER_LEAVE	arg	loader_leave	Touch and buttons	k	hakios.input.c	Let root write 1 to kern.hakios.leave to return to the loader (default off)
@@ -445,7 +450,7 @@ MUNCH_FLIP	arg	munch_flip	User space	k	hakios.munch_flip.c
 MUNCH_LOC_ENABLE	arg	munch_loc_enable	User space	u	loc_enable.m	
 MUNCH_LOC_TEST	arg	munch_loc_test	User space	u	loc_enable.m	Permits unattended location authorization on a RAM-only test image
 MUNCH_MIC_DUAL	arg	munch_mic_dual	Audio and battery	k	hakios.mic.c	Selects the WCD938x two-channel handset route for mic=3/4 capture (default 0)
-MUNCH_MODEM	arg	munch_modem	User space	ku	hakios.munch_modem.c,hakios.munch_x55.c,hk_telephony.m,init.c,inject_sb.c,inject_sms.m,munch_cell_settings.m,munch_voice_phone.m,net_test.m	exercise the eSoC status handshake without bringing up PCIe
+MUNCH_MODEM	arg	munch_modem	CPU, memory and boot	ku	GenericARMPE.cpp,hakios.munch_modem.c,hakios.munch_x55.c,hk_telephony.m,init.c,inject_sb.c,inject_sms.m,munch_cell_settings.m,munch_voice_phone.m,net_test.m	exercise the eSoC status handshake without bringing up PCIe
 MUNCH_MODEM_AP2MDM	arg	munch_modem_ap2mdm	User space	k	hakios.munch_modem.c	
 MUNCH_MODEM_ASSIST	arg	munch_modem_assist	User space	ku	gnss_feed.m,hakios.munch_x55.c	Enables XTRA and UTC injection with munch_modem_loc
 MUNCH_MODEM_ATS	arg	munch_modem_ats	User space	k	hakios.munch_modem.c	
@@ -604,6 +609,8 @@ SCREEN_POWER	arg	screen_power	GPU and display	k	MiniIOMobileFramebuffer.cpp	Coor
 SEARCH_MODEL	arg	search_model	User space	u	inject_search.m	Return a file error when a canned Spotlight model is missing (default on for Munch, off elsewhere)
 SENSOR_DARK	arg	sensor_dark	User space	u	inject.c	1 samples orientation and light once per second while blanked. Default 0.
 SERIAL	arg	serial	Loader	l	loader.c	
+SLEEP_CLOCK	arg	sleep_clock	CPU, memory and boot	k	hakios.cpufreq.c	
+SLEEP_WAKE_AFTER	arg	sleep_wake_after	User space	k	psci_smp.c	
 SLPI	arg	slpi	NFC and sensors	ku	hakios.munch_slpi.c,inject.c	the ramps followed; cblog=1: and every message of CoreBrightness's written out, at all levels
 SLPI_AGAIN	arg	slpi_again	NFC and sensors	k	hakios.munch_slpi.c	
 SLPI_ALS_HZ	arg	slpi_als_hz	NFC and sensors	k	hakios.munch_slpi.c	
@@ -650,7 +657,7 @@ SURF_WRAP	arg	surf_wrap	GPU and display	k	MiniIOSurface.cpp
 SURFTRACE	arg	surftrace	GPU and display	k	MiniIOSurface.cpp	log the first N surfaces created (default 24)
 SURFTRACE_OF	arg	surftrace_of	GPU and display	k	MiniIOSurface.cpp	
 SWITCHER_WALLPAPER	arg	switcher_wallpaper	User space	u	inject_sb.c	
-SYSSLEEP	arg	syssleep	CPU, memory and boot	k	(patch)	
+SYSSLEEP	arg	syssleep	Touch and buttons	k	(patch),GenericARMPE.cpp,hakios.buttons.c,hakios.cpufreq.c	
 SYSTRACE	arg	systrace	CPU, memory and boot	k	(patch),user_exception_trace.c	
 SYSTRACE_NAME	arg	systrace_name	CPU, memory and boot	k	(patch)	
 TAP_TO_WAKE	arg	tap_to_wake	User space	u	inject_sb.c	1 retains the iOS initial setting. By default Munch seeds the switch off if it has no saved value.
@@ -673,7 +680,10 @@ TOUCH_DUMMY	arg	touch_dummy	Touch and buttons	k	hakios.munch_touch.c	Override th
 TOUCH_EDGE	arg	touch_edge	Touch and buttons	k	hakios.munch_touch.c	Latch falling edges in TLMM between polls
 TOUCH_EXIT	arg	touch_exit	Touch and buttons	k	hakios.input.c	
 TOUCH_FLIP	arg	touch_flip	Touch and buttons	k	hakios.goodix.c,hakios.munch_touch.c	
+TOUCH_GUARD	arg	touch_guard	Touch and buttons	k	hakios.input.c	
 TOUCH_LAT	arg	touch_lat	GPU and display	ku	HakiosMetalCA.m,MiniIOMobileFramebuffer.cpp,eagl.c,eagl_app.c,hakios.goodix.c,hakios.gpu.cpp,hakios.input.c,hakios.munch_touch.c,inject.c,inject_sb.c	a line for every wait of a program's for the GPU that took a millisecond or more ("tl: f KIND US at US"), for telling apart what holds a frame up
+TOUCH_LIFT	arg	touch_lift	Touch and buttons	k	hakios.goodix.c,hakios.munch_touch.c	
+TOUCH_LIFT_MS	arg	touch_lift_ms	Touch and buttons	k	hakios.goodix.c,hakios.munch_touch.c	
 TOUCH_POLL_US	arg	touch_poll_us	Touch and buttons	k	hakios.goodix.c,hakios.munch_touch.c	
 TOUCH_RATE	arg	touch_rate	Touch and buttons	k	hakios.goodix.c	the chip reports twice as often (Xiaomi's game mode; 240 otherwise)
 TOUCH_READ_CTRL	arg	touch_read_ctrl	Touch and buttons	k	hakios.munch_touch.c	Override the FT3658U report read control byte. Default 0xA0. 0x80 reads without CRC.
@@ -758,9 +768,12 @@ WIFI_RADIO_READ	arg	wifi_radio_read	Wi-Fi	k	hakios.wifi.c	step 16 does read (2: 
 WIFI_READY	arg	wifi_ready	Wi-Fi	k	hakios.wlfw.c	
 WIFI_RETRY	arg	wifi_retry	Wi-Fi	k	hakios.sta.c	
 WIFI_RETURN	arg	wifi_return	Wi-Fi	k	hakios.wifi.c	when all is over, go back to the loader instead of starting the system
+WIFI_RSSI_BOUNDS	arg	wifi_rssi_bounds	Wi-Fi	k	hakios.apple80211.c	
 WIFI_RSSI_EVENT	arg	wifi_rssi_event	Wi-Fi	k	hakios.apple80211.c	report synchronously at link-up (Munch kit default)
+WIFI_RSSI_THRESHOLD	arg	wifi_rssi_threshold	Wi-Fi	k	hakios.apple80211.c	
 WIFI_SAE	arg	wifi_sae	Wi-Fi	k	hakios.apple80211.c,lx_80211.c	
 WIFI_SCAN	arg	wifi_scan	Wi-Fi	k	lx_bus.c	
+WIFI_SET_ROOT	arg	wifi_set_root	Wi-Fi	k	hakios.apple80211.c	
 WIFI_SETTINGS	arg	wifi_settings	Wi-Fi	k	hakios.sta.c	keep successful Settings selections in RAM and use complete scans (Munch default; 0: legacy)
 WIFI_SMMU	arg	wifi_smmu	Wi-Fi	k	hakios.wifi.c	before any step: read what the boot chain has set up in the SMMU for the radio's stream (smmu_look() below; nothing is written)
 WIFI_STATION	arg	wifi_station	Wi-Fi	k	lx_bus.c	
@@ -769,5 +782,8 @@ WIFI_TEST_FAIL	arg	wifi_test_fail	Wi-Fi	k	hakios.sta.c
 WIFI_WAIT	arg	wifi_wait	Wi-Fi	k	hakios.wifi.c	how long step 11 watches for the DSP to say that it is up (default 10)
 WIFI_WATCH	arg	wifi_watch	Wi-Fi	k	hakios.wifi.c	
 WIFI_WIDE	arg	wifi_wide	Wi-Fi	k	lx_80211.c	
+WIFI_WPA3_REFUSE	arg	wifi_wpa3_refuse	Wi-Fi	k	hakios.apple80211.c	
+WIFI_WPA_STRICT	arg	wifi_wpa_strict	Wi-Fi	k	lx_80211.c	
 WIFI_WQ_IDLE	arg	wifi_wq_idle	Wi-Fi	k	hakios.wifi.c,lx_base.c	
 XPCPROXY_IDVERSION	arg	xpcproxy_idversion	CPU, memory and boot	k	(patch)	
+XPCPROXY_STRICT	arg	xpcproxy_strict	CPU, memory and boot	k	(patch)	

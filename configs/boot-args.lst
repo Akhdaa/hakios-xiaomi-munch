@@ -88,6 +88,7 @@ battery	kl
 battery_shared_pa	k
 battery_stop	k
 battery_stop_poll	k
+battery_time	k
 battmgr	k
 bb_state	k
 bl_auto_pct	k
@@ -135,6 +136,7 @@ cam_vblank	k
 cblog	u
 cc_fade	u
 cell_ipv4_guard	k
+clock_floor	k
 corenfc	u
 corenfc_ndef	u
 cpu0_ram	kl
@@ -270,6 +272,7 @@ gpu_anim_floor	k
 gpu_cached	k
 gpu_dcvs	k
 gpu_exact	k
+gpu_fixes	k
 gpu_hwcg	k
 gpu_inval_scan	k
 gpu_irq	k
@@ -313,10 +316,12 @@ hv_wdt_pet	k
 hw	ku
 idle_set	k
 iokit_miss	k
+ioreport	k
 ipa_inspect	u
 ipa_sign	u
 jb	u
 keys_dark_ms	k
+keys_let_go	k
 lang	u
 layercheck	u
 loader_leave	k
@@ -626,6 +631,8 @@ screen_power	k
 search_model	u
 sensor_dark	u
 serial	l
+sleep_clock	k
+sleep_wake_after	k
 slpi	ku
 slpi_again	k
 slpi_als_hz	k
@@ -700,7 +707,10 @@ touch_dummy	k
 touch_edge	k
 touch_exit	k
 touch_flip	k
+touch_guard	k
 touch_lat	ku
+touch_lift	k
+touch_lift_ms	k
 touch_poll_us	k
 touch_rate	k
 touch_read_ctrl	k
@@ -793,9 +803,12 @@ wifi_radio_read	k
 wifi_ready	k
 wifi_retry	k
 wifi_return	k
+wifi_rssi_bounds	k
 wifi_rssi_event	k
+wifi_rssi_threshold	k
 wifi_sae	k
 wifi_scan	k
+wifi_set_root	k
 wifi_settings	k
 wifi_smmu	k
 wifi_station	k
@@ -804,5 +817,8 @@ wifi_test_fail	k
 wifi_wait	k
 wifi_watch	k
 wifi_wide	k
+wifi_wpa3_refuse	k
+wifi_wpa_strict	k
 wifi_wq_idle	k
 xpcproxy_idversion	k
+xpcproxy_strict	k
