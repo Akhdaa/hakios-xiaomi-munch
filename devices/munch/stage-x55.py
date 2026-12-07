@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/build.sh), MIT.
+# EFS image names follow JopangJovan/hackios-xnu-kernel-umi (MIT device build script).
 """Validate and stage the packaged X55 firmware selection."""
 import argparse
 from pathlib import Path
@@ -75,13 +76,54 @@ def stage(manifest, source, destination):
         manifest_target.replace(destination / manifest_target.name)
 
 
+def stage_efs(source, destination):
+    """Stage the owner's snapshots into a freshly prepared RAM system image."""
+    if not source.exists() and not source.is_symlink():
+        return False
+    if not source.is_dir() or source.is_symlink():
+        raise ValueError("invalid X55 EFS source directory")
+
+    images = {}
+    for number in (1, 2, 3):
+        path = source / f"efs{number}.bin"
+        if path.is_symlink():
+            raise ValueError(f"invalid X55 EFS image {number}")
+        if not path.exists():
+            continue
+        if not path.is_file() or not 512 <= path.stat().st_size <= (8 << 20):
+            raise ValueError(f"invalid X55 EFS image {number}")
+        images[number] = path
+    if not images:
+        return False
+    if not {1, 2}.issubset(images):
+        raise ValueError("X55 EFS images 1 and 2 must come from the same dump")
+    if destination.is_symlink():
+        raise ValueError("X55 destination must be a directory")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".sdx55-efs-", dir=destination.parent) as temporary:
+        prepared = []
+        for number, path in images.items():
+            image = Path(temporary) / f"mdm1m9kefs{number}.bin"
+            shutil.copyfile(path, image)
+            image.chmod(0o600)
+            prepared.append(image)
+        destination.mkdir(exist_ok=True)
+        for image in prepared:
+            image.replace(destination / image.name)
+    return True
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--efs-source", type=Path)
     args = parser.parse_args()
     try:
         stage(args.manifest, args.source, args.destination)
+        if args.efs_source is not None:
+            stage_efs(args.efs_source, args.destination)
     except (OSError, ValueError) as error:
         parser.exit(1, f"stage-x55.py: {error}\n")

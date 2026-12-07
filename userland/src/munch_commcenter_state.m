@@ -1,0 +1,758 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Adapted from JopangJovan/hackios-xnu-kernel-umi, umi_commcenter_state.m.
+ * The 20F66 firmware reply follows the legacy request in hk_telephony.m;
+ * SDX55 software version reporting follows dekefake/hackios-op8pro.
+ * Signal object and notification projection follow the Munch telephony provider.
+ *
+ * Copyright (c) 2025-2026 the HakiOS authors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+/* Project the active SDX55 subscription and Internet bearer into 20F66 CommCenter. */
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/sysctl.h>
+#include <sys/hakios.munch_commcenter.h>
+#include "munch_commcenter_slots.h"
+
+__attribute__((visibility("hidden"))) void munch_commcenter_console(const char *message);
+
+@interface CTXPCServiceSubscriptionContext : NSObject <NSCopying>
++ (instancetype)contextWithSlot:(NSInteger)slot;
+- (NSInteger)slotID;
+- (NSUUID *)uuid;
+- (void)setIsSimPresent:(BOOL)present;
+- (void)setIsSimGood:(BOOL)ready;
+- (void)setUserDataPreferred:(NSNumber *)preferred;
+- (void)setUserDefaultVoice:(NSNumber *)preferred;
+@end
+
+@interface CTXPCServiceSubscriptionInfo : NSObject <NSCopying>
+- (NSArray *)subscriptions;
+- (void)setSubscriptions:(NSArray *)subscriptions;
+- (void)setSubscriptionsInUse:(NSArray *)subscriptions;
+- (void)setSubscriptionsValid:(NSNumber *)valid;
+@end
+
+@interface CTXPCContexts : NSObject <NSCopying>
+- (NSArray *)subscriptions;
+- (void)setSubscriptions:(NSArray *)subscriptions;
+- (void)setDataPreferred:(NSUUID *)preferred;
+- (void)setVoicePreferred:(NSUUID *)preferred;
+@end
+
+@interface CTXPCContextInfo : NSObject
++ (instancetype)contextWithUUID:(NSUUID *)uuid andAccountID:(NSString *)account andSlot:(NSInteger)slot;
+- (NSInteger)slotID;
+- (NSUUID *)uuid;
+@end
+
+@interface CTDataConnectionStatus : NSObject <NSCopying>
+- (void)setPdp:(NSNumber *)pdp;
+- (void)setState:(int)state;
+- (void)setInterfaceName:(NSString *)name;
+- (void)setApnName:(NSString *)name;
+- (void)setIpFamily:(int)family;
+- (void)setSuspended:(BOOL)suspended;
+- (void)setPublicNetAllowed:(BOOL)allowed;
+@end
+
+@interface CTDataStatus : NSObject <NSCopying>
+- (void)setAttached:(BOOL)attached;
+- (void)setDataSim:(BOOL)dataSim;
+- (void)setCellularDataPossible:(BOOL)possible;
+- (void)setActiveContexts:(unsigned)active;
+- (void)setTotalActiveContexts:(unsigned)active;
+@end
+
+extern NSString *const kCTSIMSupportSIMStatusReady;
+extern NSString *const kCTSIMSupportSIMStatusInserted;
+extern NSString *const kCTSIMSupportSIMStatusPINLocked;
+extern NSString *const kCTSIMSupportSIMStatusPUKLocked;
+extern NSString *const kCTSIMSupportSIMStatusMemoryFailure;
+
+@interface CTRegistrationDisplayStatus : NSObject <NSCopying>
+- (void)setRegistrationDisplayStatus:(NSString *)status;
+- (void)setIsInHomeCountry:(BOOL)home;
+@end
+
+@interface CTSignalStrengthInfo : NSObject
+- (void)setBars:(NSNumber *)bars;
+- (void)setDisplayBars:(NSNumber *)bars;
+- (void)setMaxDisplayBars:(NSNumber *)bars;
+@end
+
+@interface CTMobileEquipmentInfo : NSObject
+- (NSString *)IMEI;
+- (void)setIMEI:(NSString *)imei;
+- (NSInteger)slotId;
+- (void)setSlotId:(NSInteger)slot;
+@end
+
+@interface CTMobileEquipmentInfoList : NSObject
+- (NSArray<CTMobileEquipmentInfo *> *)meInfoList;
+- (void)setMeInfoList:(NSArray<CTMobileEquipmentInfo *> *)entries;
+@end
+
+@interface NSXPCConnection (MunchIdentityEntitlement)
+- (id)valueForEntitlement:(NSString *)entitlement;
+@end
+
+@interface NSObject (MunchSignalNotifications)
+- (id)notificationProxy;
+- (void)signalStrengthChanged:(CTXPCServiceSubscriptionContext *)context info:(CTSignalStrengthInfo *)info;
+@end
+
+enum {
+    internetContext = 0,
+    activeContext = 2,
+    ipv4Context = 1,
+};
+
+typedef void (^Result)(id value, NSError *error);
+typedef void (*ContextMethod)(id self, SEL name, id context, Result result);
+
+/* The iOS 16.5 SDK does not ship the XPC headers. These are the same
+ * libSystem entry points the legacy provider uses. */
+typedef void *MunchXPC;
+extern const char _xpc_type_dictionary, _xpc_type_bool;
+extern const void *xpc_get_type(MunchXPC);
+extern MunchXPC xpc_dictionary_create_reply(MunchXPC);
+extern const char *xpc_dictionary_get_string(MunchXPC, const char *);
+extern MunchXPC xpc_dictionary_get_value(MunchXPC, const char *);
+extern bool xpc_dictionary_get_bool(MunchXPC, const char *);
+extern void xpc_dictionary_set_value(MunchXPC, const char *, MunchXPC);
+extern void xpc_dictionary_set_bool(MunchXPC, const char *, bool);
+extern void xpc_dictionary_set_string(MunchXPC, const char *, const char *);
+extern void xpc_connection_send_message(MunchXPC, MunchXPC);
+
+extern void xpc_dictionary_handoff_reply(MunchXPC, dispatch_queue_t, dispatch_block_t);
+
+static const char firmware_key[] = "kRadioModuleFirmwareVersion";
+static const char valid_key[] = "kRadioModuleValid";
+static const char firmware_reply_key[] = "com.hakios.munch.firmware-reply";
+
+static MunchXPC track_firmware_reply(MunchXPC request)
+{
+    MunchXPC reply = xpc_dictionary_create_reply(request);
+    if (reply && xpc_dictionary_get_value(request, firmware_key)) {
+        const char *name = xpc_dictionary_get_string(request, "kRequest");
+        if (name && !strcmp(name, "kRadioModuleGetProperty")) {
+            xpc_dictionary_set_bool(reply, firmware_reply_key, true);
+        }
+    }
+    return reply;
+}
+
+static bool take_firmware_marker(MunchXPC reply)
+{
+    if (!reply || xpc_get_type(reply) != &_xpc_type_dictionary ||
+        !xpc_dictionary_get_bool(reply, firmware_reply_key)) return false;
+    xpc_dictionary_set_value(reply, firmware_reply_key, NULL);
+    return true;
+}
+
+static void supply_firmware_version(MunchXPC reply)
+{
+    /* Wait for the stock handler to populate the radio reply. Leave error
+     * replies from the dispatcher and all other requests on their stock paths. */
+    MunchXPC valid = xpc_dictionary_get_value(reply, valid_key);
+    if (!valid || xpc_get_type(valid) != &_xpc_type_bool) return;
+    char revision[MUNCH_MODEM_REVISION_MAX + 1];
+    size_t length = sizeof(revision);
+    if (sysctlbyname(MUNCH_MODEM_REVISION, revision, &length, NULL, 0) ||
+        length < 2 || length > sizeof(revision) || revision[length - 1] ||
+        strnlen(revision, length) != length - 1) return;
+
+    xpc_dictionary_set_string(reply, firmware_key, revision);
+    xpc_dictionary_set_bool(reply, valid_key, true);
+    static unsigned reported;
+    if (!__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED)) {
+        munch_commcenter_console("Munch CC state: answered 20F66 modem firmware query\n");
+    }
+}
+
+static void send_firmware_reply(MunchXPC peer, MunchXPC reply)
+{
+    if (take_firmware_marker(reply)) supply_firmware_version(reply);
+    xpc_connection_send_message(peer, reply);
+}
+
+static void handoff_firmware_reply(MunchXPC reply, dispatch_queue_t queue, dispatch_block_t handler)
+{
+    if (!take_firmware_marker(reply)) {
+        xpc_dictionary_handoff_reply(reply, queue, handler);
+        return;
+    }
+    /* The legacy dispatcher hands this reply to libxpc. Its block runs the
+     * stock radio handler synchronously. Keep the dictionary alive through
+     * the update, before libxpc sends the handed-off reply. */
+    id retained_reply = (__bridge id)reply;
+    xpc_dictionary_handoff_reply(reply, queue, ^{
+        handler();
+        supply_firmware_version((__bridge MunchXPC)retained_reply);
+    });
+}
+
+__attribute__((used, section("__DATA,__interpose"))) static const struct {
+    const void *replacement, *original;
+} firmware_interposes[] = {
+    {track_firmware_reply, xpc_dictionary_create_reply},
+    {send_firmware_reply, xpc_connection_send_message},
+    {handoff_firmware_reply, xpc_dictionary_handoff_reply},
+};
+
+static BOOL read_cell(struct x55_sim_status *cell)
+{
+    size_t length = sizeof(*cell);
+    return !sysctlbyname(X55_SIM_STATUS_SYSCTL, cell, &length, NULL, 0) &&
+        length == sizeof(*cell) && cell->version == X55_SIM_STATUS_VERSION && cell->active;
+}
+
+static void (*original_equipment)(id self, SEL name, Result result);
+
+static void report_equipment(id self, SEL name, Result result)
+{
+    NSXPCConnection *peer = [NSXPCConnection currentConnection];
+    if (!result || ![peer respondsToSelector:@selector(valueForEntitlement:)]) {
+        original_equipment(self, name, result);
+        return;
+    }
+    id fine = [peer valueForEntitlement:@"com.apple.CommCenter.fine-grained"];
+    id get = [peer valueForEntitlement:@"com.apple.coretelephony.Identity.get"];
+    BOOL allowed = ([fine isKindOfClass:NSArray.class] && [fine containsObject:@"identity"]) ||
+        ([get isKindOfClass:NSNumber.class] && [get boolValue]);
+    if (!allowed) {
+        original_equipment(self, name, result);
+        return;
+    }
+
+    original_equipment(self, name, ^(id value, NSError *error) {
+        CTMobileEquipmentInfoList *stock = value;
+        Class list_class = NSClassFromString(@"CTMobileEquipmentInfoList");
+        Class entry_class = NSClassFromString(@"CTMobileEquipmentInfo");
+        if (error || (stock && ![stock isKindOfClass:list_class]) ||
+            ![list_class instancesRespondToSelector:@selector(meInfoList)] ||
+            ![list_class instancesRespondToSelector:@selector(setMeInfoList:)] ||
+            ![entry_class instancesRespondToSelector:@selector(slotId)] ||
+            ![entry_class instancesRespondToSelector:@selector(setSlotId:)] ||
+            ![entry_class instancesRespondToSelector:@selector(IMEI)] ||
+            ![entry_class instancesRespondToSelector:@selector(setIMEI:)]) {
+            result(stock, error);
+            return;
+        }
+        /* DMS Get Serial Numbers returns a device identity. Fill only the
+         * first equipment entry and retain any stock per-slot data. */
+        NSArray *stock_entries = [stock meInfoList];
+        NSUInteger first = NSNotFound;
+        CTMobileEquipmentInfo *entry = nil;
+        for (CTMobileEquipmentInfo *candidate in stock_entries) {
+            if ([candidate isKindOfClass:entry_class] && [candidate slotId] == 1) {
+                first = [stock_entries indexOfObjectIdenticalTo:candidate];
+                entry = candidate;
+                break;
+            }
+        }
+        if (![entry IMEI].length) {
+            /* Keep the stock reply and anything it caches free of our
+             * identity. Only the entitled connection gets a fresh list. */
+            CTMobileEquipmentInfo *private_entry = entry && [entry conformsToProtocol:@protocol(NSCopying)] ?
+                [(id<NSCopying>)entry copyWithZone:NULL] : entry ? nil : [entry_class new];
+            if (!private_entry || private_entry == entry) {
+                result(stock, error);
+                return;
+            }
+            char digits[15];
+            size_t length = sizeof(digits);
+            NSString *imei = nil;
+            int status = sysctlbyname("kern.hakios.munch_imei", digits, &length, NULL, 0);
+            int read_error = status == 0 ? 0 : errno;
+            if (status == 0 && length == sizeof(digits)) {
+                imei = [[NSString alloc] initWithBytes:digits length:length encoding:NSASCIIStringEncoding];
+            }
+            memset_s(digits, sizeof(digits), 0, sizeof(digits));
+            if (imei) {
+                CTMobileEquipmentInfoList *list = [list_class new];
+                NSMutableArray *entries = [stock_entries mutableCopy] ?: [NSMutableArray array];
+                [private_entry setSlotId:1];
+                [private_entry setIMEI:imei];
+                if (first == NSNotFound) [entries addObject:private_entry];
+                else entries[first] = private_entry;
+                [list setMeInfoList:entries];
+                stock = list;
+                static unsigned reported;
+                if (!__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED)) {
+                    munch_commcenter_console("Munch CC state: answered 20F66 equipment identity query\n");
+                }
+            } else {
+                static unsigned reported_unavailable;
+                if (!__atomic_exchange_n(&reported_unavailable, 1, __ATOMIC_RELAXED)) {
+                    munch_commcenter_console(read_error == EPERM || read_error == EACCES ?
+                        "Munch CC state: equipment identity read denied\n" :
+                        "Munch CC state: equipment identity unavailable\n");
+                }
+            }
+        }
+        result(stock, error);
+    });
+}
+
+static CTXPCServiceSubscriptionContext *service_context(unsigned slot)
+{
+    Class cls = NSClassFromString(@"CTXPCServiceSubscriptionContext");
+    if (![cls respondsToSelector:@selector(contextWithSlot:)]) return nil;
+    @try {
+        CTXPCServiceSubscriptionContext *value = [cls contextWithSlot:slot];
+        return [value slotID] == (NSInteger)slot && [value uuid] ? value : nil;
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+static CTXPCContextInfo *active_context(CTXPCServiceSubscriptionContext *service)
+{
+    Class cls = NSClassFromString(@"CTXPCContextInfo");
+    SEL make = @selector(contextWithUUID:andAccountID:andSlot:);
+    if (!service || ![cls respondsToSelector:make]) return nil;
+    @try {
+        CTXPCContextInfo *value = [cls contextWithUUID:[service uuid] andAccountID:nil andSlot:[service slotID]];
+        return [value slotID] == [service slotID] && [[value uuid] isEqual:[service uuid]] ? value : nil;
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+static struct munch_cc_slots mapped_slots(const struct x55_sim_status *cell)
+{
+    BOOL dual = NO;
+    if (cell->card[0] == X55_SIM_READY && cell->card[1] == X55_SIM_READY) {
+        CTXPCServiceSubscriptionContext *first = service_context(1);
+        CTXPCServiceSubscriptionContext *second = service_context(2);
+        dual = first && second && ![[first uuid] isEqual:[second uuid]] &&
+            active_context(first) && active_context(second);
+        static unsigned reported;
+        unsigned bit = dual ? 1u : 2u;
+        if (!(__atomic_fetch_or(&reported, bit, __ATOMIC_RELAXED) & bit)) {
+            fprintf(stderr, "Munch CC state: two ready SIMs, %s\n",
+                dual ? "two distinct 20F66 contexts" : "single line because the 20F66 contexts did not validate");
+        }
+    }
+    return munch_cc_slots(cell, dual);
+}
+
+static BOOL has_internet_bearer(const struct x55_sim_status *cell)
+{
+    struct munch_commcenter_pdp pdp;
+    size_t size = sizeof(pdp);
+    if (!cell->selected || sysctlbyname(MUNCH_COMMCENTER_PDP, &pdp, &size, NULL, 0) ||
+        size != sizeof(pdp) || pdp.family != 4 || pdp.subscription != cell->selected) return NO;
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list)) return NO;
+    BOOL live = NO;
+    for (struct ifaddrs *entry = list; entry; entry = entry->ifa_next) {
+        if (strcmp(entry->ifa_name, "en1") || !(entry->ifa_flags & IFF_UP) ||
+            !entry->ifa_addr || entry->ifa_addr->sa_family != AF_INET) continue;
+        uint32_t address = ntohl(((struct sockaddr_in *)entry->ifa_addr)->sin_addr.s_addr);
+        if (address && (address >> 16) != 0xa9fe) {
+            live = YES;
+            break;
+        }
+    }
+    freeifaddrs(list);
+    return live;
+}
+
+static unsigned maps_line(id context, const struct munch_cc_slots *slots)
+{
+    if (!context) return slots->preferred ? slots->preferred : 1;
+    Class cls = NSClassFromString(@"CTXPCServiceSubscriptionContext");
+    if (![context isKindOfClass:cls]) return 0;
+    NSInteger slot = [context slotID];
+    if (slot < 1 || slot > X55_SIM_LINES || !slots->physical[slot - 1]) return 0;
+    return [[context uuid] isEqual:[service_context((unsigned)slot) uuid]] ? (unsigned)slot : 0;
+}
+
+static NSArray *reported_subscriptions(NSArray *existing, const struct x55_sim_status *cell,
+    const struct munch_cc_slots *slots)
+{
+    if (existing && ![existing isKindOfClass:NSArray.class]) return existing;
+    NSMutableArray *reported = [NSMutableArray arrayWithCapacity:X55_SIM_LINES];
+    for (unsigned slot = 1; slot <= X55_SIM_LINES; slot++) {
+        unsigned physical = slots->physical[slot - 1];
+        if (!physical) continue;
+        CTXPCServiceSubscriptionContext *context = service_context(slot);
+        if (!context) return existing;
+        for (id candidate in existing) {
+            if (maps_line(candidate, slots) == slot) {
+                context = [candidate copy] ?: context;
+                break;
+            }
+        }
+        [context setIsSimPresent:YES];
+        [context setIsSimGood:cell->card[physical - 1] == X55_SIM_READY];
+        [context setUserDefaultVoice:@(slots->preferred == slot)];
+        [context setUserDataPreferred:@(slots->preferred == slot)];
+        [reported addObject:context];
+    }
+    return reported.count ? reported : existing;
+}
+
+static id (*original_info)(id, SEL);
+static id report_info(id self, SEL name)
+{
+    CTXPCServiceSubscriptionInfo *stock = original_info(self, name);
+    Class cls = NSClassFromString(@"CTXPCServiceSubscriptionInfo");
+    struct x55_sim_status cell;
+    if ((stock && ![stock isKindOfClass:cls]) || !read_cell(&cell)) return stock;
+    struct munch_cc_slots slots = mapped_slots(&cell);
+    NSArray *existing = [stock subscriptions];
+    NSArray *lines = reported_subscriptions(existing, &cell, &slots);
+    if (lines == existing) return stock;
+    CTXPCServiceSubscriptionInfo *value = [stock copy] ?: [cls new];
+    [value setSubscriptions:lines];
+    if ([value respondsToSelector:@selector(setSubscriptionsInUse:)]) {
+        NSMutableArray *ready = [NSMutableArray arrayWithCapacity:lines.count];
+        for (CTXPCServiceSubscriptionContext *context in lines) {
+            unsigned physical = slots.physical[[context slotID] - 1];
+            if (cell.card[physical - 1] == X55_SIM_READY) [ready addObject:context];
+        }
+        [value setSubscriptionsInUse:ready];
+    }
+    [value setSubscriptionsValid:@YES];
+    return value;
+}
+
+static id (*original_active)(id, SEL);
+static id report_active(id self, SEL name)
+{
+    CTXPCContexts *stock = original_active(self, name);
+    struct x55_sim_status cell;
+    Class cls = NSClassFromString(@"CTXPCContexts");
+    if ((stock && ![stock isKindOfClass:cls]) || !read_cell(&cell)) return stock;
+    struct munch_cc_slots slots = mapped_slots(&cell);
+    NSMutableArray *contexts = [NSMutableArray arrayWithCapacity:X55_SIM_LINES];
+    NSUUID *preferred = nil;
+    for (unsigned slot = 1; slot <= X55_SIM_LINES; slot++) {
+        unsigned physical = slots.physical[slot - 1];
+        if (!physical || cell.card[physical - 1] != X55_SIM_READY) continue;
+        /* 20F66 decodes ContextInfo here and ServiceSubscriptionContext in SubscriptionInfo. */
+        CTXPCContextInfo *context = active_context(service_context(slot));
+        if (!context) return stock;
+        [contexts addObject:context];
+        if (slot == slots.preferred) preferred = [context uuid];
+    }
+    if (!contexts.count) return stock;
+    CTXPCContexts *value = [stock copy] ?: [cls new];
+    [value setSubscriptions:contexts];
+    [value setDataPreferred:preferred];
+    [value setVoicePreferred:preferred];
+    return value;
+}
+
+static unsigned read_line(id context, struct x55_sim_status *cell, struct munch_cc_slots *slots)
+{
+    if (!read_cell(cell)) return 0;
+    *slots = mapped_slots(cell);
+    unsigned slot = maps_line(context, slots);
+    return slot && slots->physical[slot - 1] ? slot : 0;
+}
+
+static ContextMethod original_sim;
+static void report_sim(id self, SEL name, id context, Result result)
+{
+    if (!result) { original_sim(self, name, context, result); return; }
+    original_sim(self, name, context, ^(id value, NSError *error) {
+        struct x55_sim_status cell;
+        struct munch_cc_slots slots;
+        unsigned slot = read_line(context, &cell, &slots);
+        if (!error && slot) {
+            switch (cell.card[slots.physical[slot - 1] - 1]) {
+            case X55_SIM_READY: value = kCTSIMSupportSIMStatusReady; break;
+            case X55_SIM_PIN: value = kCTSIMSupportSIMStatusPINLocked; break;
+            case X55_SIM_PUK: value = kCTSIMSupportSIMStatusPUKLocked; break;
+            case X55_SIM_ERROR: value = kCTSIMSupportSIMStatusMemoryFailure; break;
+            default: value = kCTSIMSupportSIMStatusInserted; break;
+            }
+        }
+        result(value, error);
+    });
+}
+
+static ContextMethod original_operator, original_localized_operator, original_short_operator;
+static void report_operator(id self, SEL name, id context, Result result)
+{
+    ContextMethod original = original_operator;
+    if (name == @selector(copyLocalizedOperatorName:completion:)) original = original_localized_operator;
+    if (name == @selector(copyAbbreviatedOperatorName:completion:)) original = original_short_operator;
+    if (!result) { original(self, name, context, result); return; }
+    original(self, name, context, ^(id value, NSError *error) {
+        struct x55_sim_status cell;
+        struct munch_cc_slots slots;
+        unsigned slot = read_line(context, &cell, &slots);
+        if (!error && slot) {
+            int index = munch_cc_nas_index(&cell, slots.physical[slot - 1]);
+            const struct x55_sim_line *line = index < 0 ? NULL : &cell.line[index];
+            value = line && line->registered && line->operator_name[0] ?
+                [[NSString alloc] initWithBytes:line->operator_name
+                    length:strnlen(line->operator_name, sizeof(line->operator_name))
+                    encoding:NSUTF8StringEncoding] : nil;
+        }
+        result(value, error);
+    });
+}
+
+/* These 20F66 NAS selectors and states also appear in the earlier Munch provider. */
+static NSString *registration_status(const struct x55_sim_line *line, uint8_t roaming)
+{
+    if (line && line->registered) {
+        if (roaming == X55_SIM_ROAM_HOME) return @"kCTRegistrationStatusRegisteredHome";
+        if (roaming == X55_SIM_ROAM_AWAY) return @"kCTRegistrationStatusRegisteredRoaming";
+        return @"kCTRegistrationStatusUnknown";
+    }
+    if (line && line->registration == 2) return @"kCTRegistrationStatusSearching";
+    if (line && line->registration == 3) return @"kCTRegistrationStatusDenied";
+    return @"kCTRegistrationStatusNotRegistered";
+}
+
+static ContextMethod original_registration, original_display_registration;
+static void report_registration(id self, SEL name, id context, Result result)
+{
+    BOOL display = name == @selector(copyRegistrationDisplayStatus:completion:);
+    ContextMethod original = display ? original_display_registration : original_registration;
+    if (!result) { original(self, name, context, result); return; }
+    original(self, name, context, ^(id value, NSError *error) {
+        struct x55_sim_status cell;
+        struct munch_cc_slots slots;
+        unsigned slot = read_line(context, &cell, &slots);
+        if (!error && slot) {
+            int index = munch_cc_nas_index(&cell, slots.physical[slot - 1]);
+            uint8_t roaming = index < 0 ? X55_SIM_ROAM_UNKNOWN : cell.roaming[index];
+            NSString *registration = registration_status(index < 0 ? NULL : &cell.line[index], roaming);
+            if (display) {
+                Class cls = NSClassFromString(@"CTRegistrationDisplayStatus");
+                if ([value isKindOfClass:cls]) {
+                    CTRegistrationDisplayStatus *status = [value copy];
+                    [status setRegistrationDisplayStatus:registration];
+                    [status setIsInHomeCountry:roaming == X55_SIM_ROAM_HOME];
+                    value = status;
+                }
+            } else {
+                value = registration;
+            }
+        }
+        result(value, error);
+    });
+}
+
+static ContextMethod original_data;
+static void report_data(id self, SEL name, id context, Result result)
+{
+    if (!result) { original_data(self, name, context, result); return; }
+    original_data(self, name, context, ^(id value, NSError *error) {
+        struct x55_sim_status cell;
+        struct munch_cc_slots slots;
+        unsigned slot = read_line(context, &cell, &slots);
+        if (!error && slot && [value isKindOfClass:NSClassFromString(@"CTDataStatus")]) {
+            CTDataStatus *status = [value copy];
+            int index = munch_cc_nas_index(&cell, slots.physical[slot - 1]);
+            const struct x55_sim_line *line = index < 0 ? NULL : &cell.line[index];
+            BOOL preferred = slot == slots.preferred;
+            BOOL live = preferred && has_internet_bearer(&cell);
+            [status setAttached:live || (line && line->ps_attach == 1)];
+            [status setDataSim:preferred];
+            [status setCellularDataPossible:line && line->radio != 0];
+            [status setActiveContexts:live];
+            [status setTotalActiveContexts:live];
+            value = status;
+        }
+        result(value, error);
+    });
+}
+
+static void (*original_connection)(id, SEL, id, int, Result);
+static void report_connection(id self, SEL name, id context, int type, Result result)
+{
+    if (!result || type != internetContext) {
+        original_connection(self, name, context, type, result);
+        return;
+    }
+    original_connection(self, name, context, type, ^(id value, NSError *error) {
+        struct x55_sim_status cell;
+        struct munch_cc_slots slots;
+        unsigned slot = read_line(context, &cell, &slots);
+        if (!error && slot && [value isKindOfClass:NSClassFromString(@"CTDataConnectionStatus")]) {
+            BOOL live = slot == slots.preferred && has_internet_bearer(&cell);
+            CTDataConnectionStatus *status = [value copy];
+            [status setPdp:@(internetContext)];
+            [status setInterfaceName:live ? @"en1" : nil];
+            [status setApnName:nil];
+            [status setState:live ? activeContext : 0];
+            [status setIpFamily:live ? ipv4Context : 0];
+            [status setSuspended:NO];
+            [status setPublicNetAllowed:live];
+            value = status;
+        }
+        result(value, error);
+    });
+}
+
+static CTSignalStrengthInfo *signal_info(unsigned bars)
+{
+    CTSignalStrengthInfo *info = [NSClassFromString(@"CTSignalStrengthInfo") new];
+    [info setBars:@(bars)];
+    [info setDisplayBars:@(bars)];
+    [info setMaxDisplayBars:@4];
+    return info;
+}
+
+static ContextMethod original_signal, original_public_signal;
+static void report_signal(id self, SEL name, id context, Result result)
+{
+    ContextMethod original = name == @selector(getPublicSignalStrength:completion:) ?
+        original_public_signal : original_signal;
+    if (!result) { original(self, name, context, result); return; }
+    original(self, name, context, ^(id value, NSError *error) {
+        struct x55_sim_status cell;
+        struct munch_cc_slots slots;
+        unsigned slot = read_line(context, &cell, &slots);
+        if (!error && slot) {
+            int index = munch_cc_nas_index(&cell, slots.physical[slot - 1]);
+            unsigned bars = index >= 0 && cell.line[index].registered ? cell.line[index].bars : 0;
+            value = signal_info(bars) ?: value;
+        }
+        result(value, error);
+    });
+}
+
+static void (*original_server_start)(id, SEL);
+static void start_signal_notifications(id self, SEL name)
+{
+    original_server_start(self, name);
+    static dispatch_source_t timer;
+    static dispatch_once_t once;
+    __weak id server = self;
+    dispatch_once(&once, ^{
+        timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC, NSEC_PER_SEC / 4);
+        __block struct {
+            unsigned bars[X55_SIM_LINES];
+            unsigned physical[X55_SIM_LINES];
+        } previous = {0};
+        dispatch_source_set_event_handler(timer, ^{
+            struct x55_sim_status cell = {0};
+            struct munch_cc_slots slots = {0};
+            if (read_cell(&cell)) slots = mapped_slots(&cell);
+            id proxy = [server notificationProxy];
+            if (![proxy methodSignatureForSelector:@selector(signalStrengthChanged:info:)]) return;
+            for (unsigned i = 0; i < X55_SIM_LINES; i++) {
+                unsigned physical = slots.physical[i];
+                int index = munch_cc_nas_index(&cell, physical);
+                unsigned bars = index >= 0 && cell.line[index].registered ? cell.line[index].bars : 0;
+                if (physical == previous.physical[i] && bars == previous.bars[i]) continue;
+                if (bars || previous.bars[i]) {
+                    CTXPCServiceSubscriptionContext *context = service_context(i + 1);
+                    CTSignalStrengthInfo *info = signal_info(bars);
+                    if (!context || !info) continue;
+                    [proxy signalStrengthChanged:context info:info];
+                    if (bars) {
+                        BOOL coarse = (cell.coarse_mask & (1u << index)) != 0;
+                        fprintf(stderr, "Munch CC state: slot %u signal %u/4 (%s)\n",
+                            i + 1, bars, coarse ? "coarse NAS 0x20 RSSI" : "RSRP");
+                    }
+                }
+                previous.physical[i] = physical;
+                previous.bars[i] = bars;
+            }
+        });
+        dispatch_resume(timer);
+    });
+}
+
+void munch_commcenter_install_state_bridge(void)
+{
+    Class server = NSClassFromString(@"CTXPCServer");
+    Class client = NSClassFromString(@"CTXPCClientHandler");
+    Method equipment = class_getInstanceMethod(client, sel_registerName("copyMobileEquipmentInfo:"));
+    if (equipment && !strcmp(method_getTypeEncoding(equipment), "v24@0:8@?16")) {
+        original_equipment = (void (*)(id, SEL, Result))method_setImplementation(equipment, (IMP)report_equipment);
+    } else {
+        munch_commcenter_console("Munch CC state: equipment identity method unavailable\n");
+    }
+    const struct {
+        Class cls;
+        const char *name, *encoding;
+        IMP replacement;
+        IMP *original;
+    } hooks[] = {
+        {server, "subscriptionInfo", "@16@0:8", (IMP)report_info, (IMP *)&original_info},
+        {server, "activeSubscriptions", "@16@0:8", (IMP)report_active, (IMP *)&original_active},
+        {client, "getSIMStatus:completion:", "v32@0:8@16@?24", (IMP)report_sim, (IMP *)&original_sim},
+        {client, "copyOperatorName:completion:", "v32@0:8@16@?24", (IMP)report_operator, (IMP *)&original_operator},
+        {client, "copyLocalizedOperatorName:completion:", "v32@0:8@16@?24", (IMP)report_operator, (IMP *)&original_localized_operator},
+        {client, "copyAbbreviatedOperatorName:completion:", "v32@0:8@16@?24", (IMP)report_operator, (IMP *)&original_short_operator},
+        {client, "getDataStatus:completion:", "v32@0:8@16@?24", (IMP)report_data, (IMP *)&original_data},
+        {client, "getConnectionState:connectionType:completion:", "v36@0:8@16i24@?28", (IMP)report_connection, (IMP *)&original_connection},
+    };
+    Method methods[sizeof(hooks) / sizeof(hooks[0])];
+    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+        methods[i] = class_getInstanceMethod(hooks[i].cls, sel_registerName(hooks[i].name));
+        if (!methods[i] || strcmp(method_getTypeEncoding(methods[i]), hooks[i].encoding)) {
+            fprintf(stderr, "Munch CC state: 20F66 method mismatch %s\n", hooks[i].name);
+            return;
+        }
+    }
+    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+        *hooks[i].original = method_setImplementation(methods[i], hooks[i].replacement);
+    }
+    const char *nas_names[] = {"copyRegistrationStatus:completion:", "copyRegistrationDisplayStatus:completion:"};
+    ContextMethod *nas_originals[] = {&original_registration, &original_display_registration};
+    for (unsigned i = 0; i < sizeof(nas_names) / sizeof(nas_names[0]); i++) {
+        Method method = class_getInstanceMethod(client, sel_registerName(nas_names[i]));
+        if (method && !strcmp(method_getTypeEncoding(method), "v32@0:8@16@?24")) {
+            *nas_originals[i] = (ContextMethod)method_setImplementation(method, (IMP)report_registration);
+        } else {
+            fprintf(stderr, "Munch CC state: NAS method unavailable %s\n", nas_names[i]);
+        }
+    }
+    const char *signal_names[] = {"getSignalStrengthInfo:completion:", "getPublicSignalStrength:completion:"};
+    ContextMethod *signal_originals[] = {&original_signal, &original_public_signal};
+    for (unsigned i = 0; i < sizeof(signal_names) / sizeof(signal_names[0]); i++) {
+        Method method = class_getInstanceMethod(client, sel_registerName(signal_names[i]));
+        if (method && !strcmp(method_getTypeEncoding(method), "v32@0:8@16@?24")) {
+            *signal_originals[i] = (ContextMethod)method_setImplementation(method, (IMP)report_signal);
+        } else {
+            fprintf(stderr, "Munch CC state: signal method unavailable %s\n", signal_names[i]);
+        }
+    }
+    Method start = class_getInstanceMethod(server, @selector(start));
+    Method proxy = class_getInstanceMethod(server, @selector(notificationProxy));
+    if (start && !strcmp(method_getTypeEncoding(start), "v16@0:8") &&
+        proxy && !strcmp(method_getTypeEncoding(proxy), "@16@0:8")) {
+        original_server_start = (void (*)(id, SEL))method_setImplementation(start, (IMP)start_signal_notifications);
+    } else {
+        fprintf(stderr, "Munch CC state: signal notification methods unavailable\n");
+    }
+    fprintf(stderr, "Munch CC state: SDX55 subscription and Internet PDP queries installed\n");
+}

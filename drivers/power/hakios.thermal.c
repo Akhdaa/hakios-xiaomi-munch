@@ -2,8 +2,12 @@
  * The SoC's temperature sensors: sysctl kern.hakios.thermal_*, a line in the log, and a stop for a phone that is
  * getting too hot to be left alone. Munch enables it with cpufreq by default, and thermal=0 turns it off.
  *
- * Munch's per-group caps, battery pressure and thermal_hold are adapted from xiongnemo/hakios-alioth.
+ * Munch's per-group caps, battery pressure and thermal_hold are adapted from xiongnemo/hakios-alioth (b0b440c).
  * They run alongside Munch's prime, GPU, and emergency trips and use Munch's TSENS mapping.
+ *
+ * Staged cooling adapted from printlndarling/hakios-thyme c58155b, 0dbb5e9 and f9f560b.
+ * thermal_rise_stop=0|1|2  Off (default), strict sustained-rise return, or staged cooling on Munch.
+ * thermal_battery_stop=N  Return at N degrees Celsius from a fresh Munch fuel-gauge sample (default 0).
  *
  * What is here. The chip has two blocks of temperature sensors ("TSENS", dt: tsens@c222000 and tsens@c223000,
  * compatible qcom,tsens26xx, which Linux's tsens-v2.c drives): 15 sensors in the first (the CPU cores, the CPU
@@ -46,7 +50,7 @@
  *   thermal=1          read the sensors and apply caps (implicit with cpufreq on Munch)
  *   thermal=2          monitor sensors and emergency trips without setting performance caps
  *   thermal_poll=<ms>  how often (200 to 60000; 250 on Munch, 2000 otherwise)
- *   thermal_hold=<s>   time below the moderate threshold plus margin before returning to nominal (0 to 60; 0)
+ *   thermal_hold=<s>   Time below the moderate threshold plus margin before returning to nominal (0 to 60, default 5).
  *   thermal_log=<s>    a summary line this often (0: only on a rise; 60)
  *   thermal_stop=<C>   stop the run at this temperature (0: never; 105)
  *   thermal_slow=<C>   slow the prime core from this temperature (0: never; 90)
@@ -61,6 +65,7 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/hakios.version.h>
+#include <sys/hakios.thermal_rise.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
@@ -74,6 +79,7 @@ extern void hakios_cpufreq_hot(bool hot);
 extern bool hakios_cpufreq_thermal(uint32_t domain, int step, unsigned ceiling_pct, bool *lowered);
 extern bool hakios_battery_fresh_temperature(int *tenths);
 extern void hakios_adreno_hot(bool hot);
+extern int hakios_munch_panel_power(bool on) __attribute__((weak));
 
 SYSCTL_DECL(_kern_hakios);
 
@@ -171,7 +177,7 @@ static const struct sensor_info sensors_sm8250[] = {
 	{ "npu", 0xc265000, 7, 100000, 125000 },
 	{ "gpuss-1", 0xc265000, 8, 95000, 125000 },
 };
-#define MAX_SENSORS     27
+#define MAX_SENSORS     THERMAL_RISE_MAX_SENSORS
 
 static const struct sensor_info *sensors = sensors_sc7280;
 static unsigned nsensors = sizeof(sensors_sc7280) / sizeof(sensors_sc7280[0]);
@@ -185,7 +191,9 @@ static uint32_t poll_ms = 2000, log_seconds = 60, stop_celsius = 105, slow_celsi
 static uint64_t last_log, reads;
 static int strikes, last_step;
 static bool stopping, slowed, thermal_control, munch_thermal;
-static uint32_t thermal_hold;
+static uint32_t thermal_hold, thermal_rise_stop, thermal_battery_stop;
+static struct thermal_rise_guard rise_guard;
+static struct thermal_rise_response rise_response;
 static uint64_t blind_since, cool_since[THERMAL_DOMAINS], calm_since, critical_since;
 
 static int thermal_max_mc = -273000;
@@ -266,10 +274,11 @@ elapsed_ns(uint64_t now, uint64_t since)
 }
 
 static int
-munch_thermal_step(const int32_t *sample, int32_t hottest, uint64_t now, int level)
+munch_thermal_step(const int32_t *sample, int32_t hottest, int battery, uint64_t now, int level,
+    bool managed)
 {
 	int excess[THERMAL_DOMAINS] = { INT32_MIN, INT32_MIN, INT32_MIN };
-	int package = INT32_MIN, worst, battery = INT32_MIN;
+	int package = INT32_MIN, worst;
 	bool cpu_seen = false, limited = false;
 	static bool has_reported[MAX_SENSORS], was_missing;
 	bool missing = false;
@@ -302,8 +311,10 @@ munch_thermal_step(const int32_t *sample, int32_t hottest, uint64_t now, int lev
 		blind_since = now;
 	}
 	bool blind = blind_since != 0 && elapsed_ns(now, blind_since) >= 5 * NSEC_PER_SEC;
-	bool critical = stop_celsius != 0 && hottest >= (int)stop_celsius * 10;
-	bool hot_battery = hakios_battery_fresh_temperature(&battery) && battery >= THERMAL_BATTERY_HOT;
+	bool critical = (!managed && stop_celsius != 0 && hottest >= (int)stop_celsius * 10) ||
+	    (managed && hottest >= THERMAL_MANAGED_HARD);
+	bool hot_battery = battery >= THERMAL_BATTERY_HOT;
+	int stage_domain = rise_response.stage != 0 ? cpu_domain(&sensors[rise_response.zone]) : -1;
 	unsigned ceiling = critical || (hot_battery && battery >= THERMAL_BATTERY_DANGER) ? 0 :
 	    hot_battery || blind ? 50 : 100;
 
@@ -328,7 +339,13 @@ munch_thermal_step(const int32_t *sample, int32_t hottest, uint64_t now, int lev
 		} else {
 			cool_since[d] = 0;
 		}
-		limited |= hakios_cpufreq_thermal(d, step, ceiling, &lowered);
+		unsigned cap = ceiling;
+
+		if (rise_response.stage != 0 && (stage_domain < 0 || (unsigned)stage_domain == d)) {
+			cap = MIN(cap, rise_response.stage == 1 ? 66u : 50u);
+			cool_since[d] = 0;
+		}
+		limited |= hakios_cpufreq_thermal(d, step, cap, &lowered);
 		if (lowered) {
 			thermal_throttles++;
 		}
@@ -366,6 +383,7 @@ look(void)
 {
 	int32_t hottest = INT32_MIN, sample[MAX_SENSORS];
 	unsigned hot = 0, good = 0;
+	int step;
 	uint64_t now = mach_absolute_time(), seconds;
 	char list[sizeof(thermal_list)], one[16];
 
@@ -393,15 +411,41 @@ look(void)
 	reads++;
 	thermal_reads_value = (int)reads;
 	int level = hottest >= 1000 ? 3 : hottest >= 900 ? 2 : hottest >= 800 ? 1 : 0;
+	int battery = INT32_MIN, rising = -1;
+	enum thermal_managed_exit managed_exit = THERMAL_MANAGED_CONTINUE;
+	const bool battery_valid = munch_thermal && hakios_battery_fresh_temperature(&battery);
+	const bool battery_hot = battery_valid && thermal_battery_stop != 0 &&
+	    battery >= (int)thermal_battery_stop * 10;
+	const bool managed = thermal_rise_stop == 2 && battery_valid;
 
+	if (thermal_rise_stop != 0) {
+		const uint64_t now_ms = elapsed_ns(now, 0) / NSEC_PER_MSEC;
+		const int prior_stage = rise_response.stage;
+
+		rising = thermal_rise_step(&rise_guard, sample, nsensors, now_ms);
+		if (managed) {
+			managed_exit = thermal_rise_response_step(&rise_response, now_ms, rising,
+			    good != 0 ? (int)hot : -1, hottest);
+		} else {
+			rise_response = (struct thermal_rise_response){0};
+		}
+		if (prior_stage != rise_response.stage) {
+			say("thermal-rise: cooling stage=%d zone=%s hottest_deci_C=%d\n",
+			    rise_response.stage, rise_response.zone >= 0 && rise_response.stage != 0 ?
+			    sensors[rise_response.zone].name : "-", hottest);
+		}
+	}
 	if (munch_thermal) {
-		level = munch_thermal_step(sample, hottest, now, level);
+		level = munch_thermal_step(sample, hottest, battery, now, level, managed);
 	}
 	if (good == 0) {
 		/* Missing samples do not count toward the emergency trip or lower a published pressure. */
 		strikes = 0;
 		critical_since = 0;
 		thermal_pressure = MAX(thermal_pressure, level);
+		if (battery_hot) {
+			goto check_stop;
+		}
 		return;
 	}
 	thermal_pressure = level;
@@ -409,7 +453,7 @@ look(void)
 	strlcpy(thermal_hottest, sensors[hot].name, sizeof(thermal_hottest));
 	thermal_max_mc = hottest * 100;
 
-	int step = hottest >= 600 ? hottest / 50 : 0;           /* a step each 5 degrees from 60 */
+	step = hottest >= 600 ? hottest / 50 : 0;           /* a step each 5 degrees from 60 */
 
 	absolutetime_to_nanoseconds(now - last_log, &seconds);
 	seconds /= NSEC_PER_SEC;
@@ -433,6 +477,7 @@ look(void)
 		hakios_adreno_hot(false);
 	}
 
+check_stop:
 	if (stop_celsius != 0 && hottest >= (int32_t)stop_celsius * 10) {
 		if (strikes == 0) {
 			critical_since = now;
@@ -442,15 +487,46 @@ look(void)
 		strikes = 0;
 		critical_since = 0;
 	}
-	if (strikes >= 3 && (!munch_thermal || elapsed_ns(now, critical_since) >= 2 * NSEC_PER_SEC) && !stopping) {
+	const bool rise_exit = managed ? managed_exit == THERMAL_MANAGED_RISE_EXIT : rising >= 0;
+	const bool chip_exit = managed ? managed_exit != THERMAL_MANAGED_CONTINUE :
+	    strikes >= 3 && (!munch_thermal || elapsed_ns(now, critical_since) >= 2 * NSEC_PER_SEC);
+
+	if (!stopping && (battery_hot || rise_exit || chip_exit)) {
 		stopping = true;
-		text_of(one, sizeof(one), hottest);
-		say("\n--- thermal: %s reads %s C, at or above thermal_stop=%u during the emergency confirmation window: back to the loader ---\n",
-		    sensors[hot].name, one, stop_celsius);
+		if (thermal_control && (thermal_rise_stop != 0 || thermal_battery_stop != 0)) {
+			for (unsigned d = 0; d < THERMAL_DOMAINS; d++) {
+				bool lowered;
+				(void)hakios_cpufreq_thermal(d, 0, 0, &lowered);
+			}
+			hakios_adreno_hot(true);
+		}
+		if (battery_hot) {
+			text_of(one, sizeof(one), battery);
+			say("thermal: battery reads %s C at thermal_battery_stop=%u: back to the loader\n",
+			    one, thermal_battery_stop);
+		} else if (rise_exit) {
+			const struct thermal_rise_observation *trip = &rise_guard.trip;
+
+			say("thermal: %s sustained rise: back to the loader\n", sensors[rising].name);
+			say("thermal-rise: zone=%s samples_deci_C=%d,%d,%d windows_ms=%u,%u\n", sensors[rising].name,
+			    trip->earlier, trip->previous, sample[rising], trip->earlier_window_ms, trip->latest_window_ms);
+		} else if (managed) {
+			text_of(one, sizeof(one), hottest);
+			say("thermal: %s reads %s C: %s: back to the loader\n", sensors[hot].name, one,
+			    managed_exit == THERMAL_MANAGED_HARD_EXIT ? "staged hard ceiling" : "stayed hot under staged cooling");
+		} else {
+			text_of(one, sizeof(one), hottest);
+			say("\n--- thermal: %s reads %s C, at or above thermal_stop=%u during the emergency confirmation window: back to the loader ---\n",
+			    sensors[hot].name, one, stop_celsius);
+		}
 		if (hakios_munch_torch_stop != NULL) {
 			hakios_munch_torch_stop();
 		}
-		hakios_var_save_on_return();
+		if (thermal_rise_stop == 0 && thermal_battery_stop == 0) {
+			hakios_var_save_on_return();
+		} else if (hakios_munch_panel_power != NULL) {
+			(void)hakios_munch_panel_power(true);
+		}
 		hakios_adreno_stop();
 		hakios_wifi_stop();
 		hakios_adsp_stop();
@@ -487,6 +563,7 @@ thermal_init(void)
 		sensors = sensors_sm8250;
 		nsensors = sizeof(sensors_sm8250) / sizeof(sensors_sm8250[0]);
 		poll_ms = 250;
+		thermal_hold = 5;
 		PE_parse_boot_argn("thermal_hold", &thermal_hold, sizeof(thermal_hold));
 		thermal_hold = MIN(thermal_hold, 60);
 	} else if (!hakios_soc_is("sc7280")) {
@@ -506,6 +583,24 @@ thermal_init(void)
 	}
 	if (PE_parse_boot_argn("thermal_slow", &value, sizeof(value)) && value <= 160) {
 		slow_celsius = value;
+	}
+	if (munch_thermal) {
+		PE_parse_boot_argn("thermal_rise_stop", &thermal_rise_stop, sizeof(thermal_rise_stop));
+		if (PE_parse_boot_argn("thermal_battery_stop", &value, sizeof(value)) && value <= 45) {
+			thermal_battery_stop = value;
+		}
+		if (thermal_rise_stop > 2 || (thermal_rise_stop == 2 && (!thermal_control || cpufreq == 0 ||
+		    stop_celsius != THERMAL_MANAGED_STOP_C || thermal_battery_stop == 0 || thermal_battery_stop > 40))) {
+			thermal_rise_stop = 1;
+			say("thermal: using strict rise protection; staged mode requires active caps and standard limits\n");
+		}
+		if (thermal_rise_stop != 0 || thermal_battery_stop != 0) {
+			say("thermal: supplemental guards battery=%u C rise=%u\n", thermal_battery_stop, thermal_rise_stop);
+		}
+		if (thermal_rise_stop == 2) {
+			say("thermal: staged chip limit: %u C for %u ms, hard limit %u C\n",
+			    THERMAL_MANAGED_STOP_C, THERMAL_MANAGED_HOT_MS, THERMAL_MANAGED_HARD / 10);
+		}
 	}
 	for (unsigned b = 0; b < 2; b++) {
 		tm_va[b] = ml_io_map(tm_pa[b], TM_SIZE);

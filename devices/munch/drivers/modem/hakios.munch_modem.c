@@ -1,5 +1,10 @@
 /*
+ * Selectable transport from printlndarling/hakios-thyme f5561db8bb58df6254cf0570761bdfd64f24319e.
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_mdm.c), APSL 2.0.
+ * Mission handoff follows JopangJovan/hackios-xnu-kernel-umi (APSL 2.0).
+ * X55 boot diagnostics follow dekefake/hackios-op8pro. Dual-SIM context
+ * follows printlndarling/hakios-thyme.
+ * Cold-boot recovery reapplies the Munch link and BHI setup after teardown.
  *
  * The POCO F4's (munch's) modem: a Snapdragon X55 of its own beside the SoC, not the Hexagon inside it that
  * drivers/modem/hakios.mpss.c starts on the SM7325 (an SM8250 has no modem of its own). It is a PCIe device (17cb:0306)
@@ -12,12 +17,7 @@
  *                  errfatal 1) and PCIe 2's (PERST 85, WAKE 87) as the boot chain left them, PCIe 2's power switch
  *                  and clocks, and -- only if its bus clock runs: its registers hang the bus otherwise -- its link;
  *                  and the modem's own PMIC (PMX55, SPMI slave 8): its power-on block and its channel at the arbiter
- *   munch_modem=2  ... and it is switched on, as Android's esoc driver does it the first time (esoc-mdm-pon.c,
- *                  mdm4x_do_first_power_on with sdx55m_pon_ops; qpnp-power-on.c qpnp_pon_modem_pwr_off): a warm reset of
- *                  its PMIC (PON 0x800: SW_RST_S2_CTL2 0, S2_CTL 1 = warm reset, S2_CTL2 0x80, SW_RST_GO 0xa5), 150 ms,
- *                  AP2MDM status (GPIO 56) driven high; then MDM2AP status (GPIO 3) is watched for ten seconds:
- *                  high is the modem's boot ROM up and waiting for its link (on the phone the PMIC's power-on block is
- *                  not this system's to write: the X55 is found powered, and left as it is)
+ *   munch_modem=2  exercise the eSoC status handshake without bringing up PCIe. PMX55 is observed through SPMI.
  *   munch_modem=3  ... and PCIe 2 up, as pci-msm.c brings it up for the modem (and hakios.munch_pcie.c for the Wi-Fi on
  *                  PCIe 0): PERST low, its supplies (L9 1.2 V and L5 0.88 V through RPMh, shared with PCIe 0), its
  *                  power switch and clocks, its PHY's 136 writes, PERST high, the link trained, and the
@@ -44,9 +44,16 @@
  * The modem's own data (its EFS: the partitions mdm1m9kefs1-3 and mdmddr, with its IMEI and calibration) is not read
  * here, and will never be written by anything of this port.
  */
+/* Ported from xiongnemo/hakios-alioth acdb175 (devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_mdm.c), APSL 2.0. */
 #include <kern/clock.h>
 #include <kern/startup.h>
+#include <kern/sched_prim.h>
+#include <os/atomic_private.h>
+#include <sys/hakios.idle.h>
+#include <sys/hakios.munch_modem_clients.h>
+#include <sys/sysctl.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -68,10 +75,24 @@ extern processor_t cpu_to_processor(int cpu);                            /* (osf
 
 extern processor_t thread_bind(processor_t processor);
 extern wait_result_t thread_block(thread_continue_t continuation);
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *context);
+extern void gic_v3_spi_detach(uint32_t intid);
+extern void gic_v3_spi_mask(uint32_t intid);
+bool hakios_munch_modem_irq_ready(void);
+void hakios_munch_modem_irq_stop(void);
+uint32_t hakios_munch_modem_irq_count(void);
+bool hakios_munch_modem_irq_wait(uint32_t seen, uint32_t wait_ms);
+extern void hakios_munch_x55_image_init(void);
 extern bool hakios_munch_x55_images_ready(bool manifest, const uint8_t **sbl, uint64_t *sbl_size);
-extern bool hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsigned seconds, unsigned watch,
-    unsigned level, vm_offset_t (*cycle)(void));
-static vm_offset_t link_cycle(void);
+extern const char *hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsigned seconds, unsigned watch,
+    unsigned level, vm_offset_t (*cycle)(bool), vm_offset_t (*done_cycle)(void), bool *boot_complete);
+extern void hakios_munch_x55_boot_dma_release(void);
+static vm_offset_t link_cycle(bool post_sahara);
+static bool power_on(void);
+extern void munch_esoc_power_on(vm_offset_t tlmm);
+extern bool munch_esoc_shutdown(bool leaving);
+extern bool munch_esoc_cold_reset(vm_offset_t tlmm);
+static bool modem_down(bool leaving, bool retry);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern uint64_t kvtophys(vm_offset_t va);
 #include <sys/random.h>
@@ -95,6 +116,77 @@ say(const char *format, ...)
 		printf("%s", line);
 	}
 	return (int)strlen(line);
+}
+
+static uint64_t modem_started_at, modem_last_progress, modem_watch_events;
+static thread_t modem_worker;
+static uint32_t modem_watch_fsr;
+static const char *modem_watch_stage = "startup";
+static thread_call_t modem_watch_call;
+static const unsigned modem_watch_seconds[] = { 350, 375, 400, 425 };
+static unsigned modem_watch_tick;
+extern void loader_log_line(const char *line);
+
+void hakios_munch_modem_watch_stage(const char *stage);
+void hakios_munch_modem_heartbeat(uint64_t events);
+
+void
+hakios_munch_modem_watch_stage(const char *stage)
+{
+	os_atomic_store(&modem_watch_stage, stage, release);
+	os_atomic_store(&modem_last_progress, mach_absolute_time(), release);
+}
+
+static void
+modem_watch_schedule(void)
+{
+	uint64_t when;
+
+	clock_interval_to_absolutetime_interval(modem_watch_seconds[modem_watch_tick], NSEC_PER_SEC, &when);
+	thread_call_enter_delayed(modem_watch_call, modem_started_at + when);
+}
+
+static void
+modem_watchdog(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	char line[220];
+	const char *stage = os_atomic_load(&modem_watch_stage, acquire);
+	uint64_t now = mach_absolute_time(), elapsed, age;
+	uint64_t last = os_atomic_load(&modem_last_progress, acquire);
+
+	absolutetime_to_nanoseconds(now - modem_started_at, &elapsed);
+	absolutetime_to_nanoseconds(now >= last ? now - last : 0, &age);
+	snprintf(line, sizeof(line),
+	    "munch-modem: +%llu ms: watchdog target %u s, stage %s, last progress %llu ms ago, MHI events %llu, SMMU FSR %#x\n",
+	    elapsed / NSEC_PER_MSEC, modem_watch_seconds[modem_watch_tick], stage, age / NSEC_PER_MSEC,
+	    os_atomic_load(&modem_watch_events, relaxed), os_atomic_load(&modem_watch_fsr, relaxed));
+	/* The loader log is also the USB log source. Keep the sample even when
+	 * the host has stopped receiving USB and avoid console or modem locks. */
+	loader_log_line(line);
+	if (++modem_watch_tick < sizeof(modem_watch_seconds) / sizeof(modem_watch_seconds[0])) {
+		modem_watch_schedule();
+	}
+}
+
+void hakios_munch_modem_progress(const char *format, ...) __printflike(1, 2);
+int hakios_munch_modem_sample_inputs(void);
+
+void
+hakios_munch_modem_progress(const char *format, ...)
+{
+	char step[220];
+	uint64_t ns;
+	va_list args;
+
+	hakios_munch_modem_sample_inputs();
+	uint64_t now = mach_absolute_time();
+
+	os_atomic_store(&modem_last_progress, now, release);
+	absolutetime_to_nanoseconds(now - modem_started_at, &ns);
+	va_start(args, format);
+	vsnprintf(step, sizeof(step), format, args);
+	va_end(args);
+	say("munch-modem: +%llu ms: %s\n", ns / NSEC_PER_MSEC, step);
 }
 
 static inline uint32_t
@@ -126,9 +218,12 @@ wr(vm_offset_t address, uint32_t value)
 #define GCC_PCIE_2_CFG_AHB_CBCR 0x6024
 #define GCC_PCIE_2_AUX_CBCR     0x6028
 #define GCC_PCIE_2_PIPE_CBCR    0x602c
+#define GCC_PCIE_REFGEN_CMD     0x6f014
+#define GCC_PCIE_REFGEN_CFG     0x6f018
 #define GCC_PCIE2_PHY_REFGEN    0x6f034
 #define GCC_PCIE_MDM_CLKREF     0x8c00c         /* the reference clock out to the modem */
 #define GCC_VOTE_PCIE_2         0x52010         /* bits 10-15: q2a, slv, mstr, cfg, aux, pipe */
+#define GCC_PCIE_2_VOTE_MASK    (0x3fu << 10)
 #define CBCR_OFF                (1u << 31)
 #define GDSC_POWER_ON           (1u << 31)
 
@@ -159,6 +254,39 @@ hakios_munch_modem_inputs(void)
 	       (rd(tlmm_south + GPIO_IO(GPIO_MDM2AP_STATUS)) & 1) << 1;
 }
 
+/* Sample from the modem thread's boot, link and mission polls on one clock. */
+int
+hakios_munch_modem_sample_inputs(void)
+{
+	static int previous = -1;
+
+	if (current_thread() != os_atomic_load(&modem_worker, acquire)) {
+		return -1;
+	}
+	int pins = hakios_munch_modem_inputs();
+
+	if (pins >= 0 && pins != previous) {
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - modem_started_at, &ns);
+		if (previous < 0) {
+			say("munch-modem: +%llu ms: MDM2AP inputs: STATUS (GPIO 3)=%d ERRFATAL (GPIO 1)=%d\n",
+			    ns / NSEC_PER_MSEC, pins >> 1, pins & 1);
+		} else {
+			if ((pins ^ previous) & 2) {
+				say("munch-modem: +%llu ms: MDM2AP STATUS (GPIO 3) %d -> %d\n",
+				    ns / NSEC_PER_MSEC, previous >> 1, pins >> 1);
+			}
+			if ((pins ^ previous) & 1) {
+				say("munch-modem: +%llu ms: MDM2AP ERRFATAL (GPIO 1) %d -> %d\n",
+				    ns / NSEC_PER_MSEC, previous & 1, pins & 1);
+			}
+		}
+		previous = pins;
+	}
+	return pins;
+}
+
 /* ---- the PMIC arbiter (version 5, as the buttons' and the torch's drivers have it), one transfer at a time ---------- */
 
 #define ARB_CORE_PHYS           0x0c440000UL
@@ -167,20 +295,17 @@ hakios_munch_modem_inputs(void)
 #define ARB_CNFG_SIZE           0x1000UL
 #define ARB_OBSERVER_PHYS       0x0e600000UL
 #define ARB_OBSERVER_SIZE       0x10000UL
-#define ARB_CHNLS_PHYS          0x0c600000UL
 #define ARB_SYSTEM              0
 #define ARB_CHANNEL(n)          (0x900 + 4 * (n))
 #define ARB_OWNER(n)            (0x700 + 4 * (n))
 #define ARB_MAX_CHANNELS        512
 #define CHANNEL_COMMAND         0x00
 #define CHANNEL_STATUS          0x08
-#define CHANNEL_WDATA0          0x10
 #define OBSERVER_DATA0          0x18
 #define STATUS_DONE             0x1
 #define STATUS_FAILURE          0x2
 #define STATUS_DENIED           0x4
 #define STATUS_DROPPED          0x8
-#define COMMAND_WRITE           (0u << 27)
 #define COMMAND_READ            (1u << 27)
 
 /* the modem's PMIC's power-on block (kona-pmic-overlay.dtsi: qcom,pmxprairie@8, qcom,power-on@800, qcom,modem-reset) */
@@ -191,12 +316,8 @@ hakios_munch_modem_inputs(void)
 #define PON_REASON1             0x08
 #define PON_SW_RST_S2_CTL       0x62
 #define PON_SW_RST_S2_CTL2      0x63
-#define PON_SW_RST_GO           0x64
-#define PON_WARM_RESET          0x01
-#define PON_RESET_EN            0x80
-#define PON_SW_RST_GO_VAL       0xa5
 
-static vm_offset_t arb_core, arb_cnfg, arb_observer, pon_write;
+static vm_offset_t arb_core, arb_cnfg, arb_observer;
 static int pon_channel = -1;
 static bool pon_ours;
 
@@ -224,22 +345,6 @@ pon_read(uint8_t reg, uint8_t *value)
 	wr(channel + CHANNEL_COMMAND, COMMAND_READ | (uint32_t)reg << 4);
 	problem = transfer_wait(channel);
 	*value = (uint8_t)rd(channel + OBSERVER_DATA0);
-	hakios_spmi_unlock();
-	return problem;
-}
-
-static const char *
-pon_put(uint8_t reg, uint8_t value)
-{
-	const char *problem;
-
-	if (!pon_ours || pon_write == 0 || ((rd(arb_core + ARB_CHANNEL(pon_channel)) >> 8) & 0xfff) != PON_ID) {
-		return "not ours to write";
-	}
-	hakios_spmi_lock();
-	wr(pon_write + CHANNEL_WDATA0, value);
-	wr(pon_write + CHANNEL_COMMAND, COMMAND_WRITE | (uint32_t)reg << 4);
-	problem = transfer_wait(pon_write);
 	hakios_spmi_unlock();
 	return problem;
 }
@@ -274,9 +379,6 @@ look_pmic(void)
 	say("munch-modem: the modem's PMIC (PMX55): power-on block on channel %d (%s), revision %#x, type %#x, subtype %#x, "
 	    "power-on reason %#x, software reset %#x %#x\n", pon_channel, pon_ours ? "ours to write" : "NOT ours to write", revision,
 	    type, subtype, reason, ctl, ctl2);
-	if (pon_ours) {
-		pon_write = ml_io_map(ARB_CHNLS_PHYS + 0x10000UL * (uint32_t)pon_channel, 0x1000);
-	}
 	return true;
 }
 
@@ -320,11 +422,13 @@ look_pmic(void)
 #define IATU_PHYS               0x64001000UL
 #define CONF_PHYS               0x64100000UL
 #define ELBI_SYS_STTS           (0xf20 + 0x08)  /* bit 10: the link up; [17:12] its training state */
+#define DBI_BUS_NUMBERS         0x18
 #define DBI_DEVICE_CONTROL      0x78
 #define DBI_LINK_STATUS         0x80            /* [19:16] speed, [25:20] width, bit 29 the data link up */
 #define DBI_GEN3_SPCIE_CAP      0x154
 #define DBI_GEN2_CTRL           0x80c
 #define DBI_GEN3_RELATED        0x890
+#define DBI_GEN3_EQ_CONTROL     0x8a8
 #define DBI_GEN3_MISC_CONTROL   0x8bc
 #define DBI_AUX_CLK_FREQ        0xb40
 #define IATU_CTRL1(n)           (0x200 * (n) + 0x00)
@@ -484,10 +588,49 @@ static vm_offset_t gcc, parf, phy, dbi, iatu, conf;
 static bool look_clock(vm_offset_t gcc, const char *name, uint32_t offset);
 
 /* what pcie2_up() found, for modem_down() to put back */
-static bool pcie2_touched;
+static bool pcie2_touched, pcie2_phy_programmed;
 static uint64_t perst_released;
 static uint32_t found_perst_cfg, found_perst_io, found_clkreq_cfg, found_wake_cfg;
 static uint32_t found_gdsc, found_vote, found_clkref, found_refgen;
+
+/* Mission PM is separate from cold and Sahara recovery. */
+bool hakios_munch_pcie2_android_pm(void);
+const char *hakios_munch_pcie2_ltssm_name(unsigned state);
+bool hakios_munch_pcie2_refgen(vm_offset_t base, bool on);
+void hakios_munch_pcie2_l1ss_timer(vm_offset_t base, bool enabled);
+void hakios_munch_pcie2_link_config(vm_offset_t base, uint32_t state[7], bool restore,
+    uint32_t (*read_config)(vm_offset_t), void (*write_config)(vm_offset_t, uint32_t));
+bool hakios_munch_pcie2_link_policy(uint32_t root[7], uint32_t endpoint[7]);
+
+bool
+hakios_munch_pcie2_android_pm(void)
+{
+	uint32_t legacy = 0;
+
+	/* munch_modem_pm_legacy=0  Use the previous PCIe mission cycle when set to 1. */
+	PE_parse_boot_argn("munch_modem_pm_legacy", &legacy, sizeof(legacy));
+	return legacy == 0;
+}
+
+const char *
+hakios_munch_pcie2_ltssm_name(unsigned state)
+{
+	switch (state) {
+	case 0x00: return "Detect.Quiet";
+	case 0x01: return "Detect.Active";
+	case 0x02: return "Polling.Active";
+	case 0x03: return "Polling.Compliance";
+	case 0x04: return "Polling.Configuration";
+	case 0x07: return "Configuration.Linkwidth.Start";
+	case 0x0d: return "Recovery.ReceiverLock";
+	case 0x0e: return "Recovery.Speed";
+	case 0x11: return "L0";
+	case 0x14: return "L1.Idle";
+	case 0x15: return "L2.Idle";
+	case 0x20: case 0x21: case 0x22: case 0x23: return "Recovery.Equalization";
+	default: return "other";
+	}
+}
 
 /* dekefake/hackios-op8pro 0ffc98e: fence endpoint MMIO before PCIe power-down.
  * Check the root port first so a modem restart cannot turn a BAR probe into a NoC fault.
@@ -523,7 +666,149 @@ pin_put(unsigned pin, uint32_t cfg, uint32_t out)
 static void
 sleep_us(uint32_t us)
 {
+	hakios_munch_modem_sample_inputs();
 	delay_for_interval(us, NSEC_PER_USEC);
+}
+
+bool
+hakios_munch_pcie2_refgen(vm_offset_t base, bool on)
+{
+	uint32_t high_rate = 1;
+
+	/* munch_modem_refgen_100=1  Use Android's 100 MHz reference generator on mission resume. */
+	PE_parse_boot_argn("munch_modem_refgen_100", &high_rate, sizeof(high_rate));
+	if (high_rate && (on || !((rd(base + 0x6f02c) | rd(base + 0x6f030)) & 1))) {
+		/* Shared refgen RCG. GPLL0 / 6 is 100 MHz, XO / 1 is 19.2 MHz.
+		 * The platform already uses GPLL0. Leave its shared vote alone. */
+		uint32_t source = on ? (1u << 8) | 11u : 1u;
+
+		put_mask(base, GCC_PCIE_REFGEN_CFG, 0x371f, source);
+		put_mask(base, GCC_PCIE_REFGEN_CMD, 0, 1);
+		for (unsigned i = 0; rd(base + GCC_PCIE_REFGEN_CMD) & 1; i++) {
+			if (i == 100) {
+				hakios_munch_modem_progress("PCIe 2 PHY refgen source update timed out");
+				return false;
+			}
+			sleep_us(10);
+		}
+		hakios_munch_modem_progress("PCIe 2 PHY refgen source: %s", on ? "100 MHz" : "19.2 MHz");
+	}
+	if (on) {
+		put_mask(base, GCC_PCIE2_PHY_REFGEN, 0, 1);
+	}
+	return true;
+}
+
+void
+hakios_munch_pcie2_l1ss_timer(vm_offset_t base, bool enabled)
+{
+	const uint32_t ticks = 100000u * 192 / 10; /* 100 ms on the 19.2 MHz AUX clock. */
+
+	if (!enabled) {
+		put_mask(base, 0x190, 1, 0); /* DEBUG_INT_EN */
+		put(base, 0x180, 0);         /* L1SUB_AHB_CLK_MAX_TIMER */
+		return;
+	}
+	put(base, 0x180, 1u << 31);
+	sleep_us(3);
+	put(base, 0x180, (1u << 31) | ticks);
+	sleep_us(1);
+	put(base, 0x180, ticks);
+	put_mask(base, 0x190, 0, 1);
+}
+
+enum {
+	PCIE_LINK_CTL, PCIE_LINK_CTL2, PCIE_L1SS_CTL1, PCIE_L1SS_CTL2,
+	PCIE_DEV_CTL2, PCIE_LINK_CAP, PCIE_L1SS_CAP
+};
+
+/* Preserve the configured link policy and timings through RC reset. */
+void
+hakios_munch_pcie2_link_config(vm_offset_t base, uint32_t state[7], bool restore,
+    uint32_t (*read_config)(vm_offset_t), void (*write_config)(vm_offset_t, uint32_t))
+{
+	unsigned cap = 0x100;
+
+	if (!restore) {
+		memset(state, 0xff, 7 * sizeof(*state));
+	}
+	for (unsigned i = 0; cap >= 0x100 && cap <= 0xff0 && i < 256; i++) {
+		uint32_t header = read_config(base + cap);
+
+		if (header == UINT32_MAX || header == 0) {
+			break;
+		}
+		if ((header & 0xffff) == 0x1e) {
+			if (restore && state[PCIE_L1SS_CTL1] != UINT32_MAX && state[PCIE_L1SS_CTL2] != UINT32_MAX) {
+				write_config(base + cap + 8, state[PCIE_L1SS_CTL1] & ~0xfu);
+				write_config(base + cap + 12, state[PCIE_L1SS_CTL2]);
+				write_config(base + cap + 8, state[PCIE_L1SS_CTL1]);
+			} else if (!restore) {
+				state[PCIE_L1SS_CAP] = read_config(base + cap + 4);
+				state[PCIE_L1SS_CTL1] = read_config(base + cap + 8);
+				state[PCIE_L1SS_CTL2] = read_config(base + cap + 12);
+			}
+			break;
+		}
+		cap = (header >> 20) & 0xffc;
+	}
+	cap = read_config(base + 0x34) & 0xfc;
+	for (unsigned i = 0; cap >= 0x40 && cap <= 0xcc && i < 48; i++) {
+		uint32_t header = read_config(base + cap);
+
+		if ((header & 0xff) == 0x10) {
+			if (restore && state[PCIE_LINK_CTL] != UINT32_MAX && state[PCIE_LINK_CTL2] != UINT32_MAX) {
+				if (state[PCIE_DEV_CTL2] != UINT32_MAX) {
+					write_config(base + cap + 0x28, state[PCIE_DEV_CTL2] & 0xffff);
+				}
+				write_config(base + cap + 0x30, state[PCIE_LINK_CTL2] & 0xffff);
+				write_config(base + cap + 0x10, state[PCIE_LINK_CTL] & 0xffdf); /* Do not replay Retrain Link. */
+			} else if (!restore) {
+				state[PCIE_LINK_CAP] = read_config(base + cap + 0x0c);
+				state[PCIE_LINK_CTL] = read_config(base + cap + 0x10);
+				if ((header >> 16 & 0xf) >= 2) {
+					state[PCIE_DEV_CTL2] = read_config(base + cap + 0x28);
+					state[PCIE_LINK_CTL2] = read_config(base + cap + 0x30);
+				}
+			}
+			break;
+		}
+		cap = (header >> 8) & 0xfc;
+	}
+}
+
+bool
+hakios_munch_pcie2_link_policy(uint32_t root[7], uint32_t endpoint[7])
+{
+	uint32_t aspm = 1;
+
+	/* munch_modem_pm_aspm=1  Enable supported RC2 L1/L1SS and endpoint CLKREQ on mission resume. */
+	PE_parse_boot_argn("munch_modem_pm_aspm", &aspm, sizeof(aspm));
+	if (aspm == 0 || root[PCIE_LINK_CAP] == UINT32_MAX || endpoint[PCIE_LINK_CAP] == UINT32_MAX) {
+		return false;
+	}
+	if (endpoint[PCIE_LINK_CAP] & (1u << 18)) {
+		endpoint[PCIE_LINK_CTL] |= 1u << 8;
+	}
+	/* Kona RC2 advertises L1 and deliberately disables L0s. */
+	if (root[PCIE_LINK_CAP] & endpoint[PCIE_LINK_CAP] & (1u << 11)) {
+		root[PCIE_LINK_CTL] = (root[PCIE_LINK_CTL] & ~1u) | 2;
+		endpoint[PCIE_LINK_CTL] = (endpoint[PCIE_LINK_CTL] & ~1u) | 2;
+	}
+	if (root[PCIE_L1SS_CAP] == UINT32_MAX || endpoint[PCIE_L1SS_CAP] == UINT32_MAX) {
+		return false;
+	}
+	uint32_t supported = root[PCIE_L1SS_CAP] & endpoint[PCIE_L1SS_CAP] & 0xf;
+
+	if (supported == 0 || root[PCIE_L1SS_CTL1] == UINT32_MAX || endpoint[PCIE_L1SS_CTL1] == UINT32_MAX ||
+	    root[PCIE_DEV_CTL2] == UINT32_MAX || endpoint[PCIE_DEV_CTL2] == UINT32_MAX) {
+		return false;
+	}
+	root[PCIE_L1SS_CTL1] |= supported;
+	endpoint[PCIE_L1SS_CTL1] |= supported;
+	root[PCIE_DEV_CTL2] |= 1u << 10; /* LTR */
+	endpoint[PCIE_DEV_CTL2] |= 1u << 10;
+	return true;
 }
 
 /* a write of the clock controller's, told first and given 20 ms to fault before the next (an SError comes late) */
@@ -536,37 +821,50 @@ gcc_step(const char *what, uint32_t offset, uint32_t value)
 }
 
 static bool
-pcie2_up(void)
+pcie2_up(bool keep_perst, bool resume, bool android_pm)
 {
 	uint32_t tbu, sf_tbu, stts = 0, status = 0, id = 0xffffffff;
 
-	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
-	parf = ml_io_map(PARF_PHYS, PARF_SIZE);
-	phy = ml_io_map(PHY_PHYS, PHY_SIZE);
-	dbi = ml_io_map(DBI_PHYS, 0x1000);
-	iatu = ml_io_map(IATU_PHYS, 0x1000);
-	conf = ml_io_map(CONF_PHYS, 0x1000);
+	if (dbi == 0) {
+		gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
+		parf = ml_io_map(PARF_PHYS, PARF_SIZE);
+		phy = ml_io_map(PHY_PHYS, PHY_SIZE);
+		dbi = ml_io_map(DBI_PHYS, 0x1000);
+		iatu = ml_io_map(IATU_PHYS, 0x1000);
+		conf = ml_io_map(CONF_PHYS, 0x1000);
+	}
 
-	say("munch-modem: PCIE 2 UP (munch_modem=3): the modem held in reset (PERST low), the controller's supplies, power "
-	    "switch and clocks\n");
-	found_perst_cfg = rd(tlmm_south + GPIO_CFG(PIN_PERST));
-	found_perst_io = rd(tlmm_south + GPIO_IO(PIN_PERST));
-	found_clkreq_cfg = rd(tlmm_south + GPIO_CFG(PIN_CLKREQ));
-	found_wake_cfg = rd(tlmm_south + GPIO_CFG(PIN_WAKE));
-	found_gdsc = rd(gcc + GCC_PCIE_2_GDSCR);
-	found_vote = rd(gcc + GCC_VOTE_PCIE_2);
-	found_clkref = rd(gcc + GCC_PCIE_MDM_CLKREF);
-	found_refgen = rd(gcc + GCC_PCIE2_PHY_REFGEN);
-	pcie2_touched = true;
-	pin_put(PIN_PERST, CFG_PULL_DOWN | CFG_MA(2) | CFG_OUTPUT, 0);
+	say("munch-modem: PCIE 2 UP: %s, controller supplies, power switch and clocks\n",
+	    keep_perst ? "keeping endpoint PERST high" : "holding endpoint PERST low");
+	if (!pcie2_touched) {
+		found_perst_cfg = rd(tlmm_south + GPIO_CFG(PIN_PERST));
+		found_perst_io = rd(tlmm_south + GPIO_IO(PIN_PERST));
+		found_clkreq_cfg = rd(tlmm_south + GPIO_CFG(PIN_CLKREQ));
+		found_wake_cfg = rd(tlmm_south + GPIO_CFG(PIN_WAKE));
+		found_gdsc = rd(gcc + GCC_PCIE_2_GDSCR);
+		found_vote = rd(gcc + GCC_VOTE_PCIE_2);
+		found_clkref = rd(gcc + GCC_PCIE_MDM_CLKREF);
+		found_refgen = rd(gcc + GCC_PCIE2_PHY_REFGEN);
+		pcie2_touched = true;
+	}
+	pcie2_phy_programmed = false;
+	if (!keep_perst && (!resume || android_pm)) {
+		hakios_munch_modem_progress("PCIe 2 PERST assert, supplies and clocks");
+		pin_put(PIN_PERST, CFG_PULL_DOWN | CFG_MA(2) | CFG_OUTPUT, 0);
+	}
 	pin_put(PIN_CLKREQ, CFG_PULL_UP | CFG_MA(2) | CFG_FUNCTION(1), 0);
 	pin_put(PIN_WAKE, CFG_PULL_UP | CFG_MA(2), 0);
 	sleep_us(1000);
-	if (!hakios_munch_vreg("ldoa9", 1200, true, VRM_MODE_HPM) || !hakios_munch_vreg("ldoa5", 880, true, VRM_MODE_HPM)) {
+	if (!resume && (!hakios_munch_vreg("ldoa9", 1200, true, VRM_MODE_HPM) ||
+	    !hakios_munch_vreg("ldoa5", 880, true, VRM_MODE_HPM))) {
 		say("munch-modem: PCIe 2's supplies not given\n");
 		return false;
 	}
-	gcc_step("pcie_2_gdsc on", GCC_PCIE_2_GDSCR, rd(gcc + GCC_PCIE_2_GDSCR) & ~GDSC_COLLAPSE);
+	if (resume) {
+		put_mask(gcc, GCC_PCIE_2_GDSCR, GDSC_COLLAPSE, 0);
+	} else {
+		gcc_step("pcie_2_gdsc on", GCC_PCIE_2_GDSCR, rd(gcc + GCC_PCIE_2_GDSCR) & ~GDSC_COLLAPSE);
+	}
 	for (unsigned i = 0; i < 100 && !(rd(gcc + GCC_PCIE_2_GDSCR) & GDSC_POWER_ON); i++) {
 		sleep_us(10);
 	}
@@ -575,8 +873,13 @@ pcie2_up(void)
 		return false;
 	}
 	say("munch-modem: pcie_2_gdsc on (%#x)\n", rd(gcc + GCC_PCIE_2_GDSCR));
-	gcc_step("aux: the crystal, divided by 1", GCC_PCIE_2_AUX_CFG, 0 << 8 | 1);
-	gcc_step("aux: take it", GCC_PCIE_2_AUX_CMD, rd(gcc + GCC_PCIE_2_AUX_CMD) | 1);
+	if (resume) {
+		put(gcc, GCC_PCIE_2_AUX_CFG, 1);
+		put_mask(gcc, GCC_PCIE_2_AUX_CMD, 0, 1);
+	} else {
+		gcc_step("aux: the crystal, divided by 1", GCC_PCIE_2_AUX_CFG, 1);
+		gcc_step("aux: take it", GCC_PCIE_2_AUX_CMD, rd(gcc + GCC_PCIE_2_AUX_CMD) | 1);
+	}
 	for (unsigned i = 0; i < 100 && (rd(gcc + GCC_PCIE_2_AUX_CMD) & 1); i++) {
 		sleep_us(10);
 	}
@@ -589,17 +892,36 @@ pcie2_up(void)
 	tbu = sf_tbu = 0;
 	(void)tbu;
 	(void)sf_tbu;
-	gcc_step("the modem's reference clock", GCC_PCIE_MDM_CLKREF, rd(gcc + GCC_PCIE_MDM_CLKREF) | 1);
-	gcc_step("PHY refgen", GCC_PCIE2_PHY_REFGEN, rd(gcc + GCC_PCIE2_PHY_REFGEN) | 1);
-	for (uint32_t bit = 10; bit <= 14; bit++) {
-		gcc_step("a clock vote", GCC_VOTE_PCIE_2, rd(gcc + GCC_VOTE_PCIE_2) | 1u << bit);
+	if (resume) {
+		if (android_pm) {
+			/* AUX, CFG, MSTR, SLV, modem refclk, Q2A, then PHY refgen.
+			 * PIPE starts later, after the PHY table. */
+			for (uint32_t bit = 14; bit >= 11; bit--) {
+				put_mask(gcc, GCC_VOTE_PCIE_2, 0, 1u << bit);
+			}
+			put_mask(gcc, GCC_PCIE_MDM_CLKREF, 0, 1);
+			put_mask(gcc, GCC_VOTE_PCIE_2, 0, 1u << 10);
+			if (!hakios_munch_pcie2_refgen(gcc, true)) {
+				return false;
+			}
+		} else {
+			put_mask(gcc, GCC_PCIE_MDM_CLKREF, 0, 1);
+			put_mask(gcc, GCC_PCIE2_PHY_REFGEN, 0, 1);
+			put_mask(gcc, GCC_VOTE_PCIE_2, 0, GCC_PCIE_2_VOTE_MASK & ~VOTE_PIPE);
+		}
+	} else {
+		gcc_step("the modem's reference clock", GCC_PCIE_MDM_CLKREF, rd(gcc + GCC_PCIE_MDM_CLKREF) | 1);
+		gcc_step("PHY refgen", GCC_PCIE2_PHY_REFGEN, rd(gcc + GCC_PCIE2_PHY_REFGEN) | 1);
+		for (uint32_t bit = 10; bit <= 14; bit++) {
+			gcc_step("a clock vote", GCC_VOTE_PCIE_2, rd(gcc + GCC_VOTE_PCIE_2) | 1u << bit);
+		}
 	}
 	sleep_us(100);
 	look_clock(gcc, "aux", GCC_PCIE_2_AUX_CBCR);
 	look_clock(gcc, "mstr_axi", GCC_PCIE_2_MSTR_AXI_CBCR);
-	look_clock(gcc, "reference out to the modem", GCC_PCIE_MDM_CLKREF);
-	if (!look_clock(gcc, "cfg_ahb", GCC_PCIE_2_CFG_AHB_CBCR)) {
-		say("munch-modem: the clock of PCIe 2's registers is off: not touching them\n");
+	bool refclk_on = look_clock(gcc, "reference out to the modem", GCC_PCIE_MDM_CLKREF);
+	if (!look_clock(gcc, "cfg_ahb", GCC_PCIE_2_CFG_AHB_CBCR) || !refclk_on) {
+		say("munch-modem: PCIe 2 register clock or modem reference clock is off\n");
 		return false;
 	}
 	put(gcc, GCC_PCIE_2_BCR, 1);
@@ -618,6 +940,8 @@ pcie2_up(void)
 	put(parf, PARF_INT_ALL_MASK, 0);
 	put(parf, PARF_SLV_ADDR_SPACE, 0x4000000);             /* dt: qcom,slv-addr-space-size */
 	put_mask(parf, PARF_AXI_MSTR_WR_HALT, 0, 1u << 31);
+	hakios_munch_modem_progress("PCIe 2 PHY setup");
+	pcie2_phy_programmed = true;
 	for (unsigned i = 0; i < sizeof(pcie2_phy_sequence) / sizeof(pcie2_phy_sequence[0]); i++) {
 		put(phy, pcie2_phy_sequence[i].offset, pcie2_phy_sequence[i].value);
 		if (pcie2_phy_sequence[i].delay) {
@@ -634,35 +958,59 @@ pcie2_up(void)
 		say("munch-modem: PCIE 2'S PHY DOES NOT COME UP (status %#x)\n", rd(phy + PHY_STATUS));
 		return false;
 	}
-	say("munch-modem: PCIe 2's PHY is ready (status %#x); %u ms, then the modem let out of reset (PERST high)\n",
-	    rd(phy + PHY_STATUS), 10);
+	say("munch-modem: PCIe 2's PHY is ready (status %#x)\n", rd(phy + PHY_STATUS));
 	delay_for_interval(10, NSEC_PER_MSEC);                  /* dt: qcom,ep-latency */
-	pin_put(PIN_PERST, CFG_PULL_DOWN | CFG_MA(2) | CFG_OUTPUT, 1);
-	perst_released = mach_absolute_time();
+	if (!keep_perst) {
+		pin_put(PIN_PERST, CFG_PULL_DOWN | CFG_MA(2) | CFG_OUTPUT, 1);
+		perst_released = mach_absolute_time();
+		hakios_munch_modem_progress("PCIe 2 PHY ready, PERST released");
+	}
 	sleep_us(1000);
 	put_mask(dbi, DBI_GEN2_CTRL, 0x1f00, 1u << 8);
+	if (android_pm) {
+		put_mask(dbi, DBI_GEN3_EQ_CONTROL, 0, 0x20);
+	}
 	put_mask(dbi, DBI_GEN3_RELATED, 1u << 0, 0);
 	put_mask(dbi, DBI_GEN3_MISC_CONTROL, 0, 1u << 0);
 	put(dbi, DBI_GEN3_SPCIE_CAP, 0x55555555);
 	put_mask(dbi, DBI_GEN3_MISC_CONTROL, 1u << 0, 0);
 	put_mask(dbi, DBI_DEVICE_CONTROL, 0x7000, 5u << 12);
 	put_mask(parf, PARF_LTSSM, 0, 1u << 8);
-	/* the X55's boot ROM may take its time: up to a second */
-	for (unsigned i = 0; i < 200; i++) {
-		delay_for_interval(5, NSEC_PER_MSEC);
+	hakios_munch_modem_progress("PCIe 2 link wait");
+	uint32_t previous = UINT32_MAX;
+
+	/* The boot ROM gets a longer window than the mission link. */
+	for (unsigned i = 0; i < (android_pm ? 21u : 200u); i++) {
+		sleep_us(5000);
 		stts = rd(dbi + ELBI_SYS_STTS);
-		status = rd(dbi + DBI_LINK_STATUS);
-		if ((stts & 1u << 10) && (status & 1u << 29)) {
+		if (resume) {
+			uint32_t ltssm = rd(parf + PARF_LTSSM);
+
+			if (ltssm != previous) {
+				hakios_munch_modem_progress("PCIe 2 LTSSM +%u ms: %s, ELBI %#x, PARF %#x",
+				    (i + 1) * 5, hakios_munch_pcie2_ltssm_name(ltssm & 0x3f), stts, ltssm);
+				previous = ltssm;
+			}
+		}
+		if (!android_pm || (stts & 1u << 10)) {
+			status = rd(dbi + DBI_LINK_STATUS);
+		}
+		if ((stts & 1u << 10) && (status & 1u << 29) &&
+		    (!android_pm || rd(dbi) != UINT32_MAX)) {
 			break;
 		}
 	}
 	say("munch-modem: elbi sys_stts %#x (training state %#x), link status %#x, parf ltssm %#x\n", stts, stts >> 12 & 0x3f,
 	    status, rd(parf + PARF_LTSSM));
-	if (!(stts & 1u << 10) || !(status & 1u << 29)) {
+	hakios_munch_modem_progress("PCIe 2 link wait end: ELBI %#x, link %#x", stts, status);
+	if (!(stts & 1u << 10) || !(status & 1u << 29) || (android_pm && rd(dbi) == UINT32_MAX)) {
 		say("munch-modem: PCIE 2'S LINK DOES NOT COME UP: the modem does not answer on it\n");
 		return false;
 	}
 	say("munch-modem: PCIE 2'S LINK IS UP: gen %u, x%u\n", status >> 16 & 0xf, status >> 20 & 0x3f);
+	if (resume) {
+		put(dbi, DBI_BUS_NUMBERS, (rd(dbi + DBI_BUS_NUMBERS) & 0xff000000) | 0x00010100);
+	}
 	put(iatu, IATU_CTRL2(0), 0);
 	put(iatu, IATU_CTRL1(0), IATU_TYPE_CFG0);
 	put(iatu, IATU_LBAR(0), (uint32_t)CONF_PHYS);
@@ -672,11 +1020,27 @@ pcie2_up(void)
 	put(iatu, IATU_UTAR(0), 0);
 	put(iatu, IATU_CTRL2(0), 1u << 31);
 	put(dbi, DBI_AUX_CLK_FREQ, 0x14);                       /* dt: qcom,use-19p2mhz-aux-clk */
-	for (unsigned ms = 0; ms < 1000 && (id = rd(conf)) == 0xffffffff; ms++) {
+	for (unsigned ms = 0; ms < 1000 && modem_link_live(); ms++) {
+		if (android_pm) {
+			uint64_t elapsed_ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - perst_released, &elapsed_ns);
+			if (elapsed_ns >= NSEC_PER_SEC) {
+				break;
+			}
+		}
+		id = rd(conf);
+		if (id != UINT32_MAX) {
+			break;
+		}
 		sleep_us(1000);
 	}
 	if (id == 0xffffffff) {
 		say("munch-modem: the device on PCIe 2 does not answer its configuration space\n");
+		return false;
+	}
+	if (!modem_link_live()) {
+		say("munch-modem: PCIe 2 link lost during enumeration\n");
 		return false;
 	}
 	say("munch-modem: THE DEVICE ON PCIE 2 ANSWERS: vendor %#x, device %#x%s\n", id & 0xffff, id >> 16,
@@ -687,13 +1051,70 @@ pcie2_up(void)
 	return id == X55_ID;
 }
 
+/*
+ * e404 pci-msm.c msm_pcie_disable(): assert PERST before stopping PHY
+ * and clocks. The op8pro mission cycle also holds PERST for about 15 ms.
+ * Keep the first attempt's state for final teardown and keep shared LDOs on.
+ */
+static bool
+pcie2_retry_power_cycle(void)
+{
+	pin_put(PIN_PERST, CFG_PULL_DOWN | CFG_MA(2) | CFG_OUTPUT, 0);
+	sleep_us(1000); /* PERST propagation from e404. */
+	if (pcie2_phy_programmed && (rd(gcc + GCC_PCIE_2_GDSCR) & GDSC_POWER_ON) &&
+	    !(rd(gcc + GCC_PCIE_2_CFG_AHB_CBCR) & CBCR_OFF)) {
+		put_mask(parf, PARF_LTSSM, 1u << 8, 0);
+		wr(phy + PHY_POWER_DOWN, 0);
+		put_mask(parf, PARF_PHY_CTRL, 0, 1u);
+	}
+	put_mask(gcc, GCC_VOTE_PCIE_2, GCC_PCIE_2_VOTE_MASK, 0);
+	put_mask(gcc, GCC_PCIE_MDM_CLKREF, 1u, 0);
+	put_mask(gcc, GCC_PCIE2_PHY_REFGEN, 1u, 0);
+	sleep_us(1000);
+	put_mask(gcc, GCC_PCIE_2_GDSCR, 0, GDSC_COLLAPSE);
+	for (unsigned i = 0; i < 100; i++) {
+		if (!(rd(gcc + GCC_PCIE_2_GDSCR) & GDSC_POWER_ON)) {
+			sleep_us(15000);
+			hakios_munch_modem_progress("PCIe 2 GDSC off, PERST held for retry");
+			return true;
+		}
+		sleep_us(1000);
+	}
+	hakios_munch_modem_progress("PCIe 2 retry aborted: GDSC did not turn off");
+	return false;
+}
+
+#define X55_PCIE_BOOT_ATTEMPTS 3u
+
+static bool
+pcie2_boot_link(bool after_socreset)
+{
+	for (unsigned attempt = 1; attempt <= X55_PCIE_BOOT_ATTEMPTS; attempt++) {
+		/* A successful MHI SoC reset only needs its link re-established. */
+		if ((!after_socreset || attempt > 1) && !power_on()) {
+			break;
+		}
+		hakios_munch_modem_progress("PCIe 2 boot link attempt %u/%u", attempt, X55_PCIE_BOOT_ATTEMPTS);
+		if (pcie2_up(false, false, false)) {
+			hakios_munch_modem_progress("PCIe 2 boot linked on attempt %u", attempt);
+			return true;
+		}
+		hakios_munch_modem_progress("PCIe 2 boot link attempt %u failed", attempt);
+		munch_esoc_shutdown(false);
+		if (attempt == X55_PCIE_BOOT_ATTEMPTS || !pcie2_retry_power_cycle()) {
+			break;
+		}
+	}
+	modem_down(false, false);
+	return false;
+}
+
 /* ---- the X55's registers: BAR0, MHI, BHI (pci-msm.c's enumeration, mhi_init.c, mhi_boot.c) ---------------------------- */
 
 #define MEM_PHYS                0x64300000UL    /* dt: ranges, 32-bit memory: 0x64300000 + 0x3d00000 */
 #define CONF_COMMAND            0x04            /* bit 1 memory, bit 2 bus master */
 #define CONF_BAR0               0x10
 #define CONF_BAR1               0x14
-#define DBI_BUS_NUMBERS         0x18
 #define DBI_MEMORY_WINDOW       0x20
 #define PARF_BDF_TO_SID         0x2000          /* 256 words: bdf [31:16], stream - base [15:8], next [7:0] */
 #define BDF_BUS1_HASH           0x15            /* crc8 of the bdf 0x0100 (as on PCIe 0) */
@@ -721,6 +1142,8 @@ pcie2_up(void)
 #define BHI_ERRDBG2             0x38
 #define BHI_ERRDBG3             0x3c
 #define EE_PBL                  0
+#define EE_AMSS                 2
+#define EE_RDDM                 3
 #define X55_STREAM              0x1d01
 
 static const char *const mhi_states[] = { "RESET", "READY", "M0", "M1", "M2", "M3", "M3_FAST", "BHI" };
@@ -754,10 +1177,13 @@ mhi_say(void)
 }
 
 static bool
-x55_registers(void)
+x55_configure_bar(bool restore)
 {
 	uint32_t low, high, size, off;
 
+	if (!modem_link_live()) {
+		return false;
+	}
 	say("munch-modem: the root port a bridge to bus 1, bus 1 stream %#x, the X55's BAR0 at %#lx (munch_modem=4)\n",
 	    X55_STREAM, MEM_PHYS);
 	put(dbi, DBI_BUS_NUMBERS, (rd(dbi + DBI_BUS_NUMBERS) & 0xff000000) | 1u << 16 | 1u << 8);
@@ -765,11 +1191,16 @@ x55_registers(void)
 		put(parf, PARF_BDF_TO_SID + 4 * i, 0);
 	}
 	put(parf, PARF_BDF_TO_SID + 4 * BDF_BUS1_HASH, 0x0100u << 16 | 1u << 8);
-	put(conf, CONF_BAR0, 0xffffffff);
-	put(conf, CONF_BAR1, 0xffffffff);
-	low = rd(conf + CONF_BAR0);
-	high = rd(conf + CONF_BAR1);
-	size = (high != 0xffffffff || (low & ~0xfu) == 0) ? 0 : ~(low & ~0xfu) + 1;
+	if (restore) {
+		low = rd(conf + CONF_BAR0);
+		size = bar_size;
+	} else {
+		put(conf, CONF_BAR0, 0xffffffff);
+		put(conf, CONF_BAR1, 0xffffffff);
+		low = rd(conf + CONF_BAR0);
+		high = rd(conf + CONF_BAR1);
+		size = (high != 0xffffffff || (low & ~0xfu) == 0) ? 0 : ~(low & ~0xfu) + 1;
+	}
 	say("munch-modem: BAR0 sized: %#x %#x: %u KB%s\n", low, high, size >> 10, (low & 6) == 4 ? ", 64-bit" : "");
 	if (size < 0x1000 || size > 0x1000000) {
 		say("munch-modem: BAR0's size is not one to map\n");
@@ -780,9 +1211,11 @@ x55_registers(void)
 	put(dbi, DBI_MEMORY_WINDOW, ((uint32_t)(MEM_PHYS + size - 1) & 0xfff00000) | ((uint32_t)MEM_PHYS >> 16 & 0xfff0));
 	put(dbi, CONF_COMMAND, (rd(dbi + CONF_COMMAND) & ~7u) | 1u << 1);
 	put(conf, CONF_COMMAND, (rd(conf + CONF_COMMAND) & ~7u) | 1u << 1);
-	bar = ml_io_map(MEM_PHYS, size);
+	if (!restore) {
+		bar = ml_io_map(MEM_PHYS, size);
+	}
 	bar_size = size;
-	if (!hakios_munch_modem_bar_live(bar, 0)) {
+	if (!hakios_munch_modem_bar_live(bar, 0) || rd(bar + MHI_REGLEN) == UINT32_MAX) {
 		say("munch-modem: MHI BAR could not be accessed\n");
 		return false;
 	}
@@ -798,6 +1231,12 @@ x55_registers(void)
 	say("munch-modem: BHI version %u.%u\n", rd(bhi + BHI_VERSION_MAJOR), rd(bhi + BHI_VERSION_MINOR));
 	mhi_say();
 	return true;
+}
+
+static bool
+x55_registers(void)
+{
+	return x55_configure_bar(false);
 }
 
 /* boot-args munch_modem_cached=0 and munch_modem_msi=0: the two changes of 19 November left out (see sbl_load()) */
@@ -914,12 +1353,25 @@ smmu_sync(void)
 	return false;
 }
 
+void
+hakios_munch_modem_heartbeat(uint64_t events)
+{
+	os_atomic_store(&modem_watch_events, events, relaxed);
+	if (smmu_saved) {
+		os_atomic_store(&modem_watch_fsr, rd(smmu_cb + SMMU_CB_FSR), relaxed);
+	}
+	os_atomic_store(&modem_last_progress, mach_absolute_time(), release);
+}
+
 static void
 smmu_faults(void)
 {
 	if (smmu_saved) {
+		uint32_t fsr = rd(smmu_cb + SMMU_CB_FSR);
+
+		os_atomic_store(&modem_watch_fsr, fsr, relaxed);
 		say("munch-modem: SMMU context %u: sctlr %#x, fsr %#x, far %#x %#x, fsynr0 %#x\n", smmu_context,
-		    rd(smmu_cb + SMMU_CB_SCTLR), rd(smmu_cb + SMMU_CB_FSR), rd(smmu_cb + SMMU_CB_FAR + 4),
+		    rd(smmu_cb + SMMU_CB_SCTLR), fsr, rd(smmu_cb + SMMU_CB_FAR + 4),
 		    rd(smmu_cb + SMMU_CB_FAR), rd(smmu_cb + SMMU_CB_FSYNR0));
 		say("munch-modem: SMMU as a whole: sgfsr %#x, sgfsynr1 %#x (the stream)\n",
 		    rd(smmu + SMMU_SGFSR), rd(smmu + SMMU_SGFSYNR1));
@@ -1300,9 +1752,77 @@ dma_alloc(vm_size_t size, uint64_t *address)
  * The OnePlus 8 Pro's X55 (same chip, same SoC) refused its boot loader with 0xef0e0003, as ours does, until its MSI was on
  * and its buffers mapped cacheable (hackios-op8pro, docs/research/modem-sdx55.md: both changed at once, which of the two
  * mattered not separated): its boot ROM probably raises its completion interrupt and fails the transfer when it cannot.
- * The data is SPI 960 and up (all the vectors it offers): interrupts nothing here enables, so a write only becomes pending.
+ * The default data is 960, with no handler attached. Munch's PCIe2 MSI controller starts at DT SPI 832
+ * (GIC INTID 864), and its MHI host uses vectors 0 through 9, including BHI.
  */
 #define X55_MSI_SPI             960u
+#define X55_IRQ_SPI             864u
+#define X55_IRQ_VECTORS         10u
+
+static uint32_t mdm_irq_requested, mdm_irqs;
+static unsigned mdm_irq_attached;
+static bool mdm_msi_ready;
+
+static void
+mdm_irq_arrived(__unused void *context, __unused uint32_t intid)
+{
+	os_atomic_inc(&mdm_irqs, relaxed);
+	thread_wakeup((event_t)&mdm_irqs);
+}
+
+void
+hakios_munch_modem_irq_stop(void)
+{
+	mdm_msi_ready = false;
+	while (mdm_irq_attached != 0) {
+		gic_v3_spi_detach(X55_IRQ_SPI + --mdm_irq_attached);
+	}
+}
+
+static bool
+mdm_irq_attach(void)
+{
+	for (; mdm_irq_attached < X55_IRQ_VECTORS; mdm_irq_attached++) {
+		uint32_t intid = X55_IRQ_SPI + mdm_irq_attached;
+		kern_return_t kr = gic_v3_spi_attach(intid, true, mdm_irq_arrived, NULL);
+
+		if (kr != KERN_SUCCESS) {
+			say("munch-modem: cannot attach MSI INTID %u (%d); keeping polling\n", intid, kr);
+			hakios_munch_modem_irq_stop();
+			return false;
+		}
+	}
+	return true;
+}
+
+bool
+hakios_munch_modem_irq_ready(void)
+{
+	if (mdm_msi_ready) {
+		say("munch-modem: MSI INTIDs %u-%u wake the X55 mission (mdm_irq)\n",
+		    X55_IRQ_SPI, X55_IRQ_SPI + X55_IRQ_VECTORS - 1);
+	} else if (mdm_irq_requested != 0) {
+		say("munch-modem: mdm_irq needs working MSI (munch_modem_msi=1); keeping polling\n");
+	}
+	return mdm_msi_ready;
+}
+
+uint32_t
+hakios_munch_modem_irq_count(void)
+{
+	return os_atomic_load(&mdm_irqs, relaxed);
+}
+
+bool
+hakios_munch_modem_irq_wait(uint32_t seen, uint32_t wait_ms)
+{
+	assert_wait_timeout((event_t)&mdm_irqs, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+	if (hakios_munch_modem_irq_count() != seen) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+		return true;
+	}
+	return thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED;
+}
 
 static bool
 msi_on(void)
@@ -1310,6 +1830,7 @@ msi_on(void)
 	uint64_t address = 0;
 	uint32_t cap = rd(conf + 0x34) & 0xfc;
 
+	mdm_msi_ready = false;
 	for (unsigned guard = 0; cap != 0 && guard < 48; guard++) {
 		uint32_t head = rd(conf + cap), control = head >> 16;
 
@@ -1322,26 +1843,113 @@ msi_on(void)
 			return false;
 		}
 		address += X55_MSI_REGISTER & 4095;
+		unsigned vectors = 1u << ((control >> 1) & 7u);
+		uint32_t data = X55_MSI_SPI;
+		uint32_t data_offset = (control & 0x80) ? 12 : 8;
+
+		/* Acquire the GIC vectors before routing endpoint writes to them. */
+		if (mdm_irq_requested != 0 && vectors >= X55_IRQ_VECTORS && vectors <= 32) {
+			uint32_t required = (1u << X55_IRQ_VECTORS) - 1;
+
+			/* Preserve the endpoint's mask policy. A partially live vector set is unsafe for idle waits. */
+			if ((control & 0x100u) != 0 && (rd(conf + cap + data_offset + 4) & required) != 0) {
+				say("munch-modem: at least one MHI MSI vector is masked; keeping polling\n");
+			} else if (mdm_irq_attach()) {
+				data = X55_IRQ_SPI;
+			}
+		} else if (mdm_irq_requested != 0) {
+			say("munch-modem: %u MSI vectors cannot cover Munch's MHI rings; keeping polling\n", vectors);
+		}
+
 		put(conf + cap, 4, (uint32_t)address);
 		if (control & 0x80) {           /* 64-bit addresses */
 			put(conf + cap, 8, (uint32_t)(address >> 32));
-			put(conf + cap, 12, X55_MSI_SPI);
-		} else {
-			put(conf + cap, 8, X55_MSI_SPI);
 		}
+		put(conf + cap, data_offset, data);
 		/* enabled, with every vector it offers (multiple message enable = multiple message capable) */
 		control = (control & ~0x70u) | ((control >> 1) & 7u) << 4 | 1u;
 		put(conf + cap, 0, (head & 0xffffu) | control << 16);
+		uint32_t actual = rd(conf + cap) >> 16;
+
+		if (data == X55_IRQ_SPI) {
+			mdm_msi_ready = actual != 0xffffu && (actual & 0x71u) == (control & 0x71u) &&
+			    (rd(conf + cap + data_offset) & 0xffffu) == data;
+			if (!mdm_msi_ready) {
+				if (actual != 0xffffu) {
+					data = X55_MSI_SPI;
+					put(conf + cap, data_offset, data);
+				}
+				hakios_munch_modem_irq_stop();
+			}
+		}
 		say("munch-modem: msi: capability at %#x (control now %#x, %s addresses): the X55 writes %u + v at %#llx\n", cap,
-		    rd(conf + cap) >> 16, (control & 0x80) ? "64-bit" : "32-bit", X55_MSI_SPI, address);
+		    actual, (control & 0x80) ? "64-bit" : "32-bit", data, address);
 		return true;
 	}
 	say("munch-modem: msi: the X55 shows no MSI capability\n");
 	return false;
 }
 
-static void modem_down(bool leaving);
-static bool cycling;            /* link_cycle(): modem_down() keeps the SMMU context */
+/* Quiesce the root complex with endpoint power, PERST and refclk held. */
+static void
+pcie2_post_sahara_stop_link(void)
+{
+	hakios_munch_modem_irq_stop();
+	if ((rd(gcc + GCC_PCIE_2_GDSCR) & GDSC_POWER_ON) &&
+	    !(rd(gcc + GCC_PCIE_2_CFG_AHB_CBCR) & CBCR_OFF)) {
+		uint32_t ltssm = rd(parf + PARF_LTSSM);
+
+		hakios_munch_modem_progress("post-Sahara PCIe 2 stop link training, LTSSM %#x", ltssm);
+		if ((ltssm & 0x3f) == 0x11 && modem_link_live()) {
+			put_mask(dbi, CONF_COMMAND, 1u << 2, 0);
+		}
+		put_mask(parf, PARF_LTSSM, 1u << 8, 0);
+		sleep_us(1000);
+	}
+}
+
+/* Collapse RC2 while retaining the boot-time power/pin snapshot and the MHI DMA mappings. */
+static bool
+pcie2_post_sahara_power_off(bool drop_refclk, bool android_pm)
+{
+	if ((rd(gcc + GCC_PCIE_2_GDSCR) & GDSC_POWER_ON) &&
+	    !(rd(gcc + GCC_PCIE_2_CFG_AHB_CBCR) & CBCR_OFF)) {
+		if (pcie2_phy_programmed) {
+			wr(phy + PHY_POWER_DOWN, 0);
+		}
+		put_mask(parf, PARF_PHY_CTRL, 0, 1u);
+	}
+	if (android_pm) {
+		for (unsigned bit = 14; bit >= 11; bit--) {
+			put_mask(gcc, GCC_VOTE_PCIE_2, 1u << bit, 0);
+		}
+		put_mask(gcc, GCC_PCIE_MDM_CLKREF, 1u, 0);
+		put_mask(gcc, GCC_VOTE_PCIE_2, 1u << 10, 0);
+		put_mask(gcc, GCC_PCIE2_PHY_REFGEN, 1u, 0);
+		(void)hakios_munch_pcie2_refgen(gcc, false);
+	} else {
+		put_mask(gcc, GCC_VOTE_PCIE_2, GCC_PCIE_2_VOTE_MASK, 0);
+		put_mask(gcc, GCC_PCIE2_PHY_REFGEN, 1u, 0);
+		if (drop_refclk) {
+			put_mask(gcc, GCC_PCIE_MDM_CLKREF, 1u, 0);
+		}
+	}
+	put_mask(gcc, GCC_PCIE_2_GDSCR, 0, GDSC_COLLAPSE);
+	for (unsigned ms = 0; ms < 100 && (rd(gcc + GCC_PCIE_2_GDSCR) & GDSC_POWER_ON); ms++) {
+		sleep_us(1000);
+	}
+	if (android_pm) {
+		put_mask(gcc, GCC_VOTE_PCIE_2, VOTE_PIPE, 0);
+	}
+	return !(rd(gcc + GCC_PCIE_2_GDSCR) & GDSC_POWER_ON);
+}
+
+static bool
+pcie2_post_sahara_down(void)
+{
+	pcie2_post_sahara_stop_link();
+	return pcie2_post_sahara_power_off(false, false);
+}
 
 /*
  * The link's cycle at the X55's mission (munch_modem=7, called by hakios.munch_x55.c with MHI in M3): as Android's
@@ -1352,61 +1960,200 @@ static bool cycling;            /* link_cycle(): modem_down() keeps the SMMU con
 #define ELBI_SYS_CTRL           (0xf20 + 0x04)  /* bit 4: PME_Turn_Off */
 #define PARF_PM_STTS            0x24            /* bit 5: L23 ready */
 
-static vm_offset_t
-link_cycle(void)
+static bool
+x55_pci_power(unsigned state, bool android_pm)
 {
-	uint32_t cap, sts = 0;
-	bool up = false;
+	uint32_t cap = rd(conf + 0x34) & 0xfc;
 
-	if (!modem_link_live()) {
-		return 0;
-	}
-	cap = rd(conf + 0x34) & 0xfc;
-
-	for (unsigned guard = 0; cap != 0 && guard < 48; guard++) {
+	for (unsigned guard = 0; cap >= 0x40 && cap <= 0xf8 && guard < 48 && modem_link_live(); guard++) {
 		uint32_t head = rd(conf + cap);
 
-		if ((head & 0xff) == 0x01) {
-			put(conf, cap + 4, (rd(conf + cap + 4) & ~3u) | 3u);
-			say("munch-modem: mission: the X55 to D3hot (PM control %#x)\n", rd(conf + cap + 4));
-			break;
+		if ((head & 0xff) == 1) {
+			/* PMCSR is the low word. Preserve PME_Status (write one to clear). */
+			uint32_t pmcsr = rd(conf + cap + 4);
+
+			if (pmcsr == UINT32_MAX) {
+				return false;
+			}
+			put(conf, cap + 4, android_pm && state == 0 ? 0 : (pmcsr & 0x7ffcu) | state);
+			if (android_pm) {
+				sleep_us(10000); /* PCI D3hot transition delay in either direction. */
+			}
+			pmcsr = modem_link_live() ? rd(conf + cap + 4) : UINT32_MAX;
+			return pmcsr != UINT32_MAX && (pmcsr & 3u) == state;
 		}
-		cap = head >> 8 & 0xfc;
+		cap = (head >> 8) & 0xfc;
 	}
-	for (unsigned round = 0; round < 15 && !(sts & (1u << 5)); round++) {
-		wr(dbi + ELBI_SYS_CTRL, 1u << 4);
-		for (unsigned ms = 0; ms < 100 && !(sts & (1u << 5)); ms++) {
-			sts = rd(parf + PARF_PM_STTS);
-			if (!(sts & (1u << 5))) {
-				sleep_us(1000);
+	return false;
+}
+
+/* Keep the X55 rails and the active SMMU tables across the RC cycle. */
+static vm_offset_t
+pcie2_pm_cycle(bool mission)
+{
+	const char *phase = mission ? "mission" : "DONE cycle";
+	bool android_pm = mission && hakios_munch_pcie2_android_pm();
+	uint32_t pm = 0;
+	uint32_t root_link[7], endpoint_link[7], bars[6] = { 0 };
+	uint32_t endpoint_command = 0, root_command = 0;
+
+	hakios_munch_modem_irq_stop();
+	mdm_msi_ready = false;
+	if (modem_link_live()) {
+		if (android_pm) {
+			hakios_munch_pcie2_l1ss_timer(parf, false);
+			endpoint_command = rd(conf + CONF_COMMAND) & 0xffff;
+			root_command = rd(dbi + CONF_COMMAND) & 0xffff;
+			put(conf, CONF_COMMAND, endpoint_command & ~(1u << 2));
+			hakios_munch_pcie2_link_config(dbi, root_link, false, rd, wr);
+			hakios_munch_pcie2_link_config(conf, endpoint_link, false, rd, wr);
+			for (unsigned i = 0; i < 6; i++) {
+				bars[i] = rd(conf + CONF_BAR0 + 4 * i);
+			}
+		} else {
+			put(conf, CONF_COMMAND, rd(conf + CONF_COMMAND) & 0xfffb);
+			put(dbi, CONF_COMMAND, rd(dbi + CONF_COMMAND) & 0xfffb);
+		}
+		bool d3hot = x55_pci_power(3, android_pm);
+		uint32_t l23_rounds = android_pm ? 1 : 3;
+
+		/* munch_modem_l23_rounds=1  Number of PME requests during mission PM. */
+		PE_parse_boot_argn("munch_modem_l23_rounds", &l23_rounds, sizeof(l23_rounds));
+		if (l23_rounds == 0 || l23_rounds > 15) {
+			l23_rounds = android_pm ? 1 : 3;
+		}
+		hakios_munch_modem_progress("%s: D3hot %s", phase, d3hot ? "confirmed" : "not confirmed, going on");
+		for (unsigned round = 0; round < (mission ? l23_rounds : 1u); round++) {
+			wr(dbi + ELBI_SYS_CTRL, 1u << 4);
+			unsigned interval = android_pm ? 10 : 1;
+			unsigned timeout = mission ? 100 : 60;
+
+			for (unsigned ms = 0;; ms += interval) {
+				pm = rd(parf + PARF_PM_STTS);
+				if (pm == UINT32_MAX || (pm & (1u << 5)) || ms == timeout) {
+					break;
+				}
+				sleep_us(interval * 1000);
+			}
+			bool ready = pm != UINT32_MAX && (pm & (1u << 5));
+
+			hakios_munch_modem_progress("%s: PME_Turn_Off round %u, L23 %s (PM status %#x)",
+			    phase, round + 1, ready ? "ready" : "timeout, proceeding with suspend", pm);
+			if (ready || pm == UINT32_MAX) {
+				break;
 			}
 		}
+	} else if (android_pm) {
+		return 0;
 	}
-	say("munch-modem: mission: PME_Turn_Off sent: PM status %#x (%s)\n", sts, (sts & (1u << 5)) ? "L23 READY" : "no L23 ready");
-	for (unsigned attempt = 0; attempt < 6 && !up; attempt++) {
-		cycling = true;
-		modem_down(false);
-		cycling = false;
-		up = pcie2_up() && x55_registers();
-		if (!up) {
-			say("munch-modem: mission: resume attempt %u: the link did not train\n", attempt + 1);
+	unsigned attempts = mission && !android_pm ? 6 : 1;
+
+	for (unsigned attempt = 1; attempt <= attempts; attempt++) {
+		pin_put(PIN_PERST, CFG_PULL_DOWN | CFG_MA(2) | CFG_OUTPUT, 0);
+		if (!pcie2_post_sahara_power_off(true, android_pm)) {
+			hakios_munch_modem_progress("%s: PCIe controller did not power off", phase);
+			break;
+		}
+		hakios_munch_modem_progress("%s: PCIe link down, controller off (attempt %u)", phase, attempt);
+		if (!android_pm) {
+			sleep_us(mission ? 15000 : 1000);
+		}
+		if ((!android_pm || hakios_munch_pcie2_vote()) && pcie2_up(false, true, android_pm)) {
+			if (android_pm) {
+				if (hakios_munch_pcie2_link_policy(root_link, endpoint_link)) {
+					put_mask(parf, PARF_SYS_CTRL, 1u << 3, 0); /* AUX/core sync for L1SS */
+				}
+				hakios_munch_pcie2_link_config(dbi, root_link, true, rd, wr);
+			}
+			bool d0 = x55_pci_power(0, android_pm);
+
+			if (d0 && !android_pm) {
+				sleep_us(10000); /* PCI PM D3hot to D0 recovery time. */
+			}
+			if (android_pm && d0) {
+				hakios_munch_pcie2_link_config(conf, endpoint_link, true, rd, wr);
+				for (unsigned i = 0; i < 6; i++) {
+					put(conf, CONF_BAR0 + 4 * i, bars[i]);
+				}
+			}
+			if ((!mission || d0) && x55_configure_bar(android_pm) && (!modem_msi || msi_on())) {
+				if (!android_pm) {
+					root_command = rd(dbi + CONF_COMMAND) & 0xffff;
+					endpoint_command = rd(conf + CONF_COMMAND) & 0xffff;
+				}
+				put(dbi, CONF_COMMAND, root_command | 6);
+				put(conf, CONF_COMMAND, endpoint_command | 6);
+				if (android_pm) {
+					hakios_munch_pcie2_l1ss_timer(parf, true);
+				}
+				hakios_munch_modem_progress("%s: PCIe link up, BAR restored, SMMU mappings retained, MSI %s, EE %u, MHISTATUS %#x",
+				    phase, modem_msi ? "restored" : "off", rd(bhi + BHI_EXECENV), rd(bar + MHI_STATUS));
+				return bar;
+			}
+		}
+		hakios_munch_modem_progress("%s: PCIe resume attempt %u failed", phase, attempt);
+		if (android_pm) {
+			pin_put(PIN_PERST, CFG_PULL_DOWN | CFG_MA(2) | CFG_OUTPUT, 0);
+			(void)pcie2_post_sahara_power_off(true, true);
+		}
+		if (attempt != attempts) {
 			sleep_us(300000);
 		}
 	}
-	if (!up) {
-		return 0;
-	}
-	put(dbi, CONF_COMMAND, rd(dbi + CONF_COMMAND) | 1u << 2);
-	put(conf, CONF_COMMAND, rd(conf + CONF_COMMAND) | 1u << 2);
-	if (modem_msi && !msi_on()) {
-		return 0;
-	}
-	say("munch-modem: mission: the link is up again: EE %u, MHI status %#x\n", rd(bar + rd(bar + 0x28) + BHI_EXECENV), rd(bar + 0x48));
-	return bar;
+	return 0;
 }
 
-static bool
-sbl_load(const uint8_t *image, uint64_t size, bool diagnostics)
+static vm_offset_t
+pcie2_done_cycle(void)
+{
+	return pcie2_pm_cycle(false);
+}
+
+static vm_offset_t
+link_cycle(bool post_sahara)
+{
+	if (!post_sahara) {
+		return pcie2_pm_cycle(true);
+	}
+	/*
+	 * 6 December, run107: right after DONE the warm retrain (host GDSC kept on) never trained and spent 2.4 s, while the
+	 * host GDSC cycle with the PHY programmed again (what Android's msm_pcie_enable does, pcie_phy_init) linked in 0.8 s.
+	 * The X55's watchdog bites ~2.6 s after DONE, so post-Sahara goes straight to the full re-init (twice at most).
+	 * munch_modem_warm_retrain=1: the warm retrain first, as before.
+	 */
+	uint32_t warm_first = 0;
+
+	PE_parse_boot_argn("munch_modem_warm_retrain", &warm_first, sizeof(warm_first));
+	for (unsigned attempt = warm_first ? 1 : 2; attempt <= 3; attempt++) {
+		if (attempt == 1) {
+			hakios_munch_modem_progress("post-Sahara PCIe retrain with host GDSC on");
+			pcie2_post_sahara_stop_link();
+		} else {
+			hakios_munch_modem_progress("post-Sahara PCIe retrain failed, cycling host GDSC once");
+			if (!pcie2_post_sahara_down()) {
+				hakios_munch_modem_progress("post-Sahara host power domain did not turn off");
+				return 0;
+			}
+		}
+		if (!pcie2_up(true, false, false) || !x55_registers()) {
+			hakios_munch_modem_progress("post-Sahara relink attempt %u failed", attempt);
+			continue;
+		}
+		put(dbi, CONF_COMMAND, rd(dbi + CONF_COMMAND) | 1u << 2);
+		put(conf, CONF_COMMAND, rd(conf + CONF_COMMAND) | 1u << 2);
+		if (modem_msi && !msi_on()) {
+			return 0;
+		}
+		hakios_munch_modem_progress("post-Sahara link up: EE %u, MHISTATUS %#x, LTSSM %#x, MSI %s",
+		    rd(bhi + BHI_EXECENV), rd(bar + MHI_STATUS), rd(parf + PARF_LTSSM), modem_msi ? "configured" : "off");
+		return bar;
+	}
+	return 0;
+}
+
+/* Return a stable diagnostic string on failure, or NULL on success. */
+static const char *
+sbl_load(const uint8_t *image, uint64_t size, bool diagnostics, bool *boot_complete)
 {
 	uint64_t address = 0, mapped_address;
 	uint8_t *copy;
@@ -1415,13 +2162,25 @@ sbl_load(const uint8_t *image, uint64_t size, bool diagnostics)
 
 	PE_parse_boot_argn("munch_modem_cached", &modem_cached, sizeof(modem_cached));
 	PE_parse_boot_argn("munch_modem_msi", &modem_msi, sizeof(modem_msi));
+	if (look_level >= 7) {
+		/* mdm_irq=1  Wake the X55 mission on PCIe2 MSI when mdm_idle is enabled. */
+		uint32_t idle_ms = 0;
+
+		hakios_idle_arg("mdm_idle", &idle_ms, HAKIOS_IDLE_MDM);
+		if (idle_ms != 0) {
+			PE_parse_boot_argn("mdm_irq", &mdm_irq_requested, sizeof(mdm_irq_requested));
+		}
+	}
+	if (!hakios_munch_modem_bar_live(bar, 0) || rd(bar) == UINT32_MAX) {
+		return "PCIe link lost before BHI";
+	}
 	env = rd(bhi + BHI_EXECENV);
 	if (env != EE_PBL) {
 		say("munch-modem: the X55 is in %s, not its boot ROM: no boot loader to give it\n", ee_name(env));
-		return false;
+		return env == EE_RDDM ? "MHI RDDM before BHI" : "X55 did not return to PBL";
 	}
 	if (image == NULL && !hakios_munch_x55_images_ready(false, &image, &size)) {
-		return false;
+		return "SBL unavailable";
 	}
 	/*
 	 * The SMMU's PCIe TBU clock that DMA from PCIe needs (gcc_ddrss_pcie_sf_tbu_clk, as the Wi-Fi's bring-up turns it on):
@@ -1459,8 +2218,12 @@ sbl_load(const uint8_t *image, uint64_t size, bool diagnostics)
 			}
 		}
 	}
+	hakios_munch_modem_progress("X55 DMA/SMMU setup");
 	if (!smmu_up()) {
-		return false;
+		return "DMA/SMMU setup failed";
+	}
+	if (!modem_link_live()) {
+		return "PCIe link lost during DMA/SMMU setup";
 	}
 	say("munch-modem: bus mastering on; our memory shown to the X55 through stream %#x (munch_modem=5)\n", X55_STREAM);
 	put(dbi, CONF_COMMAND, rd(dbi + CONF_COMMAND) | 1u << 2);
@@ -1472,13 +2235,13 @@ sbl_load(const uint8_t *image, uint64_t size, bool diagnostics)
 		PE_parse_boot_argn("munch_modem_sahara_secs", &secs, sizeof(secs));
 		PE_parse_boot_argn("munch_modem_watch", &watch, sizeof(watch));
 		if (modem_msi && !msi_on()) {
-			return false;
+			return "MSI setup failed";
 		}
-		return hakios_munch_x55_sahara(bar, image, size, secs, watch, look_level, link_cycle);
+		return hakios_munch_x55_sahara(bar, image, size, secs, watch, look_level, link_cycle, pcie2_done_cycle, boot_complete);
 	}
 	copy = dma_alloc(size, &address);
 	if (copy == NULL) {
-		return false;
+		return "BHI DMA allocation failed";
 	}
 	memcpy(copy, image, size);
 	mapped_address = address;
@@ -1520,7 +2283,7 @@ sbl_load(const uint8_t *image, uint64_t size, bool diagnostics)
 	read_random(&session, sizeof(session));
 	session = (session & 0x3fffffff) | 1;
 	if (modem_msi && !msi_on()) {
-		return false;
+		return "MSI setup failed";
 	}
 	if (diagnostics) {
 		hakios_munch_modem_bhi_fingerprint("BHI DMA image", copy, size);
@@ -1533,6 +2296,7 @@ sbl_load(const uint8_t *image, uint64_t size, bool diagnostics)
 	wr(bhi + BHI_IMGADDR_HIGH, (uint32_t)(address >> 32));
 	wr(bhi + BHI_IMGADDR_LOW, (uint32_t)address);
 	wr(bhi + BHI_IMGSIZE, (uint32_t)size);
+	hakios_munch_modem_progress("BHI transfer begin, %llu bytes", size);
 	wr(bhi + BHI_IMGTXDB, session);
 	for (ms = 0; ms < 5000; ms += 10) {
 		status = rd(bhi + BHI_STATUS);
@@ -1541,13 +2305,14 @@ sbl_load(const uint8_t *image, uint64_t size, bool diagnostics)
 		}
 		delay_for_interval(10, NSEC_PER_MSEC);
 	}
+	hakios_munch_modem_progress("BHI transfer end, status %#x", status);
 	hakios_munch_modem_bhi_after(mapped_address, 0, dma_last_physical, size, diagnostics);
 	if ((status >> 30) != 2) {
 		say("munch-modem: BHI %s after %u ms: status %#x, error %#x (%#x %#x %#x)\n", (status >> 30) == 3 ? "FAILED" : "NO ANSWER",
 		    ms, status, rd(bhi + BHI_ERRCODE), rd(bhi + BHI_ERRDBG1), rd(bhi + BHI_ERRDBG2), rd(bhi + BHI_ERRDBG3));
 		mhi_say();
 		smmu_faults();
-		return false;
+		return "BHI transfer failed";
 	}
 	say("munch-modem: BHI DONE after %u ms: THE X55'S BOOT ROM HAS TAKEN ITS BOOT LOADER (status %#x)\n", ms, status);
 	for (ms = 0; ms < 3000 && rd(bhi + BHI_EXECENV) == EE_PBL; ms += 10) {
@@ -1555,49 +2320,44 @@ sbl_load(const uint8_t *image, uint64_t size, bool diagnostics)
 	}
 	mhi_say();
 	say("munch-modem: MDM2AP status %u, errfatal %u\n", rd(tlmm_south + GPIO_IO(3)) & 1, rd(tlmm_south + GPIO_IO(1)) & 1);
-	return true;
+	return NULL;
 }
 
-/* As Android switches it on the first time: a warm reset of its PMIC, then AP2MDM status high; MDM2AP status watched. */
-static void
+/* munch_modem_cold=0  Skip the pre-link GPIO shutdown handshake (2: run91's plain 2 mA AP2MDM handshake).
+ * munch_modem_ap2mdm=0 leaves both eSoC output pins as found.
+ */
+static bool
 power_on(void)
 {
-	const char *problem;
-	uint32_t ms;
+	uint32_t drive = 1, cold = 1;
 
-	if (!pon_ours) {
-		say("munch-modem: the modem's PMIC's power-on block is not ours to write: the modem is left off\n");
-		return;
+	PE_parse_boot_argn("munch_modem_ap2mdm", &drive, sizeof(drive));
+	if (!drive) {
+		return true;
 	}
-	say("munch-modem: THE MODEM IS SWITCHED ON: a warm reset of its PMIC, then AP2MDM status high (munch_modem=2)\n");
-	if ((problem = pon_put(PON_SW_RST_S2_CTL2, 0)) != NULL) {
-		goto failed;
+	PE_parse_boot_argn("munch_modem_cold", &cold, sizeof(cold));
+	if (cold == 2) {
+		/*
+		 * munch_modem_cold=2: run91's handshake (modem20 ap2mdm_ready(), the only run that reached the X55's
+		 * mission): no shutdown request, AP2MDM errfatal low, 150 ms, AP2MDM status high, both outputs at 2 mA
+		 * without pull, then 200 ms.
+		 */
+		wr(tlmm_south + GPIO_IO(57), 0);
+		wr(tlmm_south + GPIO_CFG(57), 1u << 9);
+		delay_for_interval(150, NSEC_PER_MSEC);
+		wr(tlmm_south + GPIO_IO(56), 1u << 1);
+		wr(tlmm_south + GPIO_CFG(56), 1u << 9);
+		delay_for_interval(200, NSEC_PER_MSEC);
+		say("munch-modem: AP2MDM errfatal low (cfg %#x, io %#x), status high (cfg %#x, io %#x); MDM2AP status %u, errfatal %u\n",
+		    rd(tlmm_south + GPIO_CFG(57)), rd(tlmm_south + GPIO_IO(57)), rd(tlmm_south + GPIO_CFG(56)),
+		    rd(tlmm_south + GPIO_IO(56)), rd(tlmm_south + GPIO_IO(3)) & 1, rd(tlmm_south + GPIO_IO(1)) & 1);
+		return true;
 	}
-	delay_for_interval(500, NSEC_PER_USEC);
-	if ((problem = pon_put(PON_SW_RST_S2_CTL, PON_WARM_RESET)) != NULL ||
-	    (problem = pon_put(PON_SW_RST_S2_CTL2, PON_RESET_EN)) != NULL) {
-		goto failed;
+	if (cold) {
+		return munch_esoc_cold_reset(tlmm_south);
 	}
-	delay_for_interval(500, NSEC_PER_USEC);
-	if ((problem = pon_put(PON_SW_RST_GO, PON_SW_RST_GO_VAL)) != NULL) {
-		goto failed;
-	}
-	delay_for_interval(150, NSEC_PER_MSEC);
-	/* AP2MDM status: a GPIO (function 0), output, 2 mA, no pull, driven high */
-	wr(tlmm_south + GPIO_IO(56), 1u << 1);
-	wr(tlmm_south + GPIO_CFG(56), 1u << 9);
-	say("munch-modem: AP2MDM status high (GPIO 56: cfg %#x, io %#x)\n", rd(tlmm_south + GPIO_CFG(56)), rd(tlmm_south + GPIO_IO(56)));
-	for (ms = 0; ms < 10000; ms += 10) {
-		if (rd(tlmm_south + GPIO_IO(3)) & 1) {
-			break;
-		}
-		delay_for_interval(10, NSEC_PER_MSEC);
-	}
-	say("munch-modem: MDM2AP status %s after %u ms; MDM2AP errfatal %u\n", (rd(tlmm_south + GPIO_IO(3)) & 1) ?
-	    "HIGH: THE MODEM IS UP, its boot ROM waits for its link" : "still low", ms, rd(tlmm_south + GPIO_IO(1)) & 1);
-	return;
-failed:
-	say("munch-modem: switching the modem on: %s; left as it is\n", problem);
+	munch_esoc_power_on(tlmm_south);
+	return true;
 }
 
 static const struct {
@@ -1692,6 +2452,36 @@ smmu_down(bool leaving)
 static uint32_t online_input_config[2];
 static bool online_inputs_saved;
 
+static uint32_t mission_link_ctl, mission_pm_ctl;
+static bool mission_l0_held;
+
+bool hakios_munch_modem_mission_l0(void);
+
+bool
+hakios_munch_modem_mission_l0(void)
+{
+	if (!modem_link_live()) {
+		return false;
+	}
+	mission_link_ctl = rd(dbi + 0x80);
+	mission_pm_ctl = rd(parf + PARF_PM_CTRL);
+	if (mission_link_ctl == UINT32_MAX || mission_pm_ctl == UINT32_MAX) {
+		return false;
+	}
+	/* Keep the root port in L0 during the in-place mission handoff and MMIO. */
+	wr(dbi + 0x80, (mission_link_ctl & 0xffff) & ~(1u << 1));
+	wr(parf + PARF_PM_CTRL, mission_pm_ctl | (1u << 5));
+	mission_l0_held = true;
+	for (unsigned i = 0; i < 100; i++) {
+		if ((rd(parf + PARF_LTSSM) & 0x3f) == 0x11) {
+			say("munch-modem: mission: PCIe2 L0 vote acknowledged\n");
+			return true;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	return false;
+}
+
 static bool
 modem_prepare_online(void)
 {
@@ -1723,49 +2513,52 @@ restore_online_inputs(void)
 	}
 }
 
-static void
-modem_down(bool leaving)
+static bool
+modem_down(bool leaving, bool retry)
 {
 	if (leaving) {
 		say_quiet = true;
+		/* Loader return can stop other CPUs. Mask without waiting for handlers. */
+		for (unsigned v = 0; v < mdm_irq_attached; v++) {
+			gic_v3_spi_mask(X55_IRQ_SPI + v);
+		}
+		munch_esoc_shutdown(true);
+	} else {
+		hakios_munch_modem_irq_stop();
 	}
-	if (leaving || !cycling) {
-		restore_online_inputs();
-	}
+	mdm_msi_ready = false;
+	restore_online_inputs();
 	if (!pcie2_touched) {
-		if (leaving || (!cycling && smmu_saved)) {
+		if (leaving || smmu_saved) {
 			smmu_down(leaving);
 		}
-		return;
+		return !retry;
 	}
-	pcie2_touched = false;
-	if (cycling) {
-		/*
-		 * The link in L23 (PME_Turn_Off taken): the controller's registers are not touched -- the core hung on the first
-		 * access to them there (19 November). As Android's msm_pcie_disable() and the OnePlus 8 Pro port's pcie_off():
-		 * PERST, then the PHY powered down, then the clocks.
-		 */
-		pin_put(PIN_PERST, CFG_PULL_DOWN | CFG_MA(2) | CFG_OUTPUT, 0);
-		wr(phy + PHY_POWER_DOWN, 0);
-		wr(parf + PARF_PHY_CTRL, rd(parf + PARF_PHY_CTRL) | 1u);
-	} else {
-		if (dbi != 0 && (rd(gcc + GCC_PCIE_2_GDSCR) & GDSC_POWER_ON) && !(rd(gcc + GCC_PCIE_2_CFG_AHB_CBCR) & CBCR_OFF)) {
-			put_mask(dbi, CONF_COMMAND, 1u << 2, 0);         /* the root port: bus master off */
-			put_mask(parf, PARF_LTSSM, 1u << 8, 0);          /* the link's training off */
+	/* Keep the original clock/pin snapshot for final teardown during a retry. */
+	pcie2_touched = retry;
+	if (dbi != 0 && (rd(gcc + GCC_PCIE_2_GDSCR) & GDSC_POWER_ON) && !(rd(gcc + GCC_PCIE_2_CFG_AHB_CBCR) & CBCR_OFF)) {
+		put_mask(dbi, CONF_COMMAND, 1u << 2, 0);         /* the root port: bus master off */
+		if (mission_l0_held) {
+			wr(parf + PARF_PM_CTRL, mission_pm_ctl);
+			wr(dbi + 0x80, mission_link_ctl & 0xffff);
 		}
-		pin_put(PIN_PERST, CFG_PULL_DOWN | CFG_MA(2) | CFG_OUTPUT, 0);
+		put_mask(parf, PARF_LTSSM, 1u << 8, 0);          /* the link's training off */
 	}
+	pin_put(PIN_PERST, CFG_PULL_DOWN | CFG_MA(2) | CFG_OUTPUT, 0);
+	mission_l0_held = false;
 	if (leaving) {
 		spin_us(1000);
-	} else if (cycling) {
-		sleep_us(15000);        /* (the link's cycle at the mission: the SMMU context stays, PERST about 15 ms as Android's) */
 	} else {
 		sleep_us(1000);
 	}
-	if (leaving || (!cycling && smmu_saved)) {
+	if (leaving || smmu_saved) {
 		smmu_down(leaving);
 	}
-	wr(gcc + GCC_VOTE_PCIE_2, found_vote);
+	if (retry && pcie2_retry_power_cycle()) {
+		return true;
+	}
+	pcie2_touched = false;
+	put_mask(gcc, GCC_VOTE_PCIE_2, GCC_PCIE_2_VOTE_MASK, found_vote & GCC_PCIE_2_VOTE_MASK);
 	wr(gcc + GCC_PCIE_MDM_CLKREF, found_clkref);
 	wr(gcc + GCC_PCIE2_PHY_REFGEN, found_refgen);
 	if (leaving) {
@@ -1780,49 +2573,104 @@ modem_down(bool leaving)
 	wr(tlmm_south + GPIO_CFG(PIN_PERST), found_perst_cfg);
 	say("munch-modem: PCIe 2 and the X55 put back: bus master and the link off, the modem in reset, clocks, power switch "
 	    "and pins as they were found (vote %#x, gdsc %#x)\n", rd(gcc + GCC_VOTE_PCIE_2), rd(gcc + GCC_PCIE_2_GDSCR));
+	return !retry;
+}
+
+/* munch_modem_impl=2  Use the complete alternate X55 host with munch_modem=7. */
+static int munch_modem_impl = 1;
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, munch_modem_impl, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &munch_modem_impl, 0, "Selected X55 transport");
+
+bool
+hakios_munch_alt_modem(void)
+{
+	return munch_modem_impl == 2;
 }
 
 /* From osfmk/arm64/loader_return.c (a weak hook): the run is ending, whatever the modem was doing. */
 void
 hakios_munch_modem_quiesce(void)
 {
-	modem_down(true);
+	if (hakios_munch_alt_modem()) {
+		hakios_munch_pcie2_quiesce();
+		return;
+	}
+	modem_down(true, false);
 	hakios_munch_x55_replay();
 }
 
-/*
- * What Android's eSoC driver does before the link and the boot loader, the part of it that is ours (esoc-mdm-4x.c
- * ESOC_PWR_ON, esoc-mdm-pon.c mdm4x_do_first_power_on()): AP2MDM errfatal low, AP2MDM status high -- "the host is up"
- * --, 150 ms, and the 200 ms it waits for the boot ROM. (Its warm reset of the modem's PMIC goes through a block of the
- * PMIC arbiter that is not ours to write: munch_modem=2.) Until 10 November the levels 3 to 5 left both pins as the boot
- * chain had them, and the X55's boot ROM read its whole boot loader over BHI and refused it (0xef0e0003).
- * Boot-arg munch_modem_ap2mdm=0: left as they are.
- */
-static void
-ap2mdm_ready(void)
-{
-	uint32_t want = 1;
+/* Keep both sides of the existing explicit SoC-reset delay at 500 ms. */
+#define X55_RESTART_SETTLE_MS 500
 
-	PE_parse_boot_argn("munch_modem_ap2mdm", &want, sizeof(want));
-	if (!want) {
-		return;
+/* True means boot completed but mission re-entry failed. */
+static bool
+modem_boot_sahara(const uint8_t *sbl, uint64_t size, bool manifest, bool guarded_online)
+{
+	const char *failure = "initial boot";
+
+	for (unsigned attempt = 1; attempt <= X55_PCIE_BOOT_ATTEMPTS; attempt++) {
+		bool boot_complete = false;
+
+		hakios_munch_modem_watch_stage("PCIe bring-up");
+		hakios_munch_modem_progress("X55 power-up attempt %u/%u, previous: %s",
+		    attempt, X55_PCIE_BOOT_ATTEMPTS, failure);
+		if (guarded_online && !modem_prepare_online()) {
+			failure = "guarded ONLINE preparation failed";
+		} else {
+			/* each attempt from a clean X55: Android's eSoC shutdown, then its power-on (hakios.munch_esoc.c) */
+			hakios_munch_modem_progress("X55 eSoC power sequence");
+			if (!power_on()) {
+				failure = "X55 eSoC power sequence failed";
+			} else if (!pcie2_up(false, false, false)) {
+				failure = "PCIe link training or enumeration failed";
+			} else if (!x55_registers()) {
+				failure = "X55 BAR setup failed";
+			} else {
+				hakios_munch_modem_watch_stage("BHI/MHI");
+				failure = sbl_load(sbl, size, manifest, &boot_complete);
+			}
+		}
+		if (failure == NULL) {
+			return false;
+		}
+		if (boot_complete) {
+			hakios_munch_modem_progress("post-Sahara mission re-entry stopped: %s", failure);
+			return true;
+		}
+		hakios_munch_modem_progress("X55 power-up attempt %u/%u failed: %s",
+		    attempt, X55_PCIE_BOOT_ATTEMPTS, failure);
+		hakios_munch_modem_watch_stage("X55 attempt teardown");
+		bool retry = attempt < X55_PCIE_BOOT_ATTEMPTS;
+		bool down = modem_down(false, retry);
+
+		hakios_munch_x55_boot_dma_release();
+		if (!retry || !down) {
+			break;
+		}
+		hakios_munch_modem_watch_stage("X55 restart settle");
+		hakios_munch_modem_progress("X55 restart settle, %u ms", X55_RESTART_SETTLE_MS);
+		delay_for_interval(X55_RESTART_SETTLE_MS, NSEC_PER_MSEC);
 	}
-	wr(tlmm_south + GPIO_IO(57), 0);
-	wr(tlmm_south + GPIO_CFG(57), 1u << 9);         /* AP2MDM errfatal: a GPIO, output, 2 mA, no pull, low */
-	wr(tlmm_south + GPIO_IO(56), 1u << 1);
-	wr(tlmm_south + GPIO_CFG(56), 1u << 9);         /* AP2MDM status: the same, high */
-	delay_for_interval(350, NSEC_PER_MSEC);
-	say("munch-modem: AP2MDM errfatal low (cfg %#x, io %#x), status high (cfg %#x, io %#x); MDM2AP status %u, errfatal %u\n",
-	    rd(tlmm_south + GPIO_CFG(57)), rd(tlmm_south + GPIO_IO(57)), rd(tlmm_south + GPIO_CFG(56)), rd(tlmm_south + GPIO_IO(56)),
-	    rd(tlmm_south + GPIO_IO(3)) & 1, rd(tlmm_south + GPIO_IO(1)) & 1);
+	return false;
 }
 
 static void
 modem_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	extern bool hakios_munch_x55_sim_init(void);
 	const uint8_t *sbl = NULL;
 	uint64_t sbl_size = 0;
-	uint32_t manifest = 0;
+	uint32_t manifest = 0, socreset = 0;
+	bool guarded_online = false, ok = true, post_sahara_failed = false;
+
+	modem_started_at = mach_absolute_time();
+	os_atomic_store(&modem_worker, current_thread(), release);
+	hakios_munch_modem_watch_stage("startup delay");
+	if (modem_watch_call != NULL) {
+		modem_watch_schedule();
+	}
+	hakios_munch_modem_progress("thread entry, preparing boot CPU and startup delay");
 
 	/*
 	 * On the boot processor: a panic on another one hangs the way back to the loader (loader_return.c, "cpu 1 ends the
@@ -1831,23 +2679,42 @@ modem_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_bind(cpu_to_processor(master_cpu));
 	thread_block(THREAD_CONTINUE_NULL);
 	delay_for_interval(10, NSEC_PER_SEC);
+	hakios_munch_modem_progress("startup delay complete, SIM profile setup");
 	PE_parse_boot_argn("munch_modem_manifest", &manifest, sizeof(manifest));
-	if (look_level >= 5 && manifest && !hakios_munch_x55_images_ready(true, &sbl, &sbl_size)) {
-		thread_terminate(current_thread());
-		return;
+	if (look_level >= 7 && hakios_munch_x55_sim_init()) {
+		manifest = 1;
 	}
+	if (look_level >= 5) {
+		hakios_munch_modem_watch_stage("firmware preflight");
+		hakios_munch_modem_progress("firmware preflight begin");
+		if (!hakios_munch_x55_images_ready(manifest != 0, &sbl, &sbl_size)) {
+			hakios_munch_modem_watch_stage("stopped after firmware failure");
+			hakios_munch_modem_progress("firmware preflight failed, thread stopping");
+			os_atomic_store(&modem_worker, THREAD_NULL, release);
+			thread_terminate(current_thread());
+			return;
+		}
+		hakios_munch_modem_progress("firmware preflight complete");
+	}
+	hakios_munch_modem_watch_stage("hardware inspection");
 	say("munch-modem: a look at the Snapdragon X55 as the boot chain left it\n");
+	hakios_munch_modem_progress("GPIO inspection");
 	look_pins();
+	hakios_munch_modem_sample_inputs();
+	hakios_munch_modem_progress("PCIe inspection");
 	look_pcie();
-	if (look_pmic() && look_level == 2) {
-		power_on();
+	hakios_munch_modem_progress("PMIC inspection");
+	look_pmic();
+	if (look_level == 2) {
+		ok = power_on();
 	}
-	if (look_level >= 7 && hakios_munch_x55_mode_init() && !modem_prepare_online()) {
-		thread_terminate(current_thread());
-		return;
+	if (look_level >= 7) {
+		hakios_munch_modem_progress("mission mode and ONLINE preparation");
+		guarded_online = hakios_munch_x55_mode_init();
 	}
-	if (look_level >= 3) {
-		ap2mdm_ready();
+	PE_parse_boot_argn("munch_modem_socreset", &socreset, sizeof(socreset));
+	if (look_level >= 3 && (look_level < 6 || socreset != 0)) {
+		hakios_munch_modem_watch_stage("PCIe bring-up");
 	}
 	/*
 	 * Boot-arg munch_modem_socreset=1: a fresh boot ROM first. Android warm-resets the X55 through its PMIC's power-on
@@ -1856,34 +2723,54 @@ modem_thread(__unused void *parameter, __unused wait_result_t result)
 	 * through its own MHI registers on our link (the SoC reset request, as Linux's mhi_soc_reset()); then the link is
 	 * taken down and brought up again around it, and the boot loader goes to what comes up.
 	 */
-	{
-		uint32_t socreset = 0;
-
-		PE_parse_boot_argn("munch_modem_socreset", &socreset, sizeof(socreset));
-		if (socreset && look_level >= 5 && pcie2_up() && x55_registers()) {
-			say("munch-modem: the X55 asked to reset itself (MHI SoC reset request), then PCIe 2 down and up again\n");
-			wr(bar + MHI_SOC_RESET_REQ, 1);
-			delay_for_interval(500, NSEC_PER_MSEC);
-			modem_down(false);
-			delay_for_interval(500, NSEC_PER_MSEC);
+	if (socreset && look_level >= 5) {
+		if (!pcie2_boot_link(false) || !x55_registers()) {
+			goto cleanup;
 		}
+		say("munch-modem: the X55 asked to reset itself (MHI SoC reset request), then PCIe 2 down and up again\n");
+		wr(bar + MHI_SOC_RESET_REQ, 1);
+		delay_for_interval(X55_RESTART_SETTLE_MS, NSEC_PER_MSEC);
+		modem_down(false, false);
+		delay_for_interval(X55_RESTART_SETTLE_MS, NSEC_PER_MSEC);
 	}
-	if (look_level >= 3 && pcie2_up() && look_level >= 4 && x55_registers() && look_level >= 5) {
-		bool ok = sbl_load(sbl, sbl_size, manifest != 0);
+	if (look_level >= 6) {
+		post_sahara_failed = modem_boot_sahara(sbl, sbl_size, manifest != 0, guarded_online);
+	} else if (look_level >= 3 && pcie2_boot_link(false) && look_level >= 4 && x55_registers() && look_level >= 5) {
+		hakios_munch_modem_watch_stage("BHI/MHI");
+		bool ok = sbl_load(sbl, sbl_size, manifest != 0, NULL) == NULL;
 
+		hakios_munch_modem_irq_stop();
 		if (manifest && look_level == 5) {
 			hakios_munch_modem_boot_status("4: BHI", ok);
 		}
 	}
+cleanup:
+	hakios_munch_modem_watch_stage("cleanup");
+	hakios_munch_modem_progress("thread cleanup");
 	/* (nothing uses the modem after these steps yet: put back now, not at the run's end; munch_modem_keep=1: left up) */
 	{
 		uint32_t keep = 0;
 
 		PE_parse_boot_argn("munch_modem_keep", &keep, sizeof(keep));
-		if (!keep) {
-			modem_down(false);
+		if (post_sahara_failed) {
+			bool host_off = pcie2_post_sahara_down();
+
+			restore_online_inputs();
+			if (host_off) {
+				smmu_down(false);
+				hakios_munch_x55_boot_dma_release();
+			} else {
+				hakios_munch_modem_progress("post-Sahara host power domain stayed on; retaining DMA until loader return");
+			}
+		} else if (!keep || !ok) {
+			munch_esoc_shutdown(false);
+			modem_down(false, false);
+			hakios_munch_x55_boot_dma_release();
 		}
 	}
+	hakios_munch_modem_watch_stage("stopped");
+	hakios_munch_modem_progress("thread exit");
+	os_atomic_store(&modem_worker, THREAD_NULL, release);
 	thread_terminate(current_thread());
 }
 
@@ -1897,6 +2784,24 @@ modem_init(void)
 
 	if (!hakios_soc_is("sm8250") || !PE_parse_boot_argn("munch_modem", &look_level, sizeof(look_level)) || look_level == 0) {
 		return;
+	}
+	PE_parse_boot_argn("munch_modem_impl", &munch_modem_impl, sizeof(munch_modem_impl));
+	if (hakios_munch_alt_modem()) {
+		if (look_level == 7) {
+			hakios_munch_pcie2_start();
+		} else {
+			say("munch-modem: implementation 2 requires mission level 7\n");
+		}
+		return;
+	}
+	if (munch_modem_impl != 1) {
+		say("munch-modem: unknown implementation %d\n", munch_modem_impl);
+		return;
+	}
+	if (look_level >= 5) {
+		hakios_munch_x55_image_init();
+		modem_watch_call = thread_call_allocate_with_options(modem_watchdog, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
+		    THREAD_CALL_OPTIONS_ONCE);
 	}
 	kr = kernel_thread_start(modem_thread, NULL, &thread);
 	say("munch-modem: level %u, the modem's thread %s (%d)\n", look_level, kr == KERN_SUCCESS ? "started" : "NOT STARTED", kr);

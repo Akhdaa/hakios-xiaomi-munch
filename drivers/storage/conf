@@ -21,3 +21,13 @@ driver UFS
 driver VIRTIO_BLK
 	file    bsd/dev/hakios.virtio_blk.c
 	help    a disk image of the host as /dev/rvblk0 (virtio_blk=1). QEMU only
+
+# xiongnemo/hakios-alioth 6fd3064, 7c7c2ae
+standard bsd/dev/hakios.fs.c
+    help    register USB disk filesystems with usbmsc=1 and check their backing devices
+
+# xiongnemo/hakios-alioth 5fe68aa
+standard bsd/dev/hakios.exfat.c
+    help    read-only exFAT VFS
+standard bsd/dev/hakios.exfat_core.c
+    help    exFAT boot sector, directory and cluster parser

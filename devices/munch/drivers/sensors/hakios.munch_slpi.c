@@ -1,3 +1,4 @@
+/* Ported from xiongnemo/hakios-alioth 52284ee (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.slpi.c), APSL 2.0. */
 /*
  * The POCO F4 (munch): its sensor DSP, from xiongnemo/hakios-alioth (devices/redmi-k40/overlays/xnu/files/bsd/dev/
  * hakios.slpi.c, the Redmi K40's: the same SM8250), taken as it is. What is the POCO F4's was checked against its own live
@@ -1365,7 +1366,10 @@ dsp_shutdown(const char *why)
 
 	__atomic_store_n(&see_orientation_lost, true, __ATOMIC_RELEASE);
 	printf("slpi: %u: %s: the sensor DSP is asked to stop, then TrustZone to shut it down\n", step, why);
-	if (!leaving) {
+	if (leaving) {
+		hakios_ipcc_quiesce();
+	} else {
+		hakios_ipcc_leave(HAKIOS_IPCC_SLPI);
 		link_stop();
 	}
 	stopped_by_its_word = dsp_ask_to_stop(leaving ? 2000 : 5000);
@@ -2088,7 +2092,9 @@ link_wake(void)
 {
 	if (link_idle_ms != 0) {
 		__atomic_add_fetch(&link_kick, 1, __ATOMIC_RELEASE);
-		thread_wakeup((event_t)&link_kick);
+		if (hakios_ipcc_kick_wanted(HAKIOS_IPCC_SLPI)) {
+			thread_wakeup((event_t)&link_kick);
+		}
 	}
 }
 
@@ -3877,21 +3883,28 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct glink_packet *packet;
 	bool gave_up = false;
 	uint32_t quiet = 0, kicks = 0, rings = doorbell.glink + doorbell.smp2p, heard = 0;
+	struct hakios_ipcc_link irq = { .name = "slpi", .who = HAKIOS_IPCC_SLPI };
 
 	thread_set_thread_name(current_thread(), "slpi-glink");
 	if (link_idle_ms != 0) {
 		printf("slpi: link: checks every %u ms after %u quiet polls (glink_idle)\n", link_idle_ms, LINK_QUIET);
+		(void)hakios_ipcc_join(&irq, (void *)&link_kick, ipcc.base);
 	}
 	bzero(&last, sizeof(last));
 	while (link_wanted) {
 		bool busy = false;
 
-		if (link_idle_ms != 0 && quiet >= LINK_QUIET) {
-			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, link_idle_ms, NSEC_PER_MSEC);
-			if (!link_wanted || __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE) != kicks) {
+		uint32_t wait_ms = hakios_ipcc_wait(&irq);
+		wait_result_t waited = THREAD_AWAKENED;
+
+		if (wait_ms != 0 || (link_idle_ms != 0 && quiet >= LINK_QUIET)) {
+			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, wait_ms != 0 ? wait_ms : link_idle_ms,
+			    NSEC_PER_MSEC);
+			if (!link_wanted || __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE) != kicks ||
+			    hakios_ipcc_rang(&irq) || (wait_ms != 0 && hakios_ipcc_wait(&irq) == 0)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
-				thread_block(THREAD_CONTINUE_NULL);
+				waited = thread_block(THREAD_CONTINUE_NULL);
 			}
 			if (!link_wanted) {
 				break;
@@ -3899,7 +3912,14 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		} else {
 			sleep_us(1000);
 		}
+		if (irq.on) {
+			hakios_ipcc_begin(&irq, waited == THREAD_TIMED_OUT);
+		}
 		doorbells();
+		if (irq.on) {
+			hakios_ipcc_looked(&irq, rd(ipcc.base + IPCC_RECEIVED), doorbell.glink + doorbell.smp2p - rings,
+			    __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE) != kicks);
+		}
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
 			busy = true;
 			last = words;
@@ -3950,6 +3970,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			quiet = busy ? 0 : MIN(quiet + 1, LINK_QUIET);
 		}
 	}
+	hakios_ipcc_leave(HAKIOS_IPCC_SLPI);
 	link_runs = false;
 	thread_terminate(current_thread());
 }
@@ -3962,7 +3983,10 @@ link_stop(void)
 	rpc_end();                      /* (a call of ours that waits for an answer, next2 above all, gives up) */
 	if (link_runs) {
 		link_wanted = false;
-		link_wake();
+		if (link_idle_ms != 0) {
+			__atomic_add_fetch(&link_kick, 1, __ATOMIC_RELEASE);
+			thread_wakeup((event_t)&link_kick);
+		}
 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
 			sleep_ms(1);
 		}

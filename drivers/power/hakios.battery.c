@@ -6,6 +6,7 @@
  * Qualcomm charger drivers.  xnuloader owns that firmware context on core 0,
  * polls it, and publishes a read-only cache; XNU only consumes that cache.
  * Charger limits and JEITA protection therefore remain firmware-owned.
+ * Fault diagnostics adapted from xiongnemo/hakios-alioth e420646.
  */
 #include <kern/clock.h>
 #include <os/atomic_private.h>
@@ -70,6 +71,16 @@ int
 hakios_battery_temperature(void)
 {
 	return battery_temperature_c;
+}
+
+void
+hakios_battery_now(int *mv, int *ma, int *celsius, int *action, int *soc)
+{
+	*mv = os_atomic_load(&battery_voltage_mv, relaxed);
+	*ma = os_atomic_load(&battery_current_ma, relaxed);
+	*celsius = os_atomic_load(&battery_temperature_c, relaxed);
+	*action = os_atomic_load(&battery_charger_action, relaxed);
+	*soc = os_atomic_load(&battery_soc_percent, relaxed);
 }
 
 SYSCTL_DECL(_kern_hakios);              /* the node is drivers/core/hakios.platform.c's: every driver hangs its sysctls there */

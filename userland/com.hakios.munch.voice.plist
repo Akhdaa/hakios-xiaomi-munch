@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- CallKit integration follows JopangJovan/hackios-xnu-kernel-umi. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.hakios.munch.voice</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/redwood/bin/munch_voice</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>MachServices</key>
+    <dict>
+        <key>com.hakios.munch.voice</key>
+        <true/>
+    </dict>
+</dict>
+</plist>

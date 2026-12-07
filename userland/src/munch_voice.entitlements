@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- APSL 2.0 (LICENSE.APSL). CallKit provider follows dekefake/hackios-op8pro
+     and JopangJovan/hackios-xnu-kernel-umi. -->
+<plist version="1.0">
+<dict>
+	<key>application-identifier</key>
+	<string>com.apple.coretelephony</string>
+	<key>com.apple.callkit</key>
+	<array>
+		<string>private-provider-api</string>
+		<string>private-controller-api</string>
+	</array>
+	<key>com.hakios.modem.voice</key>
+	<true/>
+</dict>
+</plist>

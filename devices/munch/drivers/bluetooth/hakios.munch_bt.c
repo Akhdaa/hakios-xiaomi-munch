@@ -1,3 +1,4 @@
+/* Ported from xiongnemo/hakios-alioth 68a17ba (devices/redmi-k40/overlays/xnu/files/bsd/dev/umi_bluetooth.c), APSL 2.0. */
 /*
  * QCA6390 Bluetooth on munch. The E404 device tree puts it on QUP0 SE6
  * (Android /dev/ttyHS0). Wi-Fi already votes for the shared power rails.
@@ -25,6 +26,7 @@ extern bool munch_bt_host_start(const uint8_t *address);
 extern unsigned munch_bt_read_tx(uint8_t *bytes, bool consume);
 extern wait_result_t munch_bt_wait_for_tx(uint32_t idle_ms);
 extern void munch_bt_wake_tx(void);
+extern void munch_bt_rx_interrupt(void);
 extern unsigned munch_bt_h4_length(const uint8_t *bytes, unsigned have);
 extern void munch_btsk_deliver(const uint8_t *bytes, unsigned length);
 void hakios_munch_bt_radio_ready(void);
@@ -670,6 +672,95 @@ deliver_hci_reply(uint8_t *packet, unsigned length)
 	munch_btsk_deliver(packet, length);
 }
 
+/*
+ * bt_irq=1 uses Munch's level-triggered QUP0 SE6 Bluetooth UART interrupt
+ * to end the worker's IBS idle wait as soon as the controller sends WAKE_IND.
+ * Clear GENI status, arm the TX queue wait, and unmask only for an empty FIFO.
+ * After the first IRQ, waits can last up to BT_IRQ_WAIT_MS. Fall back to
+ * bt_idle's short polls on repeated misses, an empty IRQ storm, or a first
+ * minute with IBS wake indications but no interrupt.
+ */
+#define BT_IRQ_SPI              639u
+#define BT_IRQ_WAIT_MS          1000u
+#define BT_IRQ_MISSES           3u
+#define BT_IRQ_STORM            200u
+#define GENI_M_IRQ_EN           0x614
+#define GENI_S_IRQ_EN           0x644
+#define GENI_RX_WATERMARK       0x810
+#define GENI_S_RX_FIFO_WM       (1u << 26)
+#define GENI_S_RX_FIFO_LAST     (1u << 27)
+static uint32_t bt_irqs, bt_irq_old_en, bt_irq_old_wm;
+static bool bt_irq_on;
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *, uint32_t), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+extern void gic_v3_spi_detach(uint32_t intid);
+
+/* The UART keeps the level asserted while its RX FIFO holds a word. */
+static void
+bt_irq_arrived(__unused void *context, __unused uint32_t intid)
+{
+	gic_v3_spi_mask(BT_IRQ_SPI);
+	__atomic_add_fetch(&bt_irqs, 1, __ATOMIC_RELEASE);
+	munch_bt_rx_interrupt();
+}
+
+static bool
+bt_irq_start(vm_offset_t uart)
+{
+	uint32_t want = 0;
+
+	if (!PE_parse_boot_argn("bt_irq", &want, sizeof(want)) || want == 0) {
+		return false;
+	}
+	__atomic_store_n(&bt_irqs, 0, __ATOMIC_RELAXED);
+	bt_irq_old_en = rd(uart, GENI_S_IRQ_EN);
+	bt_irq_old_wm = rd(uart, GENI_RX_WATERMARK);
+	bt_log("munch-bt: bt_irq: S_IRQ_EN %#x, M_IRQ_EN %#x, RX watermark %#x, RFR watermark %#x, RX FIFO %#x\n",
+	    bt_irq_old_en, rd(uart, GENI_M_IRQ_EN), bt_irq_old_wm, rd(uart, GENI_RX_RFR_WATERMARK), rd(uart, GENI_RX_STATUS));
+	wr(uart, GENI_RX_WATERMARK, 1);
+	wr(uart, GENI_S_IRQ_EN, bt_irq_old_en | GENI_S_RX_FIFO_WM | GENI_S_RX_FIFO_LAST);
+	kern_return_t kr = gic_v3_spi_attach(BT_IRQ_SPI, false, bt_irq_arrived, NULL);
+
+	if (kr != KERN_SUCCESS) {
+		wr(uart, GENI_S_IRQ_EN, bt_irq_old_en);
+		wr(uart, GENI_RX_WATERMARK, bt_irq_old_wm);
+		bt_log("munch-bt: bt_irq: INTID %u unavailable (%d), using bt_idle\n", BT_IRQ_SPI, kr);
+		return false;
+	}
+	gic_v3_spi_mask(BT_IRQ_SPI);
+	bt_log("munch-bt: bt_irq: INTID %u attached, waits up to %u ms after the first interrupt\n", BT_IRQ_SPI, BT_IRQ_WAIT_MS);
+	return true;
+}
+
+static void
+bt_irq_stop(vm_offset_t uart)
+{
+	bt_irq_on = false;
+	gic_v3_spi_detach(BT_IRQ_SPI);
+	wr(uart, GENI_S_IRQ_EN, bt_irq_old_en);
+	wr(uart, GENI_RX_WATERMARK, bt_irq_old_wm);
+}
+
+static void
+bt_irq_give_up(vm_offset_t uart, const char *why, uint32_t what)
+{
+	if (!bt_irq_on) {
+		return;
+	}
+	bt_irq_stop(uart);
+	bt_log("munch-bt: bt_irq: %s (%u, %u interrupts), returning to bt_idle\n", why, what,
+	    __atomic_load_n(&bt_irqs, __ATOMIC_ACQUIRE));
+}
+
+static bool
+bt_irq_quiet(vm_offset_t uart)
+{
+	wr(uart, GENI_S_CLEAR, rd(uart, GENI_S_IRQ));
+	wr(uart, GENI_M_CLEAR, rd(uart, GENI_M_IRQ));
+	return rx_left == 0 && (rd(uart, GENI_RX_STATUS) & 0x1ffffff) == 0;
+}
+
 static void
 bridge_hci(void)
 {
@@ -679,7 +770,11 @@ bridge_hci(void)
 	unsigned have = 0;
 	unsigned reported = 0;
 	bool host_awake = true, reported_wait = false;
-	uint64_t sleep_at = 0, wake_by = 0;
+	uint64_t sleep_at = 0, wake_by = 0, say_at = 0, irq_second_at = 0;
+	uint32_t irq_minute = 0, irq_naps = 0, irq_long = 0, irq_missed = 0, irq_empty = 0, irq_empty_from = 0;
+	unsigned ibs_wakes = 0, ibs_sleeps = 0;
+	bool after_long_quiet = false, after_irq = false;
+	uint64_t naps = 0, looks = 0;
 
 	/* The IBS-gated wait is adapted from xiongnemo/hakios-alioth. Track
 	 * each UART direction independently and hold TX until its wake ACK. */
@@ -693,26 +788,33 @@ bridge_hci(void)
 		return;
 	}
 	bt_log("munch-bt: iOS H4BC transport ready\n");
+	bt_irq_on = bt_idle_ms != 0 && bt_irq_start(uart);
+	if (bt_irq_on) {
+		clock_interval_to_deadline(60, NSEC_PER_SEC, &say_at);
+	}
 	while (!__atomic_load_n(&bt_stopping, __ATOMIC_ACQUIRE)) {
 		uint64_t deadline;
 		uint8_t byte;
+		unsigned rx_top = rx_bytes;
 
 		clock_interval_to_deadline(1, NSEC_PER_MSEC, &deadline);
 		while (mach_absolute_time() < deadline && uart_read_byte(mach_absolute_time(), &byte)) {
 			if (have == 0) {
 				if (byte == QCA_IBS_WAKE_IND) {
 					bt_peer_asleep = false;
+					ibs_wakes++;
 					bool acked = uart_send(&wake_ack, 1);
 
 					if (bt_idle_ms != 0 && !acked) {
 						bt_log("munch-bt: IBS wake acknowledgement TX timeout\n");
-						return;
+						goto out;
 					}
 					continue;
 				}
 				if (bt_idle_ms != 0) {
 					if (byte == QCA_IBS_SLEEP_IND) {
 						bt_peer_asleep = true;
+						ibs_sleeps++;
 						continue;
 					}
 					if (byte == QCA_IBS_WAKE_ACK) {
@@ -737,20 +839,71 @@ bridge_hci(void)
 			}
 		}
 		unsigned length = munch_bt_read_tx(tx, host_awake);
+		if (bt_irq_on) {
+			bool brought = rx_bytes != rx_top;
+			uint64_t now = mach_absolute_time();
+
+			if (after_long_quiet && brought && ++irq_missed >= BT_IRQ_MISSES) {
+				bt_irq_give_up(uart, "bytes after whole waits without an interrupt", irq_missed);
+			}
+			if (after_irq && !brought && length == 0) {
+				irq_empty++;
+			}
+			after_long_quiet = after_irq = false;
+			if (now >= irq_second_at) {
+				if (irq_second_at && irq_empty - irq_empty_from > BT_IRQ_STORM) {
+					bt_irq_give_up(uart, "empty interrupts in a second", irq_empty - irq_empty_from);
+				}
+				irq_empty_from = irq_empty;
+				clock_interval_to_deadline(1, NSEC_PER_SEC, &irq_second_at);
+			}
+			if (now >= say_at) {
+				uint32_t irqs = __atomic_load_n(&bt_irqs, __ATOMIC_ACQUIRE);
+
+				if (irq_minute == 0 && irqs == 0 && ibs_wakes != 0) {
+					bt_irq_give_up(uart, "no interrupt in the first minute, though the controller woke", ibs_wakes);
+				} else if (irq_minute < 12) {
+					bt_log("munch-bt: bt_irq: minute %u, %u armed waits, %u long, %u interrupts, %u empty, %u missed\n",
+					    irq_minute + 1, irq_naps, irq_long, irqs, irq_empty, irq_missed);
+				}
+				bt_log("munch-bt: %llu idle waits, %llu short looks, %u IBS wakes, %u IBS sleeps\n",
+				    naps, looks, ibs_wakes, ibs_sleeps);
+				irq_minute++;
+				irq_naps = irq_long = irq_missed = 0;
+				naps = looks = 0;
+				clock_interval_to_deadline(60, NSEC_PER_SEC, &say_at);
+			}
+		}
 		if (bt_idle_ms != 0 && length == 0 && host_awake && mach_absolute_time() >= sleep_at) {
 			if (!uart_send(&sleep_ind, 1)) {
 				bt_log("munch-bt: IBS sleep indication TX timeout\n");
-				return;
+				goto out;
 			}
 			host_awake = false;
 		}
 		if (bt_idle_ms != 0 && length == 0 && have == 0 && bt_peer_asleep && !host_awake && wake_by == 0) {
-			if (munch_bt_wait_for_tx(bt_idle_ms) == THREAD_WAITING) {
+			bool arm = bt_irq_on && bt_irq_quiet(uart);
+			uint32_t irq_seen = __atomic_load_n(&bt_irqs, __ATOMIC_ACQUIRE);
+			bool long_nap = arm && irq_seen != 0;
+
+			if (munch_bt_wait_for_tx(long_nap ? BT_IRQ_WAIT_MS : bt_idle_ms) == THREAD_WAITING) {
 				if (__atomic_load_n(&bt_stopping, __ATOMIC_ACQUIRE)) {
 					clear_wait(current_thread(), THREAD_AWAKENED);
 					break;
 				}
-				thread_block(THREAD_CONTINUE_NULL);
+				if (arm) {
+					gic_v3_spi_unmask(BT_IRQ_SPI);
+				}
+				wait_result_t waited = thread_block(THREAD_CONTINUE_NULL);
+
+				if (arm) {
+					gic_v3_spi_mask(BT_IRQ_SPI);
+					after_irq = __atomic_load_n(&bt_irqs, __ATOMIC_ACQUIRE) != irq_seen;
+					after_long_quiet = long_nap && !after_irq && waited == THREAD_TIMED_OUT;
+					irq_naps++;
+					irq_long += long_nap;
+				}
+				naps++;
 				if (!reported_wait) {
 					bt_log("munch-bt: entered IBS idle wait (bt_idle)\n");
 					reported_wait = true;
@@ -760,16 +913,17 @@ bridge_hci(void)
 		}
 		if (wake_by != 0 && mach_absolute_time() >= wake_by) {
 			bt_log("munch-bt: IBS wake acknowledgement timeout\n");
-			return;
+			goto out;
 		}
 		if (bt_idle_ms != 0 && length != 0 && !host_awake && wake_by == 0) {
 			if (!uart_send(&wake_ind, 1)) {
 				bt_log("munch-bt: IBS wake indication TX timeout\n");
-				return;
+				goto out;
 			}
 			clock_interval_to_deadline(1000, NSEC_PER_MSEC, &wake_by);
 		}
 		if (length == 0 || !host_awake) {
+			looks++;
 			/* At 460800 baud a quarter millisecond is less than 12 RX bytes. */
 			assert_wait_timeout((event_t)&bt_stopping, THREAD_UNINT, 250, NSEC_PER_USEC);
 			thread_block(THREAD_CONTINUE_NULL);
@@ -795,7 +949,7 @@ bridge_hci(void)
 			bt_log("munch-bt: iOS periodic advertiser list is disabled\n");
 		} else if (!uart_send(tx, length)) {
 			bt_log("munch-bt: iOS H4 TX timeout (type %u, %u bytes)\n", tx[0], length);
-			return;
+			goto out;
 		} else if (opcode == HCI_SET_EVENT_MASK && length == 12) {
 			bt_log("munch-bt: iOS HCI event mask LE meta=%u\n", !!(tx[11] & 0x20));
 		} else if (opcode == HCI_LE_SET_EVENT_MASK && length == 12) {
@@ -809,7 +963,12 @@ bridge_hci(void)
 			bt_log("munch-bt: iOS HCI command %#x sent\n", opcode);
 		}
 	}
+out:
+	if (bt_irq_on) {
+		bt_irq_stop(uart);
+	}
 }
+
 
 void
 hakios_munch_bt_quiesce(void)

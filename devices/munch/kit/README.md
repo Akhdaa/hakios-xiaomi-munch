@@ -42,7 +42,12 @@ The panel runs at 120 Hz; `PANEL_HZ=60` before `assemble.sh` selects 60 Hz.
 
 System Check and sensors default to on. Backup, Sileo and a new saved Wi-Fi network are optional.
 Preset choices with `BACKUP=1/0`, `SENSORS=1/0`, `SYSTEM_CHECK=1/0`, `JB=1/0` and `SSID=...` with
-`PSK=...`. With no new Wi-Fi name, assembly keeps any saved network.
+`PSK=...`. By default, assembly reuses a saved network or asks for one and sets `wifi_file=1`.
+An empty name at the prompt or `WIFI_SETUP=settings` omits the saved network and sets `wifi_file=0`.
+Choose a network in Settings > Wi-Fi. Settings selections last for the RAM boot.
+Wi-Fi setup follows xiongnemo/hakios-alioth c0bdf94 and 86b5b99.
+The kit sets `wifi_rssi_event=1` to refresh the status-bar Wi-Fi bars at link-up and every five seconds while connected.
+Set `WIFI_RSSI_EVENT=0` during assembly to use the kernel's original RSSI delivery.
 
 - `SYSTEM_CHECK=1` includes System Check, a test app for the screen, GPU, camera and sensors. Assembly prefers
   the kit's `prebuilt/apps/SystemCheck.app` and can fetch the GitHub release if no copy is available.

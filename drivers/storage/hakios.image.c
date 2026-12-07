@@ -1,4 +1,8 @@
 /*
+ * RAM image concurrency work for the X55 ports of xiongnemo/hakios-alioth,
+ * dekefake/hackios-op8pro, JopangJovan/hackios-xnu-kernel-umi and
+ * printlndarling/hakios-thyme.
+ *
  * A file of one of this port's RAM disks, by path, for the drivers that want one before there is
  * a root or without asking it: the GPU's firmware (hakios.adreno.c), the Wi-Fi DSP's
  * (hakios.wifi.c), the audio DSP's (hakios.adsp.c) -- "fw/NAME" of the image that travels with
@@ -53,6 +57,20 @@ static struct {
 	uint64_t  size;
 } kept[64];
 
+/* Called under image_lock. Entries and their contents remain valid for the boot. */
+static unsigned
+kept_find(int disk, const char *path)
+{
+	unsigned i;
+
+	for (i = 0; i < sizeof(kept) / sizeof(kept[0]) && kept[i].data != NULL; i++) {
+		if (kept[i].disk == disk && strcmp(kept[i].path, path) == 0) {
+			break;
+		}
+	}
+	return i;
+}
+
 static const uint8_t *
 apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const char *name, uint64_t *size)
 {
@@ -73,13 +91,17 @@ apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const
 	}
 	snprintf(path, sizeof(path), "/%s/%s", dir, name);
 	lck_mtx_lock(&image_lock);
-	for (i = 0; i < sizeof(kept) / sizeof(kept[0]) && kept[i].data != NULL; i++) {
-		if (kept[i].disk == disk && strcmp(kept[i].path, path) == 0) {
-			*size = kept[i].size;
-			lck_mtx_unlock(&image_lock);
-			return kept[i].data;
-		}
+	i = kept_find(disk, path);
+	if (i < sizeof(kept) / sizeof(kept[0]) && kept[i].data != NULL) {
+		*size = kept[i].size;
+		data = kept[i].data;
 	}
+	lck_mtx_unlock(&image_lock);
+	if (data != NULL) {
+		return data;
+	}
+	/* Each lookup has its own APFS context. Keep allocation, APFS traversal,
+	 * decompression and copies out of the shared cache's critical section. */
 	nx = kalloc_type(struct apfs_nx, Z_WAITOK | Z_ZERO);
 	vol = kalloc_type(struct apfs_vol, Z_WAITOK | Z_ZERO);
 	if (nx == NULL || vol == NULL) {
@@ -143,17 +165,31 @@ apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const
 	apfs_cfile_fini(&cf);
 	apfs_nx_close(nx);
 	if (error == 0) {
-		kept[i].disk = disk;
-		strlcpy(kept[i].path, path, sizeof(kept[i].path));
-		kept[i].size = fsize;
-		kept[i].data = data;            /* (last: a reader of the table sees all of it or none) */
-		*size = fsize;
+		uint8_t *copy = data;
+
+		lck_mtx_lock(&image_lock);
+		i = kept_find(disk, path);
+		if (i == sizeof(kept) / sizeof(kept[0])) {
+			data = NULL;
+		} else if (kept[i].data != NULL) {
+			data = kept[i].data;
+			*size = kept[i].size;
+		} else {
+			kept[i].disk = disk;
+			strlcpy(kept[i].path, path, sizeof(kept[i].path));
+			kept[i].size = fsize;
+			kept[i].data = data;
+			*size = fsize;
+		}
+		lck_mtx_unlock(&image_lock);
+		if (data != copy) {
+			kfree_data(copy, (vm_size_t)fsize);
+		}
 	} else if (data != NULL) {
 		kfree_data(data, (vm_size_t)fsize);
 		data = NULL;
 	}
 out:
-	lck_mtx_unlock(&image_lock);
 	if (vol != NULL) {
 		kfree_type(struct apfs_vol, vol);
 	}

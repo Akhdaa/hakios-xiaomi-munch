@@ -1,3 +1,5 @@
+/* Voice PCM playback follows JopangJovan/hackios-xnu-kernel-umi (APSL 2.0), on Munch TFA9874. */
+/* Ported from xiongnemo/hakios-alioth 32a63cf (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.sound.c), APSL 2.0. */
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.sound.c), APSL 2.0.
  *
@@ -691,6 +693,8 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 #define MIC_BYTES               (16 * 4096)             /* the microphones' (hakios.mic.c), behind the periods */
 #define SHARED_BYTES            (BUFFER_BYTES + MIC_BYTES)
 #define VOICE_MAILBOX_IOVA      (AUDIO_ADDRESSES + HAKIOS_VOICE_MAILBOX_BYTES)
+#define VOICE_WORK_IOVA         (VOICE_MAILBOX_IOVA + HAKIOS_VOICE_MAILBOX_BYTES)
+#define VOICE_WORK_BYTES        (HAKIOS_VOICE_PCM_BYTES + HAKIOS_VOICE_CAL_BYTES)
 
 static struct {
 	bool on, passed;         /* passed: the boot chain lets the stream through untranslated */
@@ -700,7 +704,7 @@ static struct {
 	vm_offset_t tables;             /* three of 4K: the root, one of the second level, one of the third */
 } space;
 static vm_offset_t buffer;              /* BUFFER_BYTES of ours, the periods (and MIC_BYTES behind them: the microphones') */
-static vm_offset_t voice_mailbox;
+static vm_offset_t voice_mailbox, voice_work;
 static uint64_t buffer_address;         /* as the DSP is to know it */
 
 static vm_offset_t context_mapping;
@@ -942,6 +946,12 @@ space_on(void)
 			third[(VOICE_MAILBOX_IOVA >> 12 & 0x1ff) + page] = (physical + 4096 * page) | AUDIO_PTE;
 		}
 	}
+	if (voice_work != 0) {
+		uint64_t physical = kvtophys(voice_work);
+		for (unsigned page = 0; page < VOICE_WORK_BYTES / 4096; page++) {
+			third[(VOICE_WORK_IOVA >> 12 & 0x1ff) + page] = (physical + 4096 * page) | AUDIO_PTE;
+		}
+	}
 	for (vm_offset_t line = space.tables; line < space.tables + 3 * 4096; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
@@ -1105,6 +1115,18 @@ hakios_audio_voice_mailbox(uintptr_t *memory, uint64_t *dsp_address)
 	return ok;
 }
 
+/* The modem holds a shared mapping reference through the mailbox API. */
+bool
+hakios_audio_voice_work_memory(uintptr_t *memory, uint64_t *dsp_address)
+{
+	if (voice_work == 0) {
+		return false;
+	}
+	*memory = voice_work;
+	*dsp_address = AUDIO_STREAM_BITS | (space.passed ? kvtophys(voice_work) : VOICE_WORK_IOVA);
+	return true;
+}
+
 void
 hakios_audio_voice_mailbox_put(void)
 {
@@ -1129,6 +1151,7 @@ hakios_audio_voice_mailbox_put(void)
 #define ASM_STREAM_CMD_OPEN_WRITE_V3            0x00010db3u
 #define ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2        0x00010d98u
 #define ASM_SESSION_CMD_RUN_V2                  0x00010daau
+#define ASM_SESSION_CMD_PAUSE                   0x00010bd3u     /* (sound_pause) */
 #define ASM_DATA_CMD_WRITE_V2                   0x00010dabu
 #define ASM_DATA_EVENT_WRITE_DONE_V2            0x00010d99u
 #define ASM_SESSION_EVENT_RX_UNDERFLOW          0x00010c17u
@@ -1149,6 +1172,11 @@ static volatile uint32_t returned;      /* the periods the DSP has said it is do
 static volatile uint32_t written_done, underflows, write_errors;
 static uint32_t feed_wait_ms, sound_idle_ms;
 static bool watcher_napping;
+/* sound_pause=N at sound=4: after N additional seconds of silence, pause the
+ * ASM session. Keep its queued periods and resume ahead of amplifier start. */
+static uint32_t sound_pause_s;
+static bool sound_paused;
+static uint64_t paused_silence;
 
 static void
 period_back(uint32_t token)
@@ -1441,6 +1469,52 @@ static bool voice_hold;
 static bool guard_on;                           /* the amplifiers are on: what the guard lets through is heard */
 static uint32_t amp_hold_ms = AMP_HOLD_DEFAULT_MS, amp_lead_ms, amp_look_ms = AMP_LOOK_DEFAULT_MS;
 
+#define VOICE_RING_FRAMES (4u * PERIOD_FRAMES)
+static LCK_MTX_DECLARE(voice_ring_lock, &sound_lock_group);
+static int16_t voice_ring[VOICE_RING_FRAMES];
+static unsigned voice_ring_head, voice_ring_tail;
+
+uint32_t
+hakios_audio_voice_play(const int16_t *samples, uint32_t frames)
+{
+	if (!feeder_runs || stopping) {
+		return 0;
+	}
+	lck_mtx_lock(&voice_ring_lock);
+	uint32_t taken = MIN(frames, VOICE_RING_FRAMES - (voice_ring_head - voice_ring_tail));
+	for (uint32_t i = 0; i < taken; i++) {
+		voice_ring[voice_ring_head++ % VOICE_RING_FRAMES] = samples[i] / 2;
+	}
+	lck_mtx_unlock(&voice_ring_lock);
+	return taken;
+}
+
+void
+hakios_audio_voice_flush(void)
+{
+	lck_mtx_lock(&voice_ring_lock);
+	bzero(voice_ring, sizeof(voice_ring));
+	voice_ring_tail = voice_ring_head = 0;
+	lck_mtx_unlock(&voice_ring_lock);
+}
+
+static void
+voice_mix(int16_t *samples)
+{
+	lck_mtx_lock(&voice_ring_lock);
+	unsigned frames = MIN(voice_ring_head - voice_ring_tail, PERIOD_FRAMES);
+	for (unsigned i = 0; i < frames; i++) {
+		unsigned at = voice_ring_tail++ % VOICE_RING_FRAMES;
+		int32_t voice = voice_ring[at];
+		voice_ring[at] = 0;
+		for (unsigned channel = 0; channel < 2; channel++) {
+			int32_t value = samples[2 * i + channel] + voice;
+			samples[2 * i + channel] = (int16_t)MAX(INT16_MIN, MIN(INT16_MAX, value));
+		}
+	}
+	lck_mtx_unlock(&voice_ring_lock);
+}
+
 /* From the writer's thread, under hakios.audio.c's lock: never waits. */
 static uint32_t
 darwin_sink(const int16_t *frames, uint32_t count)
@@ -1448,7 +1522,19 @@ darwin_sink(const int16_t *frames, uint32_t count)
 	uint32_t head = ring_head, tail = __atomic_load_n(&ring_tail, __ATOMIC_ACQUIRE);
 	uint32_t room = RING_FRAMES - (head - tail), taken = count < room ? count : room;
 	uint64_t sounded = 0;
-	bool sound = false;
+	bool sound = false, paused_sound = false;
+
+	if (__atomic_load_n(&sound_paused, __ATOMIC_ACQUIRE)) {
+		for (uint32_t i = 0; i < count && !paused_sound; i++) {
+			paused_sound = frames[2ull * i] > SILENCE || frames[2ull * i] < -SILENCE ||
+			    frames[2ull * i + 1] > SILENCE || frames[2ull * i + 1] < -SILENCE;
+		}
+		if (!paused_sound) {
+			darwin_frames += count;
+			__atomic_add_fetch(&paused_silence, count, __ATOMIC_RELAXED);
+			return count;
+		}
+	}
 
 	for (uint32_t i = 0; i < taken; i++) {
 		int16_t left = frames[2 * i], right = frames[2 * i + 1];
@@ -1461,24 +1547,25 @@ darwin_sink(const int16_t *frames, uint32_t count)
 			darwin_peak = l > r ? l : r;
 		}
 	}
-	if (sound) {
+	/* A paused stream with a full ring must resume before the writer can retry. */
+	if (sound || paused_sound) {
 		sounded = now_us();
 		if (__atomic_load_n(&hold_allowed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&guard_on, __ATOMIC_ACQUIRE)) {
 			uint64_t no_hold = 0;
 
 			(void)__atomic_compare_exchange_n(&hold_started_us, &no_hold, sounded, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 		}
+	}
+	__atomic_store_n(&ring_head, head + taken, __ATOMIC_RELEASE);
+	darwin_frames += taken;
+	if (sounded != 0) {
+		__atomic_store_n(&last_sound_us, sounded, __ATOMIC_RELEASE);
 		if (sound_idle_ms != 0) {
 			OSMemoryBarrier();
 			if (__atomic_load_n(&watcher_napping, __ATOMIC_RELAXED)) {
 				thread_wakeup((event_t)&last_sound_us);
 			}
 		}
-	}
-	__atomic_store_n(&ring_head, head + taken, __ATOMIC_RELEASE);
-	darwin_frames += taken;
-	if (sounded != 0) {
-		__atomic_store_n(&last_sound_us, sounded, __ATOMIC_RELEASE);
 	}
 	return taken;
 }
@@ -1558,6 +1645,10 @@ period_fill_darwin(unsigned period)
 	__atomic_store_n(&ring_tail, tail + n, __ATOMIC_RELEASE);
 	fed_frames += n;
 	silent_frames += PERIOD_FRAMES - n;
+	bool voice = __atomic_load_n(&voice_hold, __ATOMIC_ACQUIRE);
+	if (voice) {
+		voice_mix(samples);
+	}
 	/* the guard, on every period, silence too: its filter and its averages go on (hakios.guard.c) */
 	if (silence) {
 		bzero(samples, PERIOD_BYTES);
@@ -1568,7 +1659,7 @@ period_fill_darwin(unsigned period)
 	} else {
 		amp_scale(samples, PERIOD_FRAMES);
 	}
-	if (n != 0 && hakios_audio_recording_fed()) {
+	if (n != 0 && !voice && hakios_audio_recording_fed()) {
 		hakios_audio_record_fed(samples, n);
 	}
 	guard_periods++;
@@ -1617,7 +1708,9 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		/* oosexgang/hakios-xnu-kernel aa962365: retry unsent periods with fresh audio. */
 		pending |= back;
-		for (unsigned p = 0; p < PERIODS && !stopping; p++) {
+		bool paused = __atomic_load_n(&sound_paused, __ATOMIC_ACQUIRE);
+
+		for (unsigned p = 0; p < PERIODS && !stopping && !paused; p++) {
 			uint32_t bit = 1u << p;
 
 			if (!(pending & bit)) {
@@ -1631,9 +1724,9 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 				failed++;
 			}
 		}
-		if (feed_wait_ms != 0 && pending == 0) {
-			assert_wait_timeout((event_t)&returned, THREAD_UNINT, feed_wait_ms, NSEC_PER_MSEC);
-			if (returned != 0 || stopping) {
+		if (paused || (feed_wait_ms != 0 && pending == 0)) {
+			assert_wait_timeout((event_t)&returned, THREAD_UNINT, paused ? 1000 : feed_wait_ms, NSEC_PER_MSEC);
+			if (stopping || (paused ? !__atomic_load_n(&sound_paused, __ATOMIC_ACQUIRE) : returned != 0)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
@@ -1722,8 +1815,14 @@ watch(void)
 	bool on = false, given_up = false, retry_powerdown = false, muted = false;
 	uint64_t last_look = 0, last_monitor = 0, last_stop = 0;
 	uint32_t starts = 0, changes = 0, generation = 0, extra = 0, monitor = 0, monitor_looks = 0;
+	uint32_t pause_s = sound_pause_s, pauses = 0, resumes = 0, run_fails = 0;
+	uint64_t watch_began = now_us(), amps_off_at = 0, paused_at_sound = 0, resume_us_max = 0;
 
 	thread_set_thread_name(current_thread(), "sound-watcher");
+	if (pause_s != 0) {
+		say("sound: sound_pause=%u: pause the DSP after %u additional seconds of silence with the amplifiers off\n",
+		    pause_s, pause_s);
+	}
 	if (sound_idle_ms != 0) {
 		say("sound: watcher waits up to %u ms for sound while amplifiers are off (sound_idle)\n", sound_idle_ms);
 	}
@@ -1733,7 +1832,7 @@ watch(void)
 		uint64_t sounded = __atomic_load_n(&last_sound_us, __ATOMIC_ACQUIRE), now = now_us();
 		bool voice = __atomic_load_n(&voice_hold, __ATOMIC_ACQUIRE);
 		uint32_t extra_now, generation_now;
-		bool muted_now;
+		bool muted_now, was_on = on;
 
 		if (hakios_audio_volume(&extra_now, &muted_now, &generation_now) && generation_now != generation) {
 			generation = generation_now;
@@ -1760,7 +1859,22 @@ watch(void)
 				__atomic_store_n(&hold_allowed, true, __ATOMIC_RELEASE);
 			}
 		}
-		if (!on && !given_up && !muted && (voice || (sounded != 0 &&
+		if (__atomic_load_n(&sound_paused, __ATOMIC_ACQUIRE) && (voice || sounded != paused_at_sound)) {
+			uint32_t run[3] = { 0, 0, 0 };
+			uint64_t asked = now_us();
+
+			if (command("the session, run again (sound_pause)", APR_SVC_ASM, STREAM_PORT, ASM_SESSION_CMD_RUN_V2,
+			    run, sizeof(run), 0, NULL)) {
+				__atomic_store_n(&sound_paused, false, __ATOMIC_RELEASE);
+				thread_wakeup((event_t)&returned);
+				resumes++;
+				now = now_us();
+				resume_us_max = MAX(resume_us_max, now - asked);
+			} else if (++run_fails % 50 == 1) {
+				say("sound: sound_pause: DSP resume failed (%u tries), audio remains queued\n", run_fails);
+			}
+		}
+		if (!on && !given_up && !muted && !__atomic_load_n(&sound_paused, __ATOMIC_ACQUIRE) && (voice || (sounded != 0 &&
 		    (now - MIN(now, sounded) < 100000 || __atomic_load_n(&hold_started_us, __ATOMIC_ACQUIRE) != 0)))) {
 			say_when("Darwin plays: the amplifiers are started");
 			starts++;
@@ -1812,13 +1926,40 @@ watch(void)
 		if (retry_powerdown && now - last_stop >= 200000) {
 			last_stop = now;
 			retry_powerdown = !amp_stop();
+			if (!retry_powerdown) {
+				amps_off_at = now_us();
+			}
+		}
+		if (was_on && !on) {
+			amps_off_at = now_us();
+		}
+		if (pause_s != 0 && !on && !voice && !retry_powerdown && !stopping &&
+		    !__atomic_load_n(&sound_paused, __ATOMIC_ACQUIRE)) {
+			uint64_t quiet_from = (sounded != 0 ? sounded : watch_began) + (uint64_t)amp_hold_ms * 1000;
+
+			quiet_from = MAX(quiet_from, amps_off_at);
+			if (now >= quiet_from && now - quiet_from >= (uint64_t)pause_s * 1000000 &&
+			    sounded == __atomic_load_n(&last_sound_us, __ATOMIC_ACQUIRE) &&
+			    !__atomic_load_n(&voice_hold, __ATOMIC_ACQUIRE)) {
+				paused_at_sound = sounded;
+				if (command("the session, paused (sound_pause)", APR_SVC_ASM, STREAM_PORT, ASM_SESSION_CMD_PAUSE,
+				    NULL, 0, 0, NULL)) {
+					__atomic_store_n(&sound_paused, true, __ATOMIC_RELEASE);
+					thread_wakeup((event_t)&returned);
+					pauses++;
+				} else {
+					say("sound: sound_pause: DSP pause failed, disabling idle pause for this run\n");
+					pause_s = 0;
+				}
+			}
 		}
 		if (sound_idle_ms != 0 && !on && !retry_powerdown && !stopping) {
 			/* Arm before checking for new sound, paired with the sink's barrier. */
 			assert_wait_timeout((event_t)&last_sound_us, THREAD_UNINT, sound_idle_ms, NSEC_PER_MSEC);
 			__atomic_store_n(&watcher_napping, true, __ATOMIC_RELAXED);
 			OSMemoryBarrier();
-			if (last_sound_us != sounded || voice != __atomic_load_n(&voice_hold, __ATOMIC_ACQUIRE) || stopping) {
+			if (__atomic_load_n(&last_sound_us, __ATOMIC_ACQUIRE) != sounded ||
+			    voice != __atomic_load_n(&voice_hold, __ATOMIC_ACQUIRE) || stopping) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
@@ -1831,6 +1972,11 @@ watch(void)
 	guard_off(true);
 	say("sound: the watcher stops; the amplifiers were started %u times, Darwin set the volume %u times%s\n", starts, changes,
 	    given_up ? ", and the amplifiers were then given up on" : "");
+	if (pauses != 0 || run_fails != 0) {
+		say("sound: sound_pause: %u pauses, %u resumes (longest %llu us), %u refused resumes, %llu silence frames dropped%s\n",
+		    pauses, resumes, resume_us_max, run_fails, __atomic_load_n(&paused_silence, __ATOMIC_RELAXED),
+		    __atomic_load_n(&sound_paused, __ATOMIC_ACQUIRE) ? ", paused at shutdown" : "");
+	}
 	watcher_runs = false;
 }
 
@@ -1845,7 +1991,7 @@ take_down(void)
 	if (sound_idle_ms != 0) {
 		thread_wakeup((event_t)&last_sound_us);
 	}
-	if (feed_wait_ms != 0) {
+	if (feed_wait_ms != 0 || sound_pause_s != 0) {
 		thread_wakeup((event_t)&returned);
 	}
 	/* oosexgang/hakios-xnu-kernel 4c322e85: synchronize with setup before joining its workers. */
@@ -2036,6 +2182,11 @@ sound_reserve(void)
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		voice_mailbox = 0;
 	}
+	if (voice_mailbox != 0 && kmem_alloc_contig(kernel_map, &voice_work, VOICE_WORK_BYTES,
+	    PAGE_MASK, (ppnum_t)((1ull << (32 - PAGE_SHIFT)) - 1), 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		voice_work = 0;
+	}
 	/*
 	 * And the pin controller's megabyte of addresses, at the start rather than where pins_on() first needs it: ml_io_map()
 	 * takes from a submap that was once full by then (osfmk/arm/io_map.c, IO_MAP_SIZE), and the kernel stopped right
@@ -2075,11 +2226,22 @@ hakios_sound_dsp_up(void)
 	}
 	/* oosexgang/hakios-xnu-kernel aa962365: bound the parsed attenuation before using it. */
 	below = MIN(below, 960u);
-	PE_parse_boot_argn("sound_pause", &pause_ms, sizeof(pause_ms));
+	/* Only Munch playback uses seconds. Other modes and boards keep the diagnostic wait in milliseconds. */
+	if (level == 4 && board == &board_munch) {
+		if (PE_parse_boot_argn("sound_pause", &sound_pause_s, sizeof(sound_pause_s)) && sound_pause_s == 0) {
+			pause_ms = 0;        /* Preserve the existing fast startup override. */
+		}
+		sound_pause_s = MIN(sound_pause_s, 600u);
+		PE_parse_boot_argn("sound_step_pause_ms", &pause_ms, sizeof(pause_ms));
+	} else {
+		PE_parse_boot_argn("sound_pause", &pause_ms, sizeof(pause_ms));
+	}
 	PE_parse_boot_argn("sound_guard_as", &guard_as, sizeof(guard_as));
 	PE_parse_boot_argn("sound_gain", &gain, sizeof(gain));
 	if (level == 4) {
 		PE_parse_boot_argn("amp_hold_ms", &amp_hold_ms, sizeof(amp_hold_ms));
+		/* xiongnemo/hakios-alioth b0b440c: hold the first sound while the amplifiers start. */
+		amp_lead_ms = board == &board_munch ? 40 : 0;
 		PE_parse_boot_argn("amp_lead_ms", &amp_lead_ms, sizeof(amp_lead_ms));
 		PE_parse_boot_argn("amp_look_ms", &amp_look_ms, sizeof(amp_look_ms));
 		amp_hold_ms = MIN(MAX(amp_hold_ms, 1000u), 600000u);

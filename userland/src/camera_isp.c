@@ -1,5 +1,6 @@
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/camera_isp.c), MIT.
+ * Tone and saturation from xiongnemo/hakios-alioth (35bd9fa).
  * Copyright (c) 2025-2026 the HakiOS authors
  *
  * The cameras' frames made into pictures by the processor (see camera_isp.h): one pixel per 2x2
@@ -35,6 +36,36 @@ isp_init(struct isp *isp)
 
 		v = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055;
 		isp->gamma[i] = (uint8_t)(v * 255 + 0.5);
+	}
+}
+
+/*
+ * (2026-11-29, WEEK-1121 N48) The owner: "our camera's picture looks greyish". sRGB's curve alone keeps a black
+ * object (~4 % of the light) at ~50 of 255 -- the preview of run 144852: the darkest 1 % of a scene with black
+ * headphones at 44, saturation 0.13 on average; phones' own processing puts a contrast S-curve on top (blacks near
+ * black, highlights brighter) and more saturation. tone: a logistic S-curve around sRGB's middle grey (0.46, 18 %),
+ * scaled to keep 0 and 1, blended in by tone/100 (at 100 the 44 above goes to ~18, middle grey stays, 0.8 -> 0.95).
+ * sat: a saturation matrix about Rec. 709's luma, applied after the colour matrix (pipe_init).
+ */
+void
+isp_set_look(struct isp *isp, unsigned tone, unsigned sat)
+{
+	const double k = 8, mid = 0.46;
+	double t = (tone > 100 ? 100 : tone) / 100.0;
+	double f0 = 1 / (1 + exp(k * mid)), f1 = 1 / (1 + exp(-k * (1 - mid)));
+
+	isp->sat = sat == 0 || sat > 300 ? 1 : sat / 100.0f;
+	if (t <= 0) {
+		return;
+	}
+	for (int i = 0; i < 4096; i++) {
+		double v = i >= LUT_WHITE ? 1 : (double)i / LUT_WHITE;
+
+		v = v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055;
+		double s = (1 / (1 + exp(-k * (v - mid))) - f0) / (f1 - f0);
+
+		v += t * (s - v);
+		isp->gamma[i] = (uint8_t)(v < 0 ? 0 : v > 1 ? 255 : v * 255 + 0.5);
 	}
 }
 
@@ -406,6 +437,24 @@ pipe_init(const struct isp *isp, struct pipe *p)
 			p->m[c][j] = isp->ccm[c][j] * isp->wb[j] * isp->digital * (LUT_WHITE / (float)WHITE);
 			p->identity = p->identity && (c == j ? isp->ccm[c][j] == 1 : isp->ccm[c][j] == 0);
 		}
+	}
+	/* (cam_sat, N48: out = S * m, S = (1 - s) * every row Rec. 709's luma + s * identity) */
+	if (isp->sat > 0 && isp->sat != 1) {
+		static const float luma[3] = { 0.2126f, 0.7152f, 0.0722f };
+		float m[3][3], s = isp->sat;
+
+		memcpy(m, p->m, sizeof(m));
+		for (int c = 0; c < 3; c++) {
+			for (int j = 0; j < 3; j++) {
+				float v = 0;
+
+				for (int k = 0; k < 3; k++) {
+					v += ((1 - s) * luma[k] + (c == k ? s : 0)) * m[k][j];
+				}
+				p->m[c][j] = v;
+			}
+		}
+		p->identity = false;
 	}
 }
 

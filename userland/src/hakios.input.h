@@ -1,3 +1,4 @@
+/* USB HID protocol from xiongnemo/hakios-alioth d16cafe and 97e8827. */
 /*
  * /dev/hakios-touch: touch samples on their way from whoever produces them to the
  * program that turns them into HID events for the window server.
@@ -22,6 +23,15 @@
 #define HAKIOS_TOUCH_UP        3       /* it has lifted (x, y: where it was last) */
 #define HAKIOS_BUTTON_DOWN     4       /* a hardware button; `finger` says which (HAKIOS_BUTTON_*), x and y are 0 */
 #define HAKIOS_BUTTON_UP       5
+
+/* Wired HID records posted on the input queue. Writes are LED output only. */
+#define HAKIOS_USB_INPUT_MASK   0xff000000u
+#define HAKIOS_USB_KEY          0x11000000u
+#define HAKIOS_USB_POINTER      0x12000000u
+#define HAKIOS_USB_SCROLL       0x13000000u
+#define HAKIOS_USB_PRESENCE     0x14000000u
+#define HAKIOS_OUTPUT           6
+#define HAKIOS_OUTPUT_USB_LEDS  0x15000000u
 
 #define HAKIOS_BUTTON_LOCK     1       /* the side button */
 #define HAKIOS_BUTTON_VOLUME_UP 2

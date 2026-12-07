@@ -1,7 +1,8 @@
 /*
  * Licensed under the Apple Public Source License 2.0, see LICENSE.APSL.
  * dekefake/hackios-op8pro befec8d and 37f3812: 3GPP SMS over WMS and the
- * documented imagent send callback. The imagent bridge uses the iOS 16.5 ABI.
+ * documented imagent send callback. JopangJovan/hackios-xnu-kernel-umi
+ * informed the WMS subscription and reception lease. The imagent bridge uses the iOS 16.5 ABI.
  */
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
@@ -161,7 +162,7 @@ unpack7(const uint8_t *p, size_t bytes, size_t bit, size_t septets)
 @end
 
 static NSString *
-assemble_sms(NSString *sender, unsigned ref, unsigned total, unsigned part, NSString *text)
+assemble_sms(NSString *sender, unsigned ref, unsigned total, unsigned part, NSString *text, bool *buffered)
 {
 	static NSMutableDictionary<NSArray *, SMSParts *> *pending;
 	NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
@@ -196,6 +197,7 @@ assemble_sms(NSString *sender, unsigned ref, unsigned total, unsigned part, NSSt
 	}
 	batch.pieces[part - 1] = text;
 	if ([batch.pieces containsObject:NSNull.null]) {
+		*buffered = true;
 		return nil;
 	}
 	[pending removeObjectForKey:key];
@@ -203,7 +205,7 @@ assemble_sms(NSString *sender, unsigned ref, unsigned total, unsigned part, NSSt
 }
 
 static NSString *
-decode_sms(const struct hakios_sms_pdu *pdu, NSString **sender)
+decode_sms(const struct hakios_sms_pdu *pdu, NSString **sender, bool *buffered)
 {
 	const uint8_t *p = pdu->bytes;
 	size_t length = pdu->length;
@@ -276,7 +278,7 @@ decode_sms(const struct hakios_sms_pdu *pdu, NSString **sender)
 		text = (bytes - header) % 2 == 0 ? [[NSString alloc] initWithBytes:p + header length:bytes - header
 		    encoding:NSUTF16BigEndianStringEncoding] : nil;
 	}
-	return assemble_sms(*sender, ref, total, part, text);
+	return assemble_sms(*sender, ref, total, part, text, buffered);
 }
 
 static __weak id sms_session;
@@ -374,7 +376,7 @@ session_active(id self, SEL sel)
 	original_active(self, sel);
 }
 
-static void
+static bool
 receive_sms(id session, const struct hakios_sms_pdu *pdu)
 {
 	SEL receive = sel_registerName("smsMessageReceived:msgID:");
@@ -382,18 +384,21 @@ receive_sms(id session, const struct hakios_sms_pdu *pdu)
 	Class phone_class = NSClassFromString(@"CTPhoneNumber");
 	id context = subscription();
 	NSString *sender = nil;
-	NSString *text = decode_sms(pdu, &sender);
-	id message = [NSClassFromString(@"CTMessage") new];
-
-	if (text.length == 0 || context == nil || ![phone_class respondsToSelector:phone] || ![session respondsToSelector:receive]) {
-		return;
+	if (context == nil || ![phone_class respondsToSelector:phone] || ![session respondsToSelector:receive]) {
+		return false;
 	}
+	bool buffered = false;
+	NSString *text = decode_sms(pdu, &sender, &buffered);
+	if (text.length == 0) {
+		return buffered;
+	}
+	id message = [NSClassFromString(@"CTMessage") new];
 	id address = ((id (*)(id, SEL, id, id))objc_msgSend)(phone_class, phone, sender, nil);
 	SEL set_sender = sel_registerName("setSender:"), set_type = sel_registerName("setMessageType:");
 	SEL set_id = sel_registerName("setMessageId:"), add = sel_registerName("addText:");
 	if (address == nil || ![message respondsToSelector:set_sender] || ![message respondsToSelector:set_type] ||
 	    ![message respondsToSelector:set_id] || ![message respondsToSelector:add]) {
-		return;
+		return false;
 	}
 	incoming_id = (arc4random() & 0x3fffffffu) | 0x40000000u;
 	((void (*)(id, SEL, id))objc_msgSend)(message, set_sender, address);
@@ -404,6 +409,7 @@ receive_sms(id session, const struct hakios_sms_pdu *pdu)
 	((void (*)(id, SEL, id, long long))objc_msgSend)(session, receive, context, incoming_id);
 	incoming_message = nil;
 	incoming_id = 0;
+	return true;
 }
 
 static void
@@ -446,7 +452,9 @@ init_sms(void)
 	    sysctlbyname("kern.bootargs", args, &length, NULL, 0) != 0) {
 		return;
 	}
-	if (boot_arg_number(args, "munch_modem_sms=") != 1) {
+	if (boot_arg_number(args, "munch_modem=") < 7 || boot_arg_number(args, "munch_modem_sim=") != 1 ||
+	    boot_arg_number(args, "munch_modem_data=") != 1 || boot_arg_number(args, "munch_modem_sms=") != 1 ||
+	    !gnss_ram_var(args)) {
 		return;
 	}
 	sms_send_queue = dispatch_queue_create("com.hakios.sms.send", DISPATCH_QUEUE_SERIAL);
@@ -460,15 +468,20 @@ init_sms(void)
 		if (session == nil || original_incoming == NULL) {
 			return;
 		}
-		for (unsigned i = 0; i < 8; i++) {
-			struct hakios_sms_pdu pdu;
-			size_t size = sizeof(pdu);
-			if (sysctlbyname("kern.hakios.munch_sms_fetch", &pdu, &size, NULL, 0) != 0 || size != sizeof(pdu)) {
-				break;
+		static struct hakios_sms_disposition disposition;
+		struct hakios_sms_delivery delivery = {0};
+		size_t size = sizeof(delivery);
+
+		if (sysctlbyname("kern.hakios.munch_sms_fetch", &delivery, &size, NULL, 0) == 0 && size == sizeof(delivery)) {
+			if (disposition.cookie != delivery.cookie) {
+				bool delivered = receive_sms(session, &delivery.pdu);
+				fprintf(stderr, "munch-sms: PDU bytes %u, accepted by Messages bridge %u\n", delivery.pdu.length, delivered);
+				disposition.cookie = delivery.cookie;
+				disposition.result = delivered ? HAKIOS_SMS_DELIVERED : HAKIOS_SMS_REJECTED;
 			}
-			receive_sms(session, &pdu);
-			memset_s(&pdu, sizeof(pdu), 0, sizeof(pdu));
+			(void)sysctlbyname("kern.hakios.munch_sms_disposition", NULL, NULL, &disposition, sizeof(disposition));
 		}
+		memset_s(&delivery, sizeof(delivery), 0, sizeof(delivery));
 	});
 	dispatch_activate(poll);
 }

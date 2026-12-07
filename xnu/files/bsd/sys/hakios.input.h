@@ -1,6 +1,8 @@
+/* USB HID protocol from xiongnemo/hakios-alioth d16cafe and 97e8827. */
 /*
  * /dev/hakios-touch: touch samples on their way from whoever produces them to the
  * program that turns them into HID events for the window server.
+ * Battery fault diagnostics interface from xiongnemo/hakios-alioth e420646.
  *
  * Darwin expects touches from Apple's multitouch driver through IOHIDFamily; neither exists
  * here. Instead a producer -- a kernel driver for a real touch controller or for an emulated
@@ -23,6 +25,15 @@
 #define HAKIOS_BUTTON_DOWN     4       /* a hardware button; `finger` says which (HAKIOS_BUTTON_*), x and y are 0 */
 #define HAKIOS_BUTTON_UP       5
 
+/* Wired HID records posted on the input queue. Writes are LED output only. */
+#define HAKIOS_USB_INPUT_MASK   0xff000000u
+#define HAKIOS_USB_KEY          0x11000000u
+#define HAKIOS_USB_POINTER      0x12000000u
+#define HAKIOS_USB_SCROLL       0x13000000u
+#define HAKIOS_USB_PRESENCE     0x14000000u
+#define HAKIOS_OUTPUT           6
+#define HAKIOS_OUTPUT_USB_LEDS  0x15000000u
+
 #define HAKIOS_BUTTON_LOCK     1       /* the side button */
 #define HAKIOS_BUTTON_VOLUME_UP 2
 #define HAKIOS_BUTTON_VOLUME_DOWN 3
@@ -38,11 +49,14 @@ struct hakios_touch {
 #ifdef KERNEL
 /* For drivers; not from interrupt context. */
 void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
+extern bool hakios_gov_napping;       /* event woken by hardware input */
 uint64_t hakios_input_last_activity(void); /* last driver-reported press or move in mach_absolute_time() units */
 /* an SM8250 phone's charger, read from its PMIC (drivers/input/hakios.buttons.c): USB input status, port kind, charger state */
 bool hakios_munch_charger(uint8_t *input_status, uint8_t *port_kind, uint8_t *charger_state);
 uint64_t hakios_input_activity(void);  /* most recent hardware touch or button, in absolute time */
+void hakios_usbhid_set_leds(uint32_t leds);
 void hakios_input_init(void);
+extern bool hakios_gpu_gov_napping;   /* event woken by hardware input or a GPU submission */
 void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 bool hakios_hw_is(const char *name);   /* hw= from xnuloader names this device; none: redwood (an older loader) */
 void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
@@ -55,6 +69,8 @@ int hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, u
 const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 void hakios_battery_init(void);        /* boot-arg battery=1: Qualcomm UEFI charger state shared by xnuloader */
 int hakios_battery_temperature(void);  /* the battery's temperature in C, -273 while it is not known */
+/* Last reported battery values for diagnostics (mV, mA, C, charger state, percent). */
+void hakios_battery_now(int *mv, int *ma, int *celsius, int *action, int *soc);
 /* one transfer at a time through the PMIC arbiter for this system (drivers/input/hakios.buttons.c) */
 void hakios_spmi_lock(void);
 void hakios_spmi_unlock(void);

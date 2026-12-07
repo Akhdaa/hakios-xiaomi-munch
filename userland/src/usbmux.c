@@ -1,6 +1,9 @@
 /*
  * Ported from xiongnemo/hakios-alioth for POCO F4 (munch).
- * usbmux: the phone's side of Apple's usbmux, over the kernel's iPhone-shaped USB port (boot-arg usb=3,
+ * Clear-plist diagnostics and Trust retry from xiongnemo/hakios-alioth 0cf0d44, 51da0a1, 51381d3.
+ * AMDS wire and readiness handling adapted from printlndarling/hakios-thyme 464ea40.
+ * usb_trust_retry=N  1 enables timestamps, redacted clear plists and bounded Pair retry on RAM boots (default 0).
+ * usbmux: the phone's side of Apple's usbmux, over the kernel's iPhone-shaped USB port (usb=3 or usb_gadget=3,
  * /dev/hakios-usb: bsd/dev/hakios.usb.c, the descriptors in hakios.dwc3.c). The computer's usbmuxd --
  * Apple Mobile Device Service on Windows, usbmuxd on Linux and macOS -- finds an iPhone there and opens
  * TCP-like connections through it to the phone's ports: lockdownd's 62078 first, the services lockdownd
@@ -27,9 +30,11 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <notify.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,8 +43,11 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
-#include "usb_identity.h"
+#include <time.h>
 #include <unistd.h>
+#include "gnss_bootargs.h"
+#include "usb_identity.h"
+#include "usb_plist.h"
 
 struct hakios_usb_iphone {
 	char serial[48];
@@ -55,6 +63,7 @@ struct hakios_usb_note {
 	char text[160];
 };
 #define HAKIOS_USB_NOTE         _IOW('u', 5, struct hakios_usb_note)
+#define HAKIOS_USB_REATTACH     _IO('u', 6)
 
 static int port = -1;
 static uint32_t generation;             /* the port's session these packets are of */
@@ -68,6 +77,7 @@ host_here(int here)
 	}
 }
 
+#define LOCKDOWN_PORT   62078
 #define RX_BUFFER_BYTES (256 * 1024)
 #define PACKET_MAX      4096                    /* the kernel's DWC3_PACKET_MAX: one USB transfer */
 #define HEADER_V1       8
@@ -88,6 +98,7 @@ struct conn {
 	uint8_t *out;                   /* TO_SOCKET bytes: from the computer, for the socket */
 	uint32_t out_used;
 	uint32_t window_said;           /* the room we last told the computer of */
+	struct usb_plist_stream from_host, to_host;
 };
 
 static int v2;                          /* the 16-byte header (from the setup packet on) */
@@ -96,6 +107,11 @@ static struct conn conns[CONNS];
 static unsigned verbose = 1;
 static unsigned long packets_in, packets_out;
 static unsigned session_packets_in;     /* (the first few of each session shown) */
+static bool trust_retry;
+static bool amds;
+static bool amds_lockdown_refused;
+static bool amds_lockdown_reattached;
+static struct usb_pair_retry pair_retry;
 
 static void tell(int to_kernel, const char *format, va_list list) __printflike(2, 0);
 
@@ -104,10 +120,20 @@ static void
 tell(int to_kernel, const char *format, va_list list)
 {
 	struct hakios_usb_note note = { 0 };
+	size_t prefix = 0;
 	va_list again;
 
+	if (trust_retry) {
+		struct timeval now;
+		struct tm local;
+
+		if (gettimeofday(&now, NULL) == 0 && localtime_r(&now.tv_sec, &local)) {
+			prefix = (size_t)snprintf(note.text, sizeof(note.text), "%02d:%02d:%02d.%03d ",
+			    local.tm_hour, local.tm_min, local.tm_sec, (int)(now.tv_usec / 1000));
+		}
+	}
 	va_copy(again, list);
-	vsnprintf(note.text, sizeof(note.text), format, again);
+	vsnprintf(note.text + prefix, sizeof(note.text) - prefix, format, again);
 	va_end(again);
 	if (!to_kernel || port < 0 || ioctl(port, HAKIOS_USB_NOTE, &note) != 0) {
 		fprintf(stderr, "usbmux: %s\n", note.text);
@@ -139,6 +165,68 @@ chat(const char *format, ...)
 	va_start(list, format);
 	tell(0, format, list);
 	va_end(list);
+}
+
+struct usb_plist_direction {
+	uint16_t port;
+	bool to_host;
+};
+
+static void
+plist_seen(const char *description, enum usb_pair_reply reply, void *context)
+{
+	const struct usb_plist_direction *direction = context;
+
+	say("plist on %u %s the computer: %s", direction->port, direction->to_host ? "to" : "from", description);
+	if (direction->port != LOCKDOWN_PORT || !direction->to_host || reply == USB_PAIR_NONE) {
+		return;
+	}
+	struct timespec now;
+	bool pending = pair_retry.next != 0;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+		return;
+	}
+	usb_pair_observe(&pair_retry, reply, (uint64_t)now.tv_sec);
+	if (pending && !pair_retry.next) {
+		say("lockdown: Pair %s", reply == USB_PAIR_PROMPT ? "brought up the Trust dialog" :
+		    reply == USB_PAIR_SUCCESS ? "was accepted" : "ended with another error");
+	}
+}
+
+static void
+peek_plist(struct conn *c, const uint8_t *data, size_t length, bool to_host)
+{
+	struct usb_plist_direction direction = { .port = c->port, .to_host = to_host };
+
+	if (trust_retry && c->port != 2323) {
+		usb_plist_feed(to_host ? &c->to_host : &c->from_host, data, length, plist_seen, &direction);
+	}
+}
+
+/* Ask the host to retry. The system lockdownd still decides when to show Trust and accepts the user's response. */
+static void
+pair_nudge(void)
+{
+	struct timespec now;
+
+	if (!pair_retry.next || clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+		return;
+	}
+	switch (usb_pair_check(&pair_retry, (uint64_t)now.tv_sec)) {
+	case USB_PAIR_NOTIFY:
+		if (notify_post("com.apple.mobile.lockdown.request_pair") == NOTIFY_STATUS_OK) {
+			say("lockdown: request_pair posted after PasswordProtected");
+		} else {
+			say("lockdown: request_pair could not be posted");
+		}
+		break;
+	case USB_PAIR_EXPIRED:
+		say("lockdown: Pair retry window expired");
+		break;
+	case USB_PAIR_NOT_DUE:
+		break;
+	}
 }
 
 static uint32_t
@@ -234,6 +322,8 @@ conn_close(struct conn *c, int send_rst, const char *why)
 	close(c->fd);
 	c->fd = -1;
 	free(c->out);
+	usb_plist_reset(&c->from_host);
+	usb_plist_reset(&c->to_host);
 	c->out = NULL;
 	c->out_used = 0;
 }
@@ -241,6 +331,7 @@ conn_close(struct conn *c, int send_rst, const char *why)
 static void
 close_all(const char *why)
 {
+	pair_retry = (struct usb_pair_retry){ 0 };
 	for (int i = 0; i < CONNS; i++) {
 		conn_close(&conns[i], 0, why);
 	}
@@ -295,6 +386,9 @@ tcp_open(const struct tcphdr *th)
 		errno = failed;
 	}
 	if (fd < 0) {
+		if (amds && our_port == LOCKDOWN_PORT && slot != NULL && errno == ECONNREFUSED) {
+			amds_lockdown_refused = true;
+		}
 		say("connection %u -> %u refused (%s)", host_port, our_port, slot == NULL ? "too many" : strerror(errno));
 		(void)send_tcp(NULL, host_port, our_port, 0, ntohl(th->th_seq) + 1, TH_RST, NULL, 0);
 		return;
@@ -315,7 +409,8 @@ tcp_open(const struct tcphdr *th)
 		conn_close(slot, 1, "no memory");
 		return;
 	}
-	if (our_port == 62078) {
+	if (our_port == LOCKDOWN_PORT) {
+		amds_lockdown_refused = false;
 		host_here(1);   /* (said again: lockdownd may have begun to listen for it after the first time) */
 	}
 	(void)send_tcp(slot, host_port, our_port, slot->seq, slot->host_next, TH_SYN | TH_ACK, NULL, 0);
@@ -377,7 +472,8 @@ tcp_input(const uint8_t *p, size_t len)
 		(void)send_tcp(NULL, host_port, our_port, 0, ntohl(th->th_seq), TH_RST, NULL, 0);
 		return;
 	}
-	if (th->th_flags != TH_ACK) {
+	/* Windows may push host data. AMDS still requires bare ACK on device data. */
+	if (th->th_flags != TH_ACK && !(amds && th->th_flags == (TH_ACK | TH_PUSH) && len > off)) {
 		conn_close(c, 1, "flags not understood");
 		return;
 	}
@@ -390,6 +486,7 @@ tcp_input(const uint8_t *p, size_t len)
 			conn_close(c, 1, "more than the window");
 			return;
 		}
+		peek_plist(c, p + off, n, false);
 		memcpy(c->out + c->out_used, p + off, n);
 		c->out_used += (uint32_t)n;
 		c->host_next += (uint32_t)n;
@@ -479,6 +576,48 @@ port_input(uint8_t *buf, size_t *used)
 	*used -= at;
 }
 
+/* A host that tried before launchd's listener was ready needs one new enumeration. */
+static void
+amds_check_lockdown(void)
+{
+	static time_t next_probe;
+	struct timespec now;
+
+	if (!amds_lockdown_refused || amds_lockdown_reattached ||
+	    clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < next_probe) {
+		return;
+	}
+	next_probe = now.tv_sec + 1;
+
+	struct sockaddr_in to = {
+		.sin_len = sizeof(to), .sin_family = AF_INET, .sin_port = htons(LOCKDOWN_PORT),
+		.sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+	};
+	int socket_fd = socket(AF_INET, SOCK_STREAM, 0);
+
+	if (socket_fd < 0) {
+		return;
+	}
+	bool listening = false;
+	if (fcntl(socket_fd, F_SETFL, O_NONBLOCK) == 0) {
+		if (connect(socket_fd, (struct sockaddr *)&to, sizeof(to)) == 0) {
+			listening = true;
+		} else if (errno == EINPROGRESS) {
+			struct pollfd event = { .fd = socket_fd, .events = POLLOUT };
+			int error = 0;
+			socklen_t size = sizeof(error);
+
+			listening = poll(&event, 1, 50) > 0 && (event.revents & POLLOUT) &&
+			    getsockopt(socket_fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0;
+		}
+	}
+	close(socket_fd);
+	if (listening && ioctl(port, HAKIOS_USB_REATTACH) == 0) {
+		amds_lockdown_reattached = true;
+		say("AMDS: requested reattach after lockdownd started listening");
+	}
+}
+
 /* Run before launchd binds the IPv4 lockdown socket on an otherwise bare RAM boot. */
 static int
 prepare_loopback(void)
@@ -536,6 +675,14 @@ main(int argc, char **argv)
 		perror("usbmux: exec lockdownd");
 		return 1;
 	}
+	char args[2048] = "";
+	size_t args_size = sizeof(args);
+	int amds_active = 0;
+	size_t amds_size = sizeof(amds_active);
+	amds = sysctlbyname("kern.hakios.usb_amds", &amds_active, &amds_size, NULL, 0) == 0 &&
+	    amds_size == sizeof(amds_active) && amds_active == 1;
+	trust_retry = sysctlbyname("kern.bootargs", args, &args_size, NULL, 0) == 0 &&
+	    boot_arg_number(args, "usb_trust_retry=") == 1 && gnss_ram_var(args);
 	signal(SIGPIPE, SIG_IGN);
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	for (int i = 0; i < CONNS; i++) {
@@ -611,6 +758,7 @@ main(int argc, char **argv)
 			generation = now;
 			used = 0;
 			close_all("the port's session is over");
+			amds_lockdown_refused = false;
 			v2 = 0;
 			tx_seq = rx_seq = 0;
 			session_packets_in = 0;
@@ -666,9 +814,12 @@ main(int argc, char **argv)
 						conn_close(c, 0, "the port failed");
 						continue;
 					}
+					peek_plist(c, data, (size_t)r, true);
 					c->seq += (uint32_t)r;
 				}
 			}
 		}
+		pair_nudge();
+		amds_check_lockdown();
 	}
 }

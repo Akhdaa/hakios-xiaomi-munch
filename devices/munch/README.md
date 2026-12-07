@@ -29,8 +29,8 @@ Status as of 30 November 2026. "Works" means seen working on the phone, not only
 | Flashlight | works | Control Center switches the PM8150L torch on and off and adjusts its level (`munch_torch=3`). The switching sequence, the hardware safety timer off included, is hakios-alioth's; no software time limit (`torch_max_s` sets one). A fault, 45 °C at the battery or the PMIC's temperature alarm puts it out |
 | Thermal | partial | 25 sensors read; the prime core and the GPU are slowed when hot; the stop at 105 degrees has not been seen |
 | Microphone | works | WCD938x ADC1 over SoundWire into decimator 0 (`mic=4`): Voice Memos records |
-| Cellular | partial | the Snapdragon X55 on PCIe 2 (link gen 3 x2) boots to its mission mode in RAM tests (19 November): the boot loader over BHI (the OnePlus 8 Pro port's fix: MSI on, a cacheable SMMU buffer), the other 11 images over Sahara, then QRTR with its 46 services, DMS online, NAS answering, and its carrier configurations over TFTP. It restarted itself about a minute after its mission, before it registered: no signal, SIM, Cellular pane or data yet. The phone's own EFS is not used; a zeroed image stands in for it, and how the modem behaves with it is still to be tested. Enter the loader from Android (`adb reboot bootloader`): after a forced restart its link does not come up. The MHI host and Sahara are those of [hackios-op8pro](https://github.com/dekefake/hackios-op8pro) |
-| Bluetooth | works | QCA6390 on QUP0 SE6, on by default (`munch_bt=4`, bluetoothd and BlueTool in the standard image). Earbuds and speakers pair and connect from Settings and play A2DP (AAC-LC, 460800 baud). Other devices see the phone as "iPhone". The kit takes iOS's audio plug-in from the user's own IPSW (`munch_bt_audio=1`). CoreBluetooth discovery is still open |
+| Cellular | partial | The X55 enters mission mode over PCIe 2, and both SIMs registered on LTE in the supplied RAM boot evidence. SpringBoard showed signal and operator. The dual-subscription provider, stock Cellular pane, Control Center status, and alternate line 2 signal query still need a RAM boot check. The MHI host and Sahara are from [hackios-op8pro](https://github.com/dekefake/hackios-op8pro). |
+| Bluetooth | works | QCA6390 on QUP0 SE6, on by default (`munch_bt=4`, bluetoothd and BlueTool in the standard image). Earbuds and speakers pair and connect from Settings and play A2DP (AAC-LC, 460800 baud). The kit takes iOS's audio plug-in from the user's own IPSW (`munch_bt_audio=1`). CoreBluetooth discovery is still open |
 | Deep sleep | not yet | idle cores wait in WFI; no power collapse, no system suspend |
 | Passcode, Apple ID, Face ID | not yet | there is no Secure Enclave |
 | Persistent data | by design not | everything lives in RAM; a reboot loses it |
@@ -68,6 +68,24 @@ XL_SECS=1800 ./xl run                  # the kernel's arguments come from the .c
 `tools/mk-winboot.sh` makes a folder with `boot-ios.bat` for starting it from Windows without WSL.
 The general guide is `docs/getting-started/`; every kernel argument is in `docs/boot-args.md`.
 
+### Cellular in RAM
+
+Use the Munch kernel configuration and build the iOS 16.5 RAM image from
+source with `HAKIOS_DEVICE=munch SYSTEM=1 TELEPHONY=1`. Add the selected
+arguments once to the working RAM boot line.
+
+| Profile | Arguments | Extra image options |
+| --- | --- | --- |
+| SIM and signal | `munch_modem=7 munch_modem_sim=1 baseband=1` | |
+| SIM and data | `munch_modem=7 munch_modem_sim=1 baseband=1 munch_modem_data=1` | `MUNCH_DATA=1` |
+| SIM, data, SMS and calls | `munch_modem=7 munch_modem_sim=1 baseband=1 munch_modem_data=1 munch_modem_sms=1 munch_modem_voice=1 munch_modem_voice_audio=1 adsp=1 sound=4 mic=4` | `MUNCH_DATA=1 MUNCH_SMS=1 MUNCH_VOICE=1` |
+
+`baseband=1` is the separate loader option that exposes cellular
+capability to iOS. The SIM profile uses the stock Settings > Cellular pane.
+With the data profile, `munch_cell_page=1` selects the HakiOS page for that
+RAM session. Keep `/private/var` in RAM and use the local iOS 16.5
+extraction and audio inputs required by the existing SMS and call builds.
+
 ### CPU composition at 120 Hz
 
 Put `fb_back=1 panel_hz=120 fb_hz=120 fb_direct=1` early in the payload command line, before longer app and driver
@@ -76,10 +94,12 @@ the panel's TE. Direct scan-out still uses CoreAnimation's surfaces. If no suita
 logs the fallback to the boot framebuffer. The default `fb_back=0` keeps the existing display path at either rate.
 
 Third-party app notification authorization is denied without a prompt by default.
-Pass `notify_ask=1` to restore the prompt. Pass `at_home=1` to route AssistiveTouch's
-Home through the existing Home button input when its native HID device is unavailable.
-Pass `wifi_off_wait=N` to cap the PCIe Wi-Fi firmware's shutdown reply wait at N
-milliseconds (up to 10,000). Omitting it or passing `0` keeps the normal timeout.
+Pass `notify_ask=1` to restore the prompt. AssistiveTouch's Home uses the existing Home
+button input when its native HID device is unavailable. Pass `at_home=0` to disable the fallback.
+
+With `wifi=1`, Wi-Fi uses HE on access points that support it. Pass `wifi_he=0` to use legacy
+association. The PCIe WLAN-off request waits up to 300 ms for a firmware reply. Use
+`wifi_off_wait=N` for a different wait of up to 10,000 ms, or `wifi_off_wait=0` for the full timeout.
 
 ## Idle wakeups
 
@@ -231,3 +251,34 @@ Every phone driver of the common repository is left out to begin with: their add
 for. Put one back in `configs/munch.config` when it has been made to work here, and say so in `device.conf`.
 
 Check with `tools/hakios-device.py check munch`.
+
+### USB host and external disks
+
+The RAM-boot USB host port follows xiongnemo/hakios-alioth 086d6e3, 4a893b6,
+4d09acb, ff55025 and bdcb463. The host and exFAT paths build for munch. Phone validation is pending.
+
+| Boot arguments | Default and behavior |
+| --- | --- |
+| `otg=1` | OTG defaults to off. Read the PM8150B's Type-C, boost and USB input status and the USB controller. `otg_xhci=0` skips the xHCI capability read, which is enabled by default. |
+| `otg=2` | Enable dual-role Type-C with try-sink when the port is free and the sink policy is idle. The boost ceiling defaults to 1000 mA. `otg_ma=N` selects 500 to 2000 mA, rounded down to the nearest 500 mA step and clamped to that range. |
+| `otg=3` | With the controller lent by the loader, run the USB host after the port first becomes free. The USB 2 path supports hubs, wired keyboards, mice, lock LEDs and Consumer-page media keys. |
+| `usb=2` or `usb=3` | USB is off in the default munch configuration. With either mode selected and `otg` omitted, switch to host for an attached USB device and return to CDC ACM (`usb=2`) or iPhone usbmux (`usb=3`) for the computer. Set `usb_host=0` for device-only. Explicit `otg=0` also disables automatic host selection. |
+| `otg_verbose=1`, `otg_debug=1`, `otg_step_ms=N`, `otg_poll_us=N` | Automatic mode's full Type-C diagnostics and libpayload diagnostics default off. Host bring-up pauses default to 0 ms, capped at 5000 ms per step. Host polling defaults to 2000 µs, clamped to 500–20,000 µs. |
+| `otg_pool_pa=PA` | Normally set by the loader. It reserves 2 MiB below 3 GiB with 64 KiB alignment after the display reservation. An explicit address must be claimable by EFI and match the handoff in the device tree. Without a loader reservation the kernel tries to allocate contiguous DMA memory below 4 GiB. |
+| `pointer_ctx=0` | The pointer conversion fallback defaults on for USB mice. Use 0 to disable it. |
+| `usbmsc=1` | Off by default. Publish a USB Bulk-Only disk at `/dev/usbdisk0` and primary MBR or GPT partitions at `/dev/usbdisk0sN`, with `r`-prefixed raw nodes. The daemon mounts supported volumes in Files under **On My iPhone**. |
+| `usbmsc_write=1`, `ntfs_write=1` | Both default off. The first allows writes to external USB media and enables read-write FAT and HFS Plus mounts. NTFS also needs the second flag and a non-browsable VFS mount, which makes its experimental write mode unsuitable as a Files acceptance test. APFS and exFAT are mounted read-only by the daemon. |
+
+When testing, boot from the matching loader's live fastboot session and keep the system and
+`/private/var` in RAM. Run `otg=1` first. Use `usb=3 usbmsc=1` for an automatic-role
+storage test. A powered hub can supply disks with high startup current. Fetch the run log
+after the controller returns to the loader. The mount daemon keeps its log at
+`/private/var/tmp/usbmount.log` in RAM.
+
+The power driver prevents charge22 sink policy from treating locally sourced VBUS as a charger. A boost fault, VBUS error or water detection during dual-role operation forces sink-only mode for the rest of the run.
+
+The exFAT implementation is built in. The FAT and NTFS import expects existing local Git
+checkouts of Apple `msdosfs-788.100.31` and `ntfs-168` at the revisions recorded by
+`xnu/usbfs/usbfs.sh`. Put them at those names under `xnu-src/` or set `MSDOSFS_SRC`
+and `NTFS_SRC` before preparing the kernel. The importer reports which sources it found.
+A kernel built without those sources logs FAT or NTFS as unavailable when `usbmsc=1`.

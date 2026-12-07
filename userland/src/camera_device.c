@@ -1,5 +1,6 @@
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/camera_device.c), MIT.
+ * Autofocus and look options from xiongnemo/hakios-alioth (35bd9fa, 96460ef).
  * Copyright (c) 2025-2026 the HakiOS authors
  *
  * The phone's cameras as Darwin's capture stack wants them: a FigCaptureDevice with two FigCaptureStreams,
@@ -41,6 +42,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <pthread.h>
@@ -141,7 +143,8 @@ static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera
  */
 enum {
 	MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_SENSOR_DGAIN, MD_ISO_BASE, MD_FRAME_RATE, MD_LUX, MD_SNR,
-	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM, MD_KEYS
+	MD_AF_STATUS, MD_FOCUSING, MD_AE_STABLE, MD_AE_LOCKED, MD_AWB_STABLE, MD_AWB_LOCKED, MD_AF_LOCKED, MD_ZOOM,
+	MD_AF_STABLE, MD_FOCUS_PEAKS, MD_FOCUS_POSITION, MD_KEYS
 };
 static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
@@ -151,6 +154,8 @@ static const char *const md_names[MD_KEYS] = {
 	"kFigCaptureStreamMetadata_FocusingMethod", "kFigCaptureStreamMetadata_AEStable", "kFigCaptureStreamMetadata_AELocked",
 	"kFigCaptureStreamMetadata_AWBStable", "kFigCaptureStreamMetadata_AWBLocked", "kFigCaptureStreamMetadata_AFLocked",
 	"kFigCaptureStreamMetadata_ZoomFactor",
+	"kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusPeakSumArray",
+	"kFigCaptureStreamMetadata_CurrentFocusPosition",
 };
 static CFStringRef md_key[MD_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
@@ -448,7 +453,7 @@ struct stream {
 	CFDictionaryRef supported;
 	CFDictionaryRef colour_info;    /* from VideoOutputsColorInfo */
 	CFDictionaryRef metadata;       /* the last frame's (frame_metadata()), for a buffer that has none of its own */
-	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
+	pthread_mutex_t metadata_lock;  /* frame metadata and focus controls may be accessed during frame delivery */
 	int32_t         exposure_bias;  /* linear Q8 exposure multiplier, 256 = neutral */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
 	int             format_index;
@@ -795,6 +800,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		    CFArrayGetCount(value) > 0)) {
 			say_value("stream: focus:", key, value);        /* (an empty window, the middle: often, unsaid) */
 		}
+		pthread_mutex_lock(&s->metadata_lock);
 		if (key_is(key, "AFWindowParams")) {
 			af_window(s, value);
 		} else if (key_is(key, "LockAFNow")) {
@@ -804,6 +810,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			s->af_locked = false;
 			s->af_now = true;
 		}
+		pthread_mutex_unlock(&s->metadata_lock);
 		return 0;
 	}
 	say_once("stream: set (not used)", key, value);
@@ -865,6 +872,18 @@ boot_arg(const char *name)
 	return 0;
 }
 
+/*
+ * af_fast=1  Measure each sweep point once and fit a parabola (default off).
+ * af_status=1  Report tap focus progress, and with 2 include stability and lens position (default off).
+ * af_notify=1  Post AFOperationCompleted on the capture stream (default off).
+ * af_probe=1  Log CMCapture focus metadata lookups on iOS 16.5 20F66 (default off).
+ * cam_tone=N  Blend a contrast curve into sRGB gamma (0–100, default 0).
+ * cam_sat=N  Adjust linear sRGB saturation (1–300 percent, default 100).
+ */
+static unsigned af_status;
+static void probe_init(void);
+static void af_notify_init(void);
+
 static void
 render_options(void)
 {
@@ -888,6 +907,15 @@ render_options(void)
 	preview_rgb_runs = boot_arg("cam_rgb") == 1;
 	af_sample = boot_arg("cam_af_sample") == 1;
 	camera_profile = boot_arg("cam_profile") == 1;
+	unsigned long status = boot_arg("af_status");
+
+	af_status = status <= 2 ? (unsigned)status : 0;
+	probe_init();
+	af_notify_init();
+	if (af_status != 0) {
+		say("focus: report AFStatus 2 while focusing and 4 when settled%s",
+		    af_status == 2 ? ", with AFStable, FocusPeakSumArray and CurrentFocusPosition" : "");
+	}
 	if (stats_step != 4) {
 		say("camera statistics sample every %u cells on each axis", stats_step);
 	}
@@ -1009,9 +1037,258 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 	}
 }
 
+/* Focus report owned by the worker for each stream. */
+struct af_metadata {
+	int             status;         /* 0 inactive, 2 focusing, 4 settled */
+	bool            stable;
+	int64_t         peak;
+};
+
+/*
+ * Boot-arg af_probe=1 (N44, 11-30 morning): side F (af_status=2) still gave 1 tap of 5 (run 091744). Read again,
+ * FigImageControl_Focus (0x1a1ee0a84-0x1a1ee2948 unslid) skips the completion test those keys feed when its storage's
+ * word 0x28c is 0, and goes instead by a switch on the word 0x1dc0 (or 0x1dbc if that is 0) that reads other keys
+ * (AFStatus and the slots 0x908, 0x8f0, 0x9d0, 0xb20, 0x920). Which path runs here, and what it waits for: the frames'
+ * metadata dictionaries get key callbacks whose hash logs each key looked up, once per key and call chain (the return
+ * addresses, unslid if in the shared cache); when the chain goes through FigImageControl_Focus, its storage (the
+ * pointer at x29 - 0x228 in its frame: [sp, #0x48] after its 0x200 of locals) is read with vm_read_overwrite (a wrong
+ * pointer is an error, not a crash) and its fields said when they change: 0x28 (a mode), 0x50/0x51 (0x51 = a focus
+ * under way), 0x54, 0x28c, 0x1dbc, 0x1dc0, 0x1d9f, 0x1da1, 0x1da2, 0x1da4 (ID asked), 0x1da8 (ID done), 0x1de8.
+ * Off: the dictionaries as before. Lines capped (400 lookups, 300 field changes). Run 093515: 0x28c 0, mode 1; after
+ * a tap 0x51 1 and 0x1de8 1 for ever (one AFOperationCompleted awaited) -> af_notify; run 094639: back to 0 each tap.
+ * (A diagnostic: the addresses are 16.5 20F66's CMCapture.)
+ */
+extern const void *_dyld_get_shared_cache_range(size_t *length);
+#define PROBE_FOCUS_START 0x1a1ee0a84UL
+#define PROBE_FOCUS_END   0x1a1ee2948UL
+static bool af_probe;
+static CFDictionaryKeyCallBacks probe_key_callbacks;
+static uintptr_t probe_base, probe_length, probe_slide;
+static __thread int probe_quiet;        /* (our own inserts are not lookups) */
+static pthread_mutex_t probe_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t probe_seen[1024];
+static int probe_lines, probe_field_lines;
+static char probe_fields_last[256];
+
+static bool
+probe_read(uintptr_t at, void *out, size_t size)
+{
+	vm_size_t got = 0;
+
+	return vm_read_overwrite(mach_task_self(), (vm_address_t)at, size, (vm_address_t)out, &got) == KERN_SUCCESS &&
+	    got == size;
+}
+
+static void
+probe_storage(uintptr_t focus_fp)
+{
+	uintptr_t storage = 0;
+	uint8_t a[8], b[8], c[8], d[0x58];
+	char line[256];
+
+	if (!probe_read(focus_fp - 0x228, &storage, sizeof(storage)) || storage == 0 || !probe_read(storage + 0x28, a, 8) ||
+	    !probe_read(storage + 0x50, b, 8) || !probe_read(storage + 0x288, c, 8) || !probe_read(storage + 0x1d98, d, 0x58)) {
+		return;
+	}
+#define W(p, o) (*(const uint32_t *)((p) + (o)))
+	snprintf(line, sizeof(line), "storage %#lx: 0x28 %u, 0x50 %u 0x51 %u, 0x54 %u, 0x28c %u, 0x1dbc %u 0x1dc0 %u, "
+	    "0x1d9f %u 0x1da1 %u 0x1da2 %u, 0x1da4 %u 0x1da8 %u, 0x1de8 %d", (unsigned long)storage, W(a, 0), b[0], b[1],
+	    W(b, 4), W(c, 4), W(d, 0x1dbc - 0x1d98), W(d, 0x1dc0 - 0x1d98), d[0x1d9f - 0x1d98], d[0x1da1 - 0x1d98],
+	    d[0x1da2 - 0x1d98], W(d, 0x1da4 - 0x1d98), W(d, 0x1da8 - 0x1d98), (int)W(d, 0x1de8 - 0x1d98));
+#undef W
+	pthread_mutex_lock(&probe_lock);
+	if (strcmp(line, probe_fields_last) != 0 && probe_field_lines < 300) {
+		probe_field_lines++;
+		strlcpy(probe_fields_last, line, sizeof(probe_fields_last));
+		pthread_mutex_unlock(&probe_lock);
+		say("af_probe: FigImageControl %s", line);
+		return;
+	}
+	pthread_mutex_unlock(&probe_lock);
+}
+
+static void
+probe_lookup(const void *key)
+{
+	uintptr_t ret[8] = { 0 }, fp = (uintptr_t)__builtin_frame_address(0), focus_fp = 0;
+	uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+	uintptr_t bottom = top - pthread_get_stacksize_np(pthread_self());
+	uint64_t sig = (uint64_t)(uintptr_t)key * 0x9e3779b97f4a7c15ULL;
+	int n = 0;
+	bool fresh = false;
+
+	for (int i = 0; i < 14 && n < 8; i++) {
+		uintptr_t next, r;
+
+		if (fp < bottom || fp + 16 > top || (fp & 7) != 0) {
+			break;
+		}
+		next = ((const uintptr_t *)fp)[0];
+		r = ((const uintptr_t *)fp)[1] & 0x0000007fffffffffUL;
+		if (r == 0) {
+			break;
+		}
+		if (r >= probe_base && r < probe_base + probe_length) {
+			r -= probe_slide;
+		}
+		ret[n++] = r;
+		sig = (sig ^ r) * 0x100000001b3ULL;
+		if (focus_fp == 0 && r >= PROBE_FOCUS_START && r < PROBE_FOCUS_END) {
+			focus_fp = next;
+		}
+		if (next <= fp) {
+			break;
+		}
+		fp = next;
+	}
+	if (sig == 0) {
+		sig = 1;
+	}
+	pthread_mutex_lock(&probe_lock);
+	for (unsigned i = (unsigned)(sig % 1024), tries = 0; tries < 1024; i = (i + 1) % 1024, tries++) {
+		if (probe_seen[i] == sig) {
+			break;
+		}
+		if (probe_seen[i] == 0) {
+			probe_seen[i] = sig;
+			fresh = probe_lines < 400;
+			probe_lines += fresh;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&probe_lock);
+	if (fresh) {
+		char name[96] = "?";
+
+		if (CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
+			CFStringGetCString((CFStringRef)key, name, sizeof(name), kCFStringEncodingUTF8);
+		}
+		say("af_probe: \"%s\" looked up from %lx %lx %lx %lx %lx %lx %lx %lx", name, (unsigned long)ret[0],
+		    (unsigned long)ret[1], (unsigned long)ret[2], (unsigned long)ret[3], (unsigned long)ret[4],
+		    (unsigned long)ret[5], (unsigned long)ret[6], (unsigned long)ret[7]);
+	}
+	if (focus_fp != 0) {
+		probe_storage(focus_fp);
+	}
+}
+
+static CFHashCode
+probe_hash(const void *key)
+{
+	if (probe_quiet == 0) {
+		probe_lookup(key);
+	}
+	return CFHash(key);
+}
+
+static void
+probe_init(void)
+{
+	size_t length = 0;
+
+	af_probe = boot_arg("af_probe") == 1;
+	if (!af_probe) {
+		return;
+	}
+	probe_base = (uintptr_t)_dyld_get_shared_cache_range(&length);
+	probe_length = length;
+	probe_slide = probe_base != 0 ? probe_base - 0x180000000UL : 0;
+	probe_key_callbacks = kCFTypeDictionaryKeyCallBacks;
+	probe_key_callbacks.hash = probe_hash;
+	say("af_probe=1: the frames' metadata log their lookups (the shared cache's slide %#lx)", (unsigned long)probe_slide);
+}
+
+static void
+probe_add(const void *key, const void *value, void *context)
+{
+	CFDictionarySetValue((CFMutableDictionaryRef)context, key, value);
+}
+
+/*
+ * Boot-arg af_notify=1 (N44, 11-30): when a tap's focus has settled, the stream posts
+ * kFigCaptureStreamNotification_AFOperationCompleted (CMCaptureCore's "AFOperationCompleted"), as Apple's ISP stream
+ * does. Where the ISP does the AF (FigImageControl's storage word 0x28c is 0), CMCapture's
+ * FigSampleBufferProcessorCreateForAutofocus registers _captureStreamListener for that name on the stream
+ * (-[BWFigCaptureStream registerForNotification:listener:callback:] = CMNotificationCenterAddListener on the default
+ * local center, the stream as the object), and FigImageControl_Focus skips its own completion test from the metadata
+ * (what af_status=2 fed). The listener clears FigImageControl's "focus under way" byte 0x51 and posts
+ * kFigAutofocusSampleBufferProcessorNotification_DidCompleteFocusOperation. Without it the byte stayed set after a
+ * session's first tap and _doAutofocusNow returned at once for every later one (1 tap of 5: runs 144001 ... 091744).
+ * No payload (the listener makes its own: one given would be written into). Posted from a serial queue, not the
+ * camera thread; a camera without a lens motor posts at once.
+ */
+static bool af_notify;
+static CFStringRef af_done_name;
+static void *(*cm_local_center)(void);
+static OSStatus (*cm_post)(void *center, CFTypeRef name, CFTypeRef object, CFTypeRef payload, uint32_t flags);
+static dispatch_queue_t af_notify_queue;
+static unsigned af_notify_count;
+
+static void
+af_notify_init(void)
+{
+	CFStringRef *name;
+
+	af_notify = boot_arg("af_notify") == 1;
+	if (!af_notify) {
+		return;
+	}
+	name = dlsym(RTLD_DEFAULT, "kFigCaptureStreamNotification_AFOperationCompleted");
+	af_done_name = name != NULL ? *name : NULL;
+	cm_local_center = dlsym(RTLD_DEFAULT, "CMNotificationCenterGetDefaultLocalCenter");
+	cm_post = dlsym(RTLD_DEFAULT, "CMNotificationCenterPostNotification");
+	if (af_done_name == NULL || cm_local_center == NULL || cm_post == NULL) {
+		say("af_notify=1: AFOperationCompleted (%p), CMNotificationCenterGetDefaultLocalCenter (%p) or "
+		    "CMNotificationCenterPostNotification (%p) is not there: no completions posted", (void *)af_done_name,
+		    (void *)cm_local_center, (void *)cm_post);
+		af_notify = false;
+		return;
+	}
+	if (af_notify_queue == NULL) {
+		af_notify_queue = dispatch_queue_create("hakios.camera.af-done", NULL);
+	}
+	say("af_notify=1: a tap's focus done is posted on the stream as AFOperationCompleted");
+}
+
+static void
+af_post_done_now(void *context)
+{
+	CMBaseObjectRef o = context;
+	OSStatus e = cm_post(cm_local_center(), af_done_name, o, NULL, 0);
+
+	if (e != 0) {
+		say("focus: AFOperationCompleted not posted: error %d", (int)e);
+	} else if (++af_notify_count <= 20) {
+		say("focus: AFOperationCompleted posted (%u so far)", af_notify_count);
+	}
+	CFRelease(o);
+}
+
+static void
+af_post_done(CMBaseObjectRef o)
+{
+	CFRetain(o);
+	dispatch_async_f(af_notify_queue, (void *)o, af_post_done_now);
+}
+
+/* (af_probe) a dictionary with the logging callbacks, with what from has */
+static CFMutableDictionaryRef
+probe_dict(CFDictionaryRef from)
+{
+	CFMutableDictionaryRef m = CFDictionaryCreateMutable(NULL, 0, &probe_key_callbacks, &kCFTypeDictionaryValueCallBacks);
+
+	if (from != NULL) {
+		probe_quiet++;
+		CFDictionaryApplyFunction(from, probe_add, m);
+		probe_quiet--;
+	}
+	return m;
+}
+
 /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
 static CFDictionaryRef
-frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port)
+frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port,
+    const struct af_metadata *focus)
 {
 	CFMutableDictionaryRef m;
 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9, analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1;
@@ -1022,7 +1299,8 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	if (md_attachment == NULL) {
 		return NULL;
 	}
-	m = (CFMutableDictionaryRef)new_dict();
+	m = af_probe ? probe_dict(NULL) : (CFMutableDictionaryRef)new_dict();
+	probe_quiet++;                          /* (af_probe: our own inserts) */
 	md_put(m, MD_PORT, CFRetain(port));
 	md_put(m, MD_PTS, CMTimeCopyAsDictionary(CMClockMakeHostTimeFromSystemUnits(f->time), NULL));
 	md_put(m, MD_EXPOSURE, number_f(exposure));
@@ -1033,7 +1311,7 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_FRAME_RATE, number_f(fps));
 	md_put(m, MD_LUX, number_i((int64_t)(lux + 0.5)));
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
-	md_put(m, MD_AF_STATUS, number_i(0));
+	md_put(m, MD_AF_STATUS, number_i(af_status != 0 ? focus->status : 0));
 	md_put(m, MD_FOCUSING, number_i(0));
 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
@@ -1046,6 +1324,15 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	 * and would make up the rest of what was asked for itself; without it, a zoomed preview stood still.
 	 */
 	md_put(m, MD_ZOOM, number_f(isp->zoom));
+	if (af_status == 2 && f->focus != HAKIOS_CAMERA_NO_FOCUS) {
+		CFNumberRef peak = CFNumberCreate(NULL, kCFNumberSInt64Type, &focus->peak);
+
+		md_put(m, MD_AF_STABLE, number_i(focus->stable));
+		md_put(m, MD_FOCUS_PEAKS, CFArrayCreate(NULL, (const void **)&peak, 1, &kCFTypeArrayCallBacks));
+		CFRelease(peak);
+		md_put(m, MD_FOCUS_POSITION, number_i((int64_t)f->focus));
+	}
+	probe_quiet--;
 	return m;
 }
 
@@ -1095,7 +1382,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	    kCVAttachmentMode_ShouldPropagate);
 
 	if (metadata != NULL) {
-		CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(NULL, 0, metadata);
+		CFMutableDictionaryRef m = af_probe ? probe_dict(metadata) : CFDictionaryCreateMutableCopy(NULL, 0, metadata);
 
 		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
 		CFRelease(m);
@@ -1212,7 +1499,57 @@ struct af {
 	unsigned        watch_skip;     /* in focus: frames since the last look */
 	bool            first;          /* the first focus after the camera opened */
 	bool            retried;        /* a flat lock was swept again */
+	bool            fast;
+	unsigned        samples;        /* the sweep's places and their sharpness, in the order measured */
+	uint32_t        sample_at[24];
+	float           sample_sharpness[24];
+	uint64_t        asked;          /* mach_absolute_time() of the tap (AutoFocusNow), 0 when none is under way */
+	unsigned        frames;         /* frames since the tap */
+	struct af_metadata metadata;
 };
+
+/* where a tap's sweep had its sharpest place, the top of a parabola through it and the places either side (af_fast) */
+static uint32_t
+af_peak(const struct af *af)
+{
+	unsigned i, top = 0;
+
+	for (i = 1; i < af->samples; i++) {
+		if (af->sample_sharpness[i] > af->sample_sharpness[top]) {
+			top = i;
+		}
+	}
+	if (af->samples == 0) {
+		return af->best;
+	}
+	if (top == 0 || top + 1 >= af->samples) {
+		return af->sample_at[top];              /* (an end of what was measured: no neighbour on one side) */
+	}
+	int h = (int)af->sample_at[top] - (int)af->sample_at[top - 1];
+	float a = af->sample_sharpness[top - 1], b = af->sample_sharpness[top], c = af->sample_sharpness[top + 1];
+	float d = a - 2 * b + c;
+
+	if ((int)af->sample_at[top + 1] - (int)af->sample_at[top] != h || d >= 0) {
+		return af->sample_at[top];              /* (not evenly spaced, or no top to the curve) */
+	}
+	float offset = (float)h * (a - c) / (2 * d);
+
+	if (offset > fabsf((float)h) / 2) {
+		offset = fabsf((float)h) / 2;
+	} else if (offset < -fabsf((float)h) / 2) {
+		offset = -fabsf((float)h) / 2;
+	}
+	return (uint32_t)((int)af->sample_at[top] + (int)lroundf(offset));
+}
+
+static double
+af_ms_since(uint64_t t)
+{
+	mach_timebase_info_data_t tb;
+
+	mach_timebase_info(&tb);
+	return (double)(mach_absolute_time() - t) * tb.numer / tb.denom / 1e6;
+}
 
 static void
 af_go(int device, struct af *af, uint32_t target)
@@ -1242,7 +1579,16 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
 
 	if (f->focus == HAKIOS_CAMERA_NO_FOCUS) {
+		af->metadata.status = 0;
+		af->asked = 0;
 		return;
+	}
+	af->metadata.stable = af->state == AF_WATCH;
+	if (af->fast && af->state == AF_SWEEP) {
+		needed = 1;
+	}
+	if (af->asked != 0) {
+		af->frames++;
 	}
 	if (af->at == 0 && af->target == 0) {
 		bool has_range = f->focus_min < f->focus_max && f->focus_max <= 1023;
@@ -1283,6 +1629,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	}
 	sharpness = af->sum_sharpness / af->measured;
 	level = af->sum_level / af->measured;
+	af->metadata.peak = (int64_t)(sharpness * 1e6f);
 	af->sum_sharpness = af->sum_level = 0;
 	af->measured = 0;
 	switch (af->state) {
@@ -1320,6 +1667,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af->best_sharpness = -1;
 			af->worse = 0;
 			af->steps = 0;
+			af->samples = 0;
 			af->way = (int)af->at - af->minimum < af->maximum - (int)af->at ? 1 : -1;
 			af_go(device, af, af->way > 0 ? af->minimum : af->maximum);     /* (walked there a step at a time) */
 			return;
@@ -1364,6 +1712,10 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	}
 	case AF_SWEEP:
 		say("focus: sweep: %u %.4f", af->at, sharpness);
+		if (af->samples < sizeof(af->sample_at) / sizeof(af->sample_at[0])) {
+			af->sample_at[af->samples] = af->at;
+			af->sample_sharpness[af->samples++] = sharpness;
+		}
 		if (sharpness > af->best_sharpness) {
 			af->best = af->at;
 			af->best_sharpness = sharpness;
@@ -1373,6 +1725,14 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		}
 		if (af->worse < 2 && (int)af->at + af->way * AF_STEP >= af->minimum && (int)af->at + af->way * AF_STEP <= af->maximum) {
 			af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
+			return;
+		}
+		if (af->fast) {
+			uint32_t peak = af_peak(af);
+
+			say("focus: sweep: the sharpest %u, the parabola's top %u (af_fast)", af->best, peak);
+			af->state = AF_SETTLE;
+			af_go(device, af, peak);
 			return;
 		}
 		af->state = AF_FINE_SEARCH;
@@ -1411,7 +1771,15 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
-		say("focus: the lens at %u after %u moves (sharpness %.3f)", af->at, af->steps, sharpness);
+		if (af->asked != 0) {
+			/* (N44's measure: the tap to the lens settled, in frames and ms) */
+			say("focus: the lens at %u after %u moves (sharpness %.3f), %u frames and %.0f ms after the tap%s", af->at,
+			    af->steps, sharpness, af->frames, af_ms_since(af->asked), af->fast ? " (af_fast)" : "");
+			af->asked = 0;
+			af->metadata.status = 4;              /* (af_status: the tap's focus done) */
+		} else {
+			say("focus: the lens at %u after %u moves (sharpness %.3f)", af->at, af->steps, sharpness);
+		}
 		return;
 	}
 }
@@ -1485,7 +1853,7 @@ worker(void *context)
 	uint8_t *buffer = NULL;
 	size_t bytes = 0;
 	uint32_t tuned_for = ~0u;
-	bool switched = false;
+	bool switched = false, af_notify_due = false;
 	float lux = -1, cct = -1;
 	/*
 	 * The first focus sweeps the whole travel once the picture keeps still (exposure settled): a climb from where
@@ -1514,6 +1882,18 @@ worker(void *context)
 	isp.stats_step = stats_step;
 	isp.gather = preview_gather;
 	isp.rgb_runs = preview_rgb_runs;
+	unsigned long tone = boot_arg("cam_tone"), sat = boot_arg("cam_sat");
+	unsigned contrast = tone > 100 ? 100 : (unsigned)tone;
+	unsigned saturation = sat >= 1 && sat <= 300 ? (unsigned)sat : 100;
+
+	isp_set_look(&isp, contrast, saturation);
+	if (contrast != 0 || saturation != 100) {
+		say("the look: contrast curve %u, saturation %u%% (cam_tone, cam_sat)", contrast, saturation);
+	}
+	af.fast = boot_arg("af_fast") == 1;
+	if (af.fast) {
+		say("focus: measure each sweep point once, then fit the peak (af_fast)");
+	}
 	if (preview_rgb_runs || camera_profile) {
 		struct statfs fs;
 
@@ -1593,6 +1973,8 @@ worker(void *context)
 		const struct hakios_camera_frame *f = (const void *)buffer;
 		const uint8_t *raw = buffer + f->header_bytes;
 		struct hakios_camera_command c;
+		float focus_window[4];
+		bool focus_now, focus_locked;
 
 		if (preview_rgb_runs && tmp >= 0 && check_controls++ % 30 == 0) {
 			bool plain = faccessat(tmp, "hakios-isp-old", F_OK, AT_SYMLINK_NOFOLLOW) == 0;
@@ -1635,6 +2017,12 @@ worker(void *context)
 		pthread_mutex_lock(&s->lock);
 		isp.exposure_bias = log2f((float)s->exposure_bias / 256);
 		pthread_mutex_unlock(&s->lock);
+		pthread_mutex_lock(&s->metadata_lock);
+		focus_now = s->af_now;
+		s->af_now = false;
+		focus_locked = s->af_locked;
+		memcpy(focus_window, s->af_window, sizeof(focus_window));
+		pthread_mutex_unlock(&s->metadata_lock);
 		isp.zoom = s->zoom;
 		isp.turned = s->camera->turned;
 		if (isp_ae(&isp, f, &st, &c)) {
@@ -1642,19 +2030,26 @@ worker(void *context)
 				isp.asked = false;
 			}
 		}
-		if (s->af_now) {
-			s->af_now = false;
+		if (focus_now) {
 			/* (whatever it was doing: at once, from the next frame) */
 			af.state = AF_STEADY;
 			af.now = true;
 			af.sweep = true;
+			af.asked = f->focus != HAKIOS_CAMERA_NO_FOCUS ? mach_absolute_time() : 0;
+			af.frames = 0;
+			af.metadata.status = af.asked != 0 ? 2 : 0;
+			af_notify_due = af_notify;
 		}
 		uint64_t t_focus = camera_profile ? mach_absolute_time() : 0;
-		af_frame(device, &af, f, raw, s->af_window, s->af_locked);
+		af_frame(device, &af, f, raw, focus_window, focus_locked);
+		if (af_notify_due && (af.asked == 0 || f->focus == HAKIOS_CAMERA_NO_FOCUS)) {
+			af_notify_due = false;
+			af_post_done(o);
+		}
 		uint64_t t_give = camera_profile ? mach_absolute_time() : 0;
 		s->frames++;
 
-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, &af.metadata);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
@@ -1833,7 +2228,8 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
 		CFRetain(ours);
 	} else {
 		pthread_mutex_lock(&s->metadata_lock);
-		ours = s->metadata != NULL ? CFDictionaryCreateMutableCopy(NULL, 0, s->metadata) : NULL;
+		ours = s->metadata == NULL ? NULL : af_probe ? probe_dict(s->metadata) :
+		    CFDictionaryCreateMutableCopy(NULL, 0, s->metadata);
 		pthread_mutex_unlock(&s->metadata_lock);
 	}
 	if (ours == NULL) {
@@ -1844,12 +2240,14 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
 		CFRelease(ours);
 		return 0;
 	}
+	probe_quiet++;
 	if (theirs != NULL && CFGetTypeID(theirs) == CFDictionaryGetTypeID()) {
-		m = CFDictionaryCreateMutableCopy(NULL, 0, theirs);
+		m = af_probe ? probe_dict(theirs) : CFDictionaryCreateMutableCopy(NULL, 0, theirs);
 		CFDictionaryApplyFunction(ours, add_absent, m);
 	} else {
 		m = (CFMutableDictionaryRef)CFRetain(ours);
 	}
+	probe_quiet--;
 	CMSetAttachment(sbuf, md_attachment, m, kCMAttachmentMode_ShouldPropagate);
 	CFRelease(m);
 	CFRelease(ours);

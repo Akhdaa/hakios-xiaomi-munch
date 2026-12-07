@@ -1,6 +1,8 @@
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/umi_rpmh.c), APSL 2.0.
  *
+ * Sleep/wake TCS adapted from printlndarling/hakios-thyme a1a0923.
+ *
  * Original notice:
  * UMI PM8150A L1 ACTIVE vote through the SM8250 RPMh apps DRV.
  * Adapted from the validated older UMI project; bounded waits, no recovery
@@ -259,6 +261,202 @@ rh_free(unsigned t)
 	    rh_read(rh_tcs, b + RH_ENABLE) == 0 &&
 	    rh_read(rh_tcs, b + RH_WAIT) == 0 &&
 	    !(rh_read(rh_tcs, RH_IRQ_STATUS) & (1u << t));
+}
+
+/*
+ * The APPS DRV2 bank on SM8250 has ACTIVE 0-1, SLEEP 2-4 and WAKE 5-7.
+ * Preserve the firmware's sleep/wake commands and restore our two slots before wake.
+ */
+#define RH_SLEEP_FIRST 2u
+#define RH_WAKE_FIRST  5u
+#define RH_SW_CMDS     7u
+#define RH_BCM_COMMIT  (1u << 30)
+#define RH_BCM_VOTE(v) (RH_BCM_COMMIT | (1u << 29) | ((v) << 14) | (v))
+
+struct rh_sw_cmd {
+	uint32_t msg, addr, data;
+};
+
+struct rh_sw_slot {
+	uint32_t enable, wait;
+	struct rh_sw_cmd cmd[16];
+};
+
+static struct rh_sw_slot rh_sw_saved[2];
+static bool rh_sw_armed;
+
+static void
+rh_sw_read(unsigned t, struct rh_sw_slot *slot)
+{
+	uint32_t base = t * RH_TCS_STRIDE;
+
+	slot->enable = rh_read(rh_tcs, base + RH_ENABLE);
+	slot->wait = rh_read(rh_tcs, base + RH_WAIT);
+	for (unsigned i = 0; i < rh_ncpt; i++) {
+		uint32_t off = base + RH_CMD_STRIDE * i;
+
+		slot->cmd[i] = (struct rh_sw_cmd){
+			rh_read(rh_tcs, off + RH_MSGID), rh_read(rh_tcs, off + RH_ADDR),
+			rh_read(rh_tcs, off + RH_DATA),
+		};
+	}
+}
+
+static void
+rh_sw_write(unsigned t, const struct rh_sw_slot *slot)
+{
+	uint32_t base = t * RH_TCS_STRIDE;
+
+	rh_write(rh_tcs, base + RH_ENABLE, 0);
+	for (unsigned i = 0; i < rh_ncpt; i++) {
+		uint32_t off = base + RH_CMD_STRIDE * i;
+
+		rh_write(rh_tcs, off + RH_MSGID, slot->cmd[i].msg);
+		rh_write(rh_tcs, off + RH_ADDR, slot->cmd[i].addr);
+		rh_write(rh_tcs, off + RH_DATA, slot->cmd[i].data);
+	}
+	rh_write(rh_tcs, base + RH_WAIT, slot->wait);
+	rh_write(rh_tcs, base + RH_ENABLE, slot->enable);
+}
+
+static bool
+rh_sw_add(struct rh_sw_slot *slot, uint32_t addr, uint32_t data, bool wake)
+{
+	/* Append as a group after the firmware's other resources. */
+	unsigned index = slot->enable == 0 ? 0 : 32u - __builtin_clz(slot->enable);
+
+	if (index >= rh_ncpt) {
+		return false;
+	}
+	uint32_t bit = 1u << index;
+	slot->cmd[index] = (struct rh_sw_cmd){wake ? RH_WRITE_ACK : 0x10008u, addr, data};
+	slot->enable |= bit;
+	slot->wait = (slot->wait & ~bit) | (wake ? bit : 0);
+	return true;
+}
+
+static void
+rh_sw_remove(struct rh_sw_slot *slot, const uint32_t addresses[RH_SW_CMDS])
+{
+	unsigned next = 0;
+	uint32_t wait = 0;
+
+	for (unsigned i = 0; i < rh_ncpt; i++) {
+		if (!(slot->enable & (1u << i))) {
+			continue;
+		}
+		unsigned j = 0;
+		while (j < RH_SW_CMDS && addresses[j] != slot->cmd[i].addr) {
+			j++;
+		}
+		if (j == RH_SW_CMDS) {
+			slot->cmd[next] = slot->cmd[i];
+			wait |= ((slot->wait >> i) & 1u) << next;
+			next++;
+		}
+	}
+	slot->enable = (1u << next) - 1u;
+	slot->wait = wait;
+}
+
+static int
+rh_arc_corner(uint32_t aux, uint32_t len, unsigned corner)
+{
+	if (len < 2 || len > 32 || (len & 1u)) {
+		return -1;
+	}
+	for (unsigned i = 0; i < len / 2; i++) {
+		if (rh_db16(aux + 2 * i) >= corner) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+/* Called under hakios_rsc_lock, or after the other CPUs stop on loader return. */
+int hakios_munch_rpmh_sleep_wake_locked(bool enable, uint32_t vote);
+
+int
+hakios_munch_rpmh_sleep_wake_locked(bool enable, uint32_t vote)
+{
+	static const char *const names[RH_SW_CMDS] = {"mx.lvl", "cx.lvl", "MC0", "SH0", "SN0", "CN0", "ACV"};
+	struct rh_sw_slot sleep, wake, other;
+	uint32_t addresses[RH_SW_CMDS], wake_data[RH_SW_CMDS];
+
+	if (!enable) {
+		if (rh_sw_armed) {
+			rh_sw_write(RH_SLEEP_FIRST, &rh_sw_saved[0]);
+			rh_sw_write(RH_WAKE_FIRST, &rh_sw_saved[1]);
+			rh_sw_armed = false;
+			printf("ddr: restored APPS RSC sleep/wake TCS\n");
+		}
+		return 0;
+	}
+	if (rh_sw_armed) {
+		return 0;
+	}
+	int error = rh_map();
+	if (error != 0 || rh_poisoned || rh_ncpt < RH_SW_CMDS || vote > 0x3fff) {
+		return error != 0 ? error : EINVAL;
+	}
+	for (unsigned i = 0; i < RH_SW_CMDS; i++) {
+		uint32_t aux, len;
+
+		error = rh_lookup_slave(names[i], i < 2 ? RH_ARC : RH_BCM, &addresses[i], &aux, &len);
+		if (error != 0) {
+			return error;
+		}
+		if (i < 2) {
+			/* Kona RPMH_REGULATOR_LEVEL_SVS (64); cmd-db supplies the index. */
+			int level = rh_arc_corner(aux, len, 64);
+
+			if (level < 0 || rh_db16(aux) != 0) {
+				return ERANGE;
+			}
+			wake_data[i] = (uint32_t)level;
+		} else {
+			wake_data[i] = i == RH_SW_CMDS - 1 ? RH_BCM_COMMIT | (1u << 29) | 8u : RH_BCM_VOTE(vote);
+		}
+		for (unsigned j = 0; j < i; j++) {
+			if (addresses[j] == addresses[i]) {
+				return EINVAL;
+			}
+		}
+	}
+	rh_sw_read(RH_SLEEP_FIRST, &rh_sw_saved[0]);
+	rh_sw_read(RH_WAKE_FIRST, &rh_sw_saved[1]);
+	sleep = rh_sw_saved[0];
+	wake = rh_sw_saved[1];
+	for (unsigned t = RH_SLEEP_FIRST; t < RH_NORMAL_N; t++) {
+		if (t == RH_SLEEP_FIRST || t == RH_WAKE_FIRST) {
+			continue;
+		}
+		rh_sw_read(t, &other);
+		for (unsigned i = 0; i < rh_ncpt; i++) {
+			for (unsigned j = 0; (other.enable & (1u << i)) && j < RH_SW_CMDS; j++) {
+				if (other.cmd[i].addr == addresses[j]) {
+					return EBUSY;
+				}
+			}
+		}
+	}
+	rh_sw_remove(&sleep, addresses);
+	rh_sw_remove(&wake, addresses);
+	/* Drop rails after the BCM votes on sleep, restore rails first on wake. */
+	for (unsigned i = 0; i < RH_SW_CMDS; i++) {
+		unsigned j = (i + 2) % RH_SW_CMDS;
+
+		if (!rh_sw_add(&sleep, addresses[j], j < 2 ? 0 : RH_BCM_COMMIT, false) ||
+		    !rh_sw_add(&wake, addresses[i], wake_data[i], true)) {
+			return ENOSPC;
+		}
+	}
+	rh_sw_write(RH_WAKE_FIRST, &wake);
+	rh_sw_write(RH_SLEEP_FIRST, &sleep);
+	rh_sw_armed = true;
+	printf("ddr: armed APPS RSC sleep TCS %u (%#x) and wake TCS %u (%#x)\n",
+	    RH_SLEEP_FIRST, sleep.enable, RH_WAKE_FIRST, wake.enable);
+	return 0;
 }
 
 /* One ACTIVE request of up to three commands. */

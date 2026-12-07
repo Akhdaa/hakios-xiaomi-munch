@@ -1,3 +1,4 @@
+/* GNSS boot-argument defaults follow xiongnemo/hakios-alioth (b0b440c). */
 #ifndef HAKIOS_GNSS_BOOTARGS_H
 #define HAKIOS_GNSS_BOOTARGS_H
 
@@ -10,10 +11,10 @@
 #include <sys/sysctl.h>
 
 static inline unsigned
-boot_arg_number(const char *args, const char *key)
+boot_arg_number_default(const char *args, const char *key, unsigned otherwise)
 {
 	size_t length = strlen(key);
-	unsigned result = 0;
+	unsigned result = otherwise;
 
 	for (const char *p = args; (p = strstr(p, key)) != NULL; p += length) {
 		if (p != args && !isspace((unsigned char)p[-1])) {
@@ -31,6 +32,12 @@ boot_arg_number(const char *args, const char *key)
 		}
 	}
 	return result;
+}
+
+static inline unsigned
+boot_arg_number(const char *args, const char *key)
+{
+	return boot_arg_number_default(args, key, 0);
 }
 
 /* Location Services preferences may only be changed on a volatile /private/var. */

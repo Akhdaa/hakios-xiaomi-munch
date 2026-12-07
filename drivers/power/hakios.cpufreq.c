@@ -1,6 +1,10 @@
+/* Ported from xiongnemo/hakios-alioth 86bf981 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.cpufreq.c), APSL 2.0. */
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.cpufreq.c), APSL 2.0.
  *
+ * Sleep/wake TCS coordination adapted from printlndarling/hakios-thyme a1a0923.
+ *
+ * ddr_sleep_tcs=1  Arm Munch APPS RSC sleep/wake votes after panel sleep (default 0).
  * screen_power=1  Coordinate the Munch CPU and DDR policies with display power.
  * screen_off_mhz=1000  Maximum CPU frequency while the display is off (subject to the allowed rows).
  * ddr_off=1024  Display-off MC0/SH0 vote after panel sleep. Zero skips the reduction.
@@ -28,6 +32,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <kern/locks.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
@@ -74,6 +79,7 @@ bool hakios_screen_power(bool on);
 void hakios_screen_ddr_off(void);
 void hakios_screen_note_ddr_vote(uint32_t vote);
 bool hakios_screen_restore_ddr(void);
+extern int hakios_munch_rpmh_sleep_wake_locked(bool enable, uint32_t vote) __attribute__((weak));
 extern int hakios_munch_rpmh_ddr_vote_locked(uint32_t vote, bool *triggered) __attribute__((weak));
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -154,6 +160,12 @@ static bool prime_hot;
 #define GOV_DECAY_256           206             /* 256 x 0.5^(10/32) */
 #define GOV_HEADROOM            125
 #define GOV_NOTE_SECONDS        30
+
+/* gov_idle=N stretches the next look when every active group is at its lowest
+ * row, no downshift is pending, and each busiest core used less than 30%. */
+#define GOV_IDLE_MIN            40
+#define GOV_IDLE_MAX            1000
+#define GOV_IDLE_PCT            30
 
 /* Explicit cpugov=1 uses the burst and input policy from xiongnemo/hakios-alioth. */
 #define GOV_ALIOTH_MS           20
@@ -377,6 +389,21 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 	uint32_t changes = 0, util[EPSS_DOMAINS] = { 0 }, lower_max[EPSS_DOMAINS] = { 0 };
 	unsigned period = gov_input_policy ? GOV_ALIOTH_MS : GOV_EVERY_MS;
 	unsigned report_seconds = gov_input_policy ? GOV_ALIOTH_NOTE_SECONDS : GOV_NOTE_SECONDS;
+	uint32_t gov_idle = 0, looks = 0, naps = 0, nap_touches = 0;
+	uint64_t last_input = hakios_input_activity(), touch_lag_max = 0;
+	bool nap_next = false;
+
+	if (PE_parse_boot_argn("gov_idle", &gov_idle, sizeof(gov_idle)) && gov_idle != 0 &&
+	    (gov_idle < GOV_IDLE_MIN || gov_idle > GOV_IDLE_MAX)) {
+		tell("cpugov: gov_idle=%u is outside %u..%u ms, using the ordinary sample interval\n",
+		    gov_idle, GOV_IDLE_MIN, GOV_IDLE_MAX);
+		gov_idle = 0;
+	}
+	if (gov_idle != 0) {
+		tell("cpugov: gov_idle: at the lowest rows under %u%% busy and outside the %u ms input window, "
+		    "waiting up to %u ms instead of %u ms, interrupted by hardware input\n",
+		    GOV_IDLE_PCT, GOV_ALIOTH_TOUCH, gov_idle, period);
+	}
 
 	nanoseconds_to_absolutetime((uint64_t)report_seconds * NSEC_PER_SEC, &note_every);
 	nanoseconds_to_absolutetime(GOV_ALIOTH_TOUCH * NSEC_PER_MSEC, &touch_window);
@@ -389,9 +416,29 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 	for (;;) {
 		uint32_t busy_pct[EPSS_DOMAINS] = { 0 };
 		uint64_t now, span, input_at;
-		bool boost;
+		bool boost, woke_by_touch = false;
 
-		delay_for_interval(period, NSEC_PER_MSEC);
+		if (nap_next) {
+			uint64_t deadline;
+			wait_result_t waited;
+
+			clock_interval_to_deadline(gov_idle, NSEC_PER_MSEC, &deadline);
+			(void)assert_wait_deadline((event_t)&hakios_gov_napping, THREAD_UNINT, deadline);
+			__atomic_store_n(&hakios_gov_napping, true, __ATOMIC_RELAXED);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			if (hakios_input_activity() != last_input) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				waited = THREAD_AWAKENED;
+			} else {
+				waited = thread_block(THREAD_CONTINUE_NULL);
+			}
+			__atomic_store_n(&hakios_gov_napping, false, __ATOMIC_RELAXED);
+			naps++;
+			woke_by_touch = waited == THREAD_AWAKENED;
+		} else {
+			delay_for_interval(period, NSEC_PER_MSEC);
+		}
+		looks++;
 		now = mach_absolute_time();
 		span = now - then;
 		if (span == 0) {
@@ -411,6 +458,15 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		input_at = gov_input_policy ? hakios_input_last_activity() : 0;
 		boost = input_at != 0 && now >= input_at && now - input_at < touch_window;
+		if (gov_idle != 0) {
+			input_at = hakios_input_activity();
+			if (woke_by_touch && input_at != last_input) {
+				nap_touches++;
+				touch_lag_max = MAX(touch_lag_max, now > input_at ? now - input_at : 0);
+			}
+			last_input = input_at;
+			nap_next = input_at == 0 || (now >= input_at && now - input_at >= touch_window);
+		}
 		lck_spin_lock(&cpufreq_lock);
 		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
 			if (gov_base[d] == 0) {
@@ -453,6 +509,12 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 			gov_apply_locked(d);
 			changes += gov_now[d] != running;
 		}
+		for (uint32_t d = 0; d < EPSS_DOMAINS && nap_next; d++) {
+			if (gov_base[d] != 0 && (gov_now[d] != gov_bottom[d] || gov_want[d] != gov_bottom[d] ||
+			    down_since[d] != 0 || busy_pct[d] * 100 >= GOV_IDLE_PCT * 1024)) {
+				nap_next = false;
+			}
+		}
 		lck_spin_unlock(&cpufreq_lock);
 
 		then = now;
@@ -469,6 +531,15 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 				}
 			}
 			tell("%s %u changes\n", line, changes);
+			if (gov_idle != 0) {
+				uint64_t lag_ns;
+
+				absolutetime_to_nanoseconds(touch_lag_max, &lag_ns);
+				tell("cpugov: gov_idle: %u looks in %u s, %u idle waits of up to %u ms, %u ended by input "
+				    "(longest wake latency %llu us)\n", looks, report_seconds, naps, gov_idle, nap_touches, lag_ns / 1000);
+			}
+			looks = naps = nap_touches = 0;
+			touch_lag_max = 0;
 			bzero(khz_time, sizeof(khz_time));
 			bzero(top_time, sizeof(top_time));
 			bzero(bottom_time, sizeof(bottom_time));
@@ -834,6 +905,7 @@ static bool ddr_voted;
 static uint32_t ddr_on_vote;
 /* A timed-out low vote may have reached RPMh. Restore the on vote before waking either way. */
 static bool ddr_restore_needed, ddr_off_confirmed;
+static bool ddr_sleep_tcs_armed;
 
 static uint32_t
 cmd_db_address(const char *name)
@@ -1019,6 +1091,10 @@ hakios_ddr_quiesce(void)
 	uint32_t rest = DDR_REST, data[2];
 	bool done;
 
+	if (ddr_sleep_tcs_armed) {
+		(void)hakios_munch_rpmh_sleep_wake_locked(false, 0);
+		ddr_sleep_tcs_armed = false;
+	}
 	if (!ddr_voted) {
 		return;
 	}
@@ -1053,6 +1129,10 @@ hakios_screen_restore_ddr(void)
 		return true;
 	}
 	lck_mtx_lock(&hakios_rsc_lock);
+	if (ddr_sleep_tcs_armed) {
+		(void)hakios_munch_rpmh_sleep_wake_locked(false, 0);
+		ddr_sleep_tcs_armed = false;
+	}
 	if (__atomic_load_n(&ddr_restore_needed, __ATOMIC_RELAXED)) {
 		vote = ddr_on_vote;
 		error = hakios_munch_rpmh_ddr_vote_locked(vote, NULL);
@@ -1072,7 +1152,7 @@ hakios_screen_restore_ddr(void)
 void
 hakios_screen_ddr_off(void)
 {
-	uint32_t off_vote = DDR_REST;
+	uint32_t off_vote = DDR_REST, sleep_tcs = 0;
 	int error;
 
 	PE_parse_boot_argn("ddr_off", &off_vote, sizeof(off_vote));
@@ -1091,6 +1171,15 @@ hakios_screen_ddr_off(void)
 		__atomic_store_n(&ddr_restore_needed, true, __ATOMIC_RELEASE);
 	}
 	ddr_off_confirmed = error == 0;
+	PE_parse_boot_argn("ddr_sleep_tcs", &sleep_tcs, sizeof(sleep_tcs));
+	if (ddr_off_confirmed && sleep_tcs == 1 && hakios_munch_rpmh_sleep_wake_locked != NULL) {
+		int tcs_error = hakios_munch_rpmh_sleep_wake_locked(true, off_vote);
+
+		ddr_sleep_tcs_armed = tcs_error == 0;
+		if (tcs_error != 0) {
+			tell("ddr: APPS RSC sleep/wake skipped (%d)\n", tcs_error);
+		}
+	}
 	lck_mtx_unlock(&hakios_rsc_lock);
 	tell("power: display off DDR vote %u (error %d)\n", off_vote, error);
 }

@@ -1,4 +1,7 @@
+/* Ported from xiongnemo/hakios-alioth 78a91a4 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adreno.c), APSL 2.0. */
 /*
+ * GPU diagnostics and governor based on xiongnemo/hakios-alioth 1102b85.
+ * Blanked ring-idle check adapted from printlndarling/hakios-thyme a1a0923.
  * GMU restart and shutdown changes adapted from xiongnemo/hakios-alioth.
  *
  * The GPU of the POCO X5 Pro (redwood), an Adreno 642L, woken step by step up to a picture that
@@ -2515,13 +2518,17 @@ step_core_power(void)
 	if (!cx_ready() || !gmu_talks) {
 		return false;
 	}
+	vote[2] = board->speed_start;
+	if (board == &board_munch && PE_parse_boot_argn("gpu_level", &speed, sizeof(speed)) &&
+	    speed >= 1 && speed < board->speed_count) {
+		vote[2] = speed;
+	}
 	if (!rpmh_resource("gfx.lvl", gfx, &gfx_levels) || !rpmh_resource("cx.lvl", cx, &cx_levels) ||
 	    !rpmh_resource("mx.lvl", mx, &mx_levels)) {
 		printf("adreno: %u: RPMh's list lacks one of the rails\n", step);
 		return false;
 	}
-	perf.gpu_levels = board->speed_count <= GPU_SPEEDS_MAX ? board->speed_count : GPU_SPEEDS_MAX;
-	vote[2] = board->speed_start;
+	perf.gpu_levels = MIN(board->speed_count, GPU_SPEEDS_MAX);
 	for (unsigned i = 0; i < perf.gpu_levels; i++) {
 		perf.gpu[i].khz = speeds[i].khz;
 		perf.gpu[i].acd = 0xffffffff;           /* no adaptive clocking */
@@ -2536,8 +2543,10 @@ step_core_power(void)
 	    !rail_vote(48, cx, cx_levels, mx, mx_levels, &perf.gmu[1].vote)) {  /* "minimum SVS", the vendor's choice */
 		return false;
 	}
-	printf("adreno: %u: votes: 3D core %#x %#x %#x %#x, GMU %#x %#x\n", step, perf.gpu[0].vote, perf.gpu[1].vote,
-	    perf.gpu[2].vote, perf.gpu[3].vote, perf.gmu[0].vote, perf.gmu[1].vote);
+	for (unsigned i = 0; i < perf.gpu_levels; i++) {
+		printf("adreno: %u: 3D core level %u: %u kHz, rail vote %#x\n", step, i, perf.gpu[i].khz, perf.gpu[i].vote);
+	}
+	printf("adreno: %u: GMU votes %#x %#x\n", step, perf.gmu[0].vote, perf.gmu[1].vote);
 
 	bw.levels = 1;
 	bw.ddr_commands = 3;
@@ -2557,12 +2566,11 @@ step_core_power(void)
 		return false;
 	}
 
-	if (board == &board_munch && PE_parse_boot_argn("gpu_level", &speed, sizeof(speed)) &&
-	    speed >= 1 && speed < perf.gpu_levels) {
-		vote[2] = speed;
-	}
 	if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < perf.gpu_levels) {
 		vote[2] = speed;
+	}
+	if (vote[2] >= perf.gpu_levels) {
+		vote[2] = 1;
 	}
 	core_khz = speeds[vote[2]].khz;
 	printf("adreno: %u: the speed wanted: %u MHz\n", step, core_khz / 1000);
@@ -2850,10 +2858,33 @@ step_core_space(void)
  * (Step 21 is what tells whether the 3D core gets out of secure mode with it.) There was a
  * boot-arg adreno_zap=0 for the second and later runs of a started phone; nothing reads it now.
  */
-#define ZAP_MEMORY              (board->zap_memory)
 #define ZAP_MEMORY_SIZE         0x2000u
 #define SCM_PAS_MEM_SETUP       SCM_CALL(2, 2)
 #define SCM_THREE_VALUES        3
+
+/* Firmware with a relocated reserved-memory region can supply the address and size from its DT. */
+static uint64_t
+zap_memory_phys(void)
+{
+	uint64_t phys = board->zap_memory;
+
+	if (board == &board_munch) {
+		PE_parse_boot_argn("board_pil_gpu", &phys, sizeof(phys));
+	}
+	return phys;
+}
+
+static uint32_t
+zap_memory_size(void)
+{
+	uint32_t size = board == &board_munch ? ZAP_MEMORY_SIZE : 0x1000;
+
+	if (board == &board_munch) {
+		PE_parse_boot_argn("board_pil_gpu_size", &size, sizeof(size));
+	}
+
+	return size >= 0x1000 && size <= 0x100000 && (size & 0xfff) == 0 ? size : 0;
+}
 
 /* TrustZone is to give the zap shader up, and its memory with it. */
 static bool
@@ -2870,22 +2901,27 @@ step_zap_load(void)
 {
 	const uint8_t *segment;
 	volatile uint8_t *memory;
-	uint64_t size = 0, header = 0, answer = ~0ull;
+	uint64_t size = 0, header = 0, answer = ~0ull, zap_phys = zap_memory_phys();
+	uint32_t zap_size = zap_memory_size();
 
 	if (!cx_ready() || !core_is_on) {
 		return false;
 	}
-	/*
-	 * Not on the F4: there the call did not come back, twice out of two, on a phone just come from Android, whose
-	 * zap shader TrustZone still holds (2 November). One kept from before is what the refused signature below is for.
-	 */
+	if (zap_phys == 0 || (zap_phys & 0xfff) != 0 || zap_size == 0 || zap_phys > (1ull << 32) - zap_size) {
+		printf("adreno: %u: invalid zap region %#llx of %#x bytes\n", step, zap_phys, zap_size);
+		return false;
+	}
+	/* Munch's TrustZone has stalled in PAS_SHUTDOWN with a zap image from Android. */
 	if (board != &board_munch) {
 		announce("ask TrustZone to give up a zap shader that a kernel before this one may have left");
 		printf("adreno: %u: %s\n", step, zap_unload() ? "TrustZone has given up what it had (it says so with none, too)" :
 		    "TRUSTZONE DOES NOT GIVE IT UP: the next answers tell whether it keeps one");
 	}
+	printf("adreno: %u: the zap shader's region %#llx, %#x bytes%s\n", step, zap_phys, zap_size,
+	    zap_phys != board->zap_memory || (board == &board_munch && zap_size != ZAP_MEMORY_SIZE) ?
+	    " (board_pil_gpu / board_pil_gpu_size: this phone's own device tree)" : "");
 	segment = image_file("fw", board->fw_zap, &size);
-	if (segment == NULL || size < 4 || size > 0x1000) {
+	if (segment == NULL || size < 4 || size > zap_size) {
 		return false;
 	}
 	announce("hand the zap shader's header to TrustZone, tell it where the image goes, put the image there, and ask "
@@ -2900,8 +2936,11 @@ step_zap_load(void)
 		zap_is_loaded = true;
 		return true;
 	}
-	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, ZAP_MEMORY,
-	    board == &board_munch ? ZAP_MEMORY_SIZE : 0x1000,
+	/*
+	 * (2026-11-20, issue #1) The region's whole size, as Linux's qcom_mdt_pas_init gives it (the device tree's 0x2000),
+	 * not one page: a K40 on HyperOS 1.0 stalled at the first read past a 0x1000 setup, and has run since with 0x2000.
+	 */
+	if (scm("where the image will be", SCM_64 | SCM_SIP | SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_GPU, zap_phys, zap_size,
 	    &answer) != 0 || answer != 0) {
 		printf("adreno: %u: TrustZone does not take the place (%#llx): TAKEN TO MEAN THAT IT KEEPS A ZAP SHADER FROM "
 		    "BEFORE, which is used as it is\n", step, answer);
@@ -2909,16 +2948,16 @@ step_zap_load(void)
 		return true;
 	}
 	/* (the memory is looked at only now: TrustZone has just said that it is not its own) */
-	memory = (volatile uint8_t *)ml_io_map_wcomb(ZAP_MEMORY, ZAP_MEMORY_SIZE);
+	memory = (volatile uint8_t *)ml_io_map_wcomb(zap_phys, zap_size);
 	if (memory == NULL) {
 		return false;
 	}
 	printf("adreno: %u: the reserved memory begins %02x %02x %02x %02x, the zap shader %02x %02x %02x %02x\n", step,
 	    memory[0], memory[1], memory[2], memory[3], segment[0], segment[1], segment[2], segment[3]);
-	printf("adreno: %u: about to write %llu bytes at %#llx\n", step, size, ZAP_MEMORY);
-	snprintf(last_write, sizeof(last_write), "step %u wrote the zap shader into memory at %#llx", step, ZAP_MEMORY);
+	printf("adreno: %u: about to write %llu bytes at %#llx\n", step, size, zap_phys);
+	snprintf(last_write, sizeof(last_write), "step %u wrote the zap shader into memory at %#llx", step, zap_phys);
 	hold(true);
-	for (uint64_t i = 0; i < (board == &board_munch ? ZAP_MEMORY_SIZE : 0x1000); i++) {
+	for (uint64_t i = 0; i < zap_size; i++) {
 		memory[i] = i < size ? segment[i] : 0;
 	}
 	settle();
@@ -3789,7 +3828,7 @@ hakios_adreno_quiesce(void)
 		second_space_is_on = false;
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
-	gpu_kept = false;
+	__atomic_store_n(&gpu_kept, false, __ATOMIC_RELAXED);
 }
 
 /* ---- the GPU kept on, for the system to draw with --------------------------------------------------- */
@@ -4095,6 +4134,11 @@ hakios_gpu_sleep(void)
 	if (!hakios_gpu_done(gpu_fence)) {
 		return 0;
 	}
+	/* The fence may be visible while the command processor still drains its ring. */
+	if (board == &board_munch && core_is_on && core_runs &&
+	    (rd(gpu.base + CP_RB_RPTR) != ring_at || (rd(gpu.base + RBBM_STATUS) & 0x80000000u) != 0)) {
+		return 0;
+	}
 	slept = gpu_sleep_core();
 	return slept ? 1 : -1;
 }
@@ -4147,18 +4191,25 @@ hakios_gpu_wake(void)
 #define DCVS_ANIM_SUBMISSIONS   2
 #define DCVS_ANIM_HOLD_MS       250
 static uint32_t gpugov, gov_up = 80, gov_down = 30, gov_down_ms = 150, gov_touch_ms = 500, gov_jump;
-static uint32_t gov_refused;
-static uint64_t gov_low_since, gov_idle_since, gov_busy_ticks, gov_busy_before;
-static uint32_t gov_last_fence;
+#define GPU_GOV_IDLE_MS         100
+#define GPU_GOV_NAP_MS          1000
+/* gpugov_idle=1 uses submission and hardware-input wakes at the lowest level. */
+static uint32_t gov_idle_on, gov_looks, gov_naps, gov_nap_submits, gov_nap_touches, gov_submissions;
+static bool gov_running;
+static uint32_t gov_votes, gov_refused;
+static uint64_t gov_level_us[GPU_SPEEDS_MAX], gpu_busy_total;
 static bool dcvs_enabled;
 static void gpu_times(void);
 
 static uint32_t dcvs_index, dcvs_low = 1, dcvs_high, dcvs_down_count, dcvs_changes, dcvs_samples;
+static uint32_t dcvs_khz[GPU_SPEEDS_MAX];
 static uint32_t dcvs_stats, dcvs_busy_windows, dcvs_floor_index, dcvs_anim_windows, dcvs_floored_windows;
 static volatile bool dcvs_hot;
 static uint64_t dcvs_busy_before, dcvs_time_before, dcvs_last_note, dcvs_khz_sum, dcvs_busy_sum, dcvs_anim_last;
 static uint64_t dcvs_speed_ns[DCVS_SPEEDS];     /* fb_stats=1: the time at each speed since the last note */
-extern void HakiosGPUTick(void);        /* hakios.gpu.cpp: takes the clients' lock, then calls hakios_gpu_dcvs() */
+extern void HakiosGPUTick(void);
+extern bool HakiosGPUGovernorLock(uint32_t *submissions);
+extern void HakiosGPUGovernorUnlock(void);
 
 static uint64_t
 dcvs_busy_ticks(void)
@@ -4190,10 +4241,7 @@ dcvs_resumed(void)
 		wr(gmu.base + GMU_POWER_COUNTER_ENABLE, 1);
 		dcvs_busy_before = dcvs_busy_ticks();
 	}
-	gov_busy_before = gov_busy_ticks;
 	dcvs_time_before = mach_absolute_time();
-	gov_idle_since = dcvs_time_before;
-	gov_low_since = 0;
 }
 
 static bool
@@ -4213,108 +4261,29 @@ dcvs_vote(uint32_t index)
 	return done;
 }
 
-/* Alioth's submission-timed touch, busy and idle policy, with Munch's existing safety cap and floor. */
-static uint32_t
-gpugov_next(const uint32_t *khz, uint64_t now, uint32_t busy, bool animating)
+/* From the display's submission count, under gGPULock. */
+static bool
+dcvs_animating(uint64_t now, uint32_t submissions)
 {
-	uint64_t idle_ns, low_ns, touch_ns, input_at = hakios_input_activity();
-	uint32_t top = dcvs_high, want = dcvs_index;
+	uint64_t since;
 
-	if (dcvs_hot) {
-		while (top > dcvs_low && khz[top] > DCVS_HOT_KHZ) {
-			top--;
-		}
-	}
-	if (gpu_fence != gov_last_fence || !hakios_gpu_done(gpu_fence)) {
-		gov_last_fence = gpu_fence;
-		gov_idle_since = now;
-	}
-	absolutetime_to_nanoseconds(now - gov_idle_since, &idle_ns);
-	absolutetime_to_nanoseconds(now - gov_low_since, &low_ns);
-	absolutetime_to_nanoseconds(now >= input_at ? now - input_at : 0, &touch_ns);
-	if (input_at != 0 && touch_ns < (uint64_t)gov_touch_ms * NSEC_PER_MSEC) {
-		want = top;
-		gov_low_since = 0;
-	} else if (idle_ns >= 100 * NSEC_PER_MSEC) {
-		want = dcvs_low;
-		gov_low_since = 0;
-	} else if (busy >= gov_up) {
-		want = gov_jump ? top : dcvs_index + 1;
-		gov_low_since = 0;
-	} else if (busy < gov_down) {
-		if (gov_low_since == 0) {
-			gov_low_since = now;
-		} else if (low_ns >= (uint64_t)gov_down_ms * NSEC_PER_MSEC) {
-			want = MAX(dcvs_low, dcvs_index - 1);
-			gov_low_since = now;
-		}
-	} else {
-		gov_low_since = 0;
-	}
-	return MIN(top, MAX(want, animating ? dcvs_floor_index : dcvs_low));
-}
-
-/* From hakios.gpu.cpp, with the clients' lock held; SUBMISSIONS: the user clients' submissions since the last call. */
-void
-hakios_gpu_dcvs(uint32_t submissions)
-{
-	uint64_t busy, now, ticks, elapsed, since;
-	uint32_t percent, high = dcvs_high, next, khz[GPU_SPEEDS_MAX] = { 0 };
-	bool animating;
-
-	if (!gpu_kept || gpu_asleep || !dcvs_enabled) {
-		return;
-	}
-	if (gpugov) {
-		gpu_times();
-		busy = gov_busy_ticks;
-	} else {
-		busy = dcvs_busy_ticks();
-	}
-	now = mach_absolute_time();
-	absolutetime_to_nanoseconds(now - dcvs_time_before, &elapsed);
-	ticks = elapsed * 192 / 10000;                  /* crystal ticks in that time */
-	uint64_t before = gpugov ? gov_busy_before : dcvs_busy_before;
-	percent = ticks != 0 && busy >= before ? (uint32_t)MIN(100ull, (busy - before) * 100 / ticks) : 0;
-	gov_busy_before = gov_busy_ticks;
-	percent = percent > 100 ? 100 : percent;
-	dcvs_busy_before = busy;
-	dcvs_time_before = now;
-	if (dcvs_stats) {
-		/* (the window just ended ran at the speed chosen before it) */
-		if (dcvs_index < DCVS_SPEEDS) {
-			dcvs_speed_ns[dcvs_index] += elapsed;
-		}
-		dcvs_busy_windows += percent > DCVS_UP;
-	}
-	for (uint32_t i = 0; i < board->speed_count && i < GPU_SPEEDS_MAX; i++) {
-		khz[i] = board->speeds[i].khz;
-	}
 	if (submissions >= DCVS_ANIM_SUBMISSIONS) {
 		dcvs_anim_last = now;
 	}
 	absolutetime_to_nanoseconds(now - dcvs_anim_last, &since);
-	/* (counted with the floor off too, for the fb_stats line; dcvs_next ignores it with floor index 0) */
-	animating = dcvs_anim_last != 0 && since <= (uint64_t)DCVS_ANIM_HOLD_MS * NSEC_PER_MSEC;
-	if (dcvs_stats && animating) {
-		/* floored: the floor chose a higher speed than the load alone would have */
-		uint32_t down_floor = dcvs_down_count, down_load = dcvs_down_count;
+	return dcvs_anim_last != 0 && since <= DCVS_ANIM_HOLD_MS * NSEC_PER_MSEC;
+}
 
-		dcvs_anim_windows++;
-		dcvs_floored_windows += dcvs_next(khz, dcvs_index, percent, &down_floor, high, dcvs_low, dcvs_hot, true, dcvs_floor_index) >
-		    dcvs_next(khz, dcvs_index, percent, &down_load, high, dcvs_low, dcvs_hot, false, 0);
+static void
+dcvs_record(uint64_t now, uint64_t elapsed, uint32_t previous, uint32_t percent, bool animating, bool floored)
+{
+	if (dcvs_stats) {
+		dcvs_speed_ns[previous] += elapsed;
+		dcvs_busy_windows += percent > DCVS_UP;
+		dcvs_anim_windows += animating;
+		dcvs_floored_windows += floored;
 	}
-	next = gpugov ? gpugov_next(khz, now, percent, animating) :
-	    dcvs_next(khz, dcvs_index, percent, &dcvs_down_count, high, dcvs_low, dcvs_hot, animating, dcvs_floor_index);
-	if (next != dcvs_index) {
-		if (dcvs_vote(next)) {
-			gov_refused = 0;
-		} else if (gpugov && ++gov_refused == 3) {
-			printf("adreno: gpugov: GMU refused three consecutive speed votes\n");
-			dcvs_enabled = false;
-		}
-	}
-	dcvs_khz_sum += core_khz;
+	dcvs_khz_sum += dcvs_khz[previous];
 	dcvs_busy_sum += percent;
 	dcvs_samples++;
 	absolutetime_to_nanoseconds(now - dcvs_last_note, &elapsed);
@@ -4346,14 +4315,241 @@ hakios_gpu_dcvs(uint32_t submissions)
 	}
 }
 
+/* From hakios.gpu.cpp, with the clients' lock held. The legacy policy uses the GMU busy counter. */
+void
+hakios_gpu_dcvs(uint32_t submissions)
+{
+	uint64_t busy, now, ticks, elapsed;
+	uint32_t percent, next, previous = dcvs_index;
+	bool animating, hot, floored = false;
+
+	if (!gpu_kept || gpu_asleep || !dcvs_enabled) {
+		return;
+	}
+	busy = dcvs_busy_ticks();
+	now = mach_absolute_time();
+	absolutetime_to_nanoseconds(now - dcvs_time_before, &elapsed);
+	ticks = elapsed * 192 / 10000;
+	percent = ticks != 0 && busy >= dcvs_busy_before ? (uint32_t)MIN(100ull, (busy - dcvs_busy_before) * 100 / ticks) : 0;
+	dcvs_busy_before = busy;
+	dcvs_time_before = now;
+	animating = dcvs_animating(now, submissions);
+	hot = dcvs_hot;
+	if (dcvs_stats && animating && dcvs_floor_index != 0) {
+		uint32_t down = dcvs_down_count;
+		uint32_t load = dcvs_next(dcvs_khz, previous, percent, &down, dcvs_high, dcvs_low, hot, false, 0);
+
+		next = dcvs_next(dcvs_khz, previous, percent, &dcvs_down_count, dcvs_high, dcvs_low, hot, true, dcvs_floor_index);
+		floored = next > load;
+	} else {
+		next = dcvs_next(dcvs_khz, previous, percent, &dcvs_down_count, dcvs_high, dcvs_low, hot, animating, dcvs_floor_index);
+	}
+	if (next != previous) {
+		dcvs_vote(next);
+	}
+	dcvs_record(now, elapsed, previous, percent, animating, floored);
+}
+
 static void
 dcvs_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	while (gpu_kept) {
+	while (__atomic_load_n(&gpu_kept, __ATOMIC_RELAXED)) {
 		sleep_ms(DCVS_EVERY_MS);
 		HakiosGPUTick();
 	}
 	thread_terminate(current_thread());
+}
+
+static void
+gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	uint64_t then, busy_then, touch_window, low_since = 0, idle_since;
+	uint64_t idle_window, down_window;
+	uint32_t fence_then, last_submit, refused_in_row = 0;
+	uint64_t last_input = hakios_input_activity();  /* (gpugov_idle) */
+	bool nap_next = false;
+
+	nanoseconds_to_absolutetime((uint64_t)gov_touch_ms * NSEC_PER_MSEC, &touch_window);
+	nanoseconds_to_absolutetime((uint64_t)GPU_GOV_IDLE_MS * NSEC_PER_MSEC, &idle_window);
+	nanoseconds_to_absolutetime((uint64_t)gov_down_ms * NSEC_PER_MSEC, &down_window);
+	printf("adreno: gpugov: the GPU's speed follows its load: every %u ms, %s from %u%% busy, down after %u ms "
+	    "under %u%%, the lowest after %u ms with nothing to do, the top for %u ms after a touch; levels", DCVS_EVERY_MS,
+	    gov_jump ? "the top" : "a level up", gov_up, gov_down_ms, gov_down, GPU_GOV_IDLE_MS, gov_touch_ms);
+	for (uint32_t i = 1; i < board->speed_count; i++) {
+		printf(" %u", dcvs_khz[i] / 1000);
+	}
+	if (!HakiosGPUGovernorLock(NULL)) {
+		printf("\nadreno: gpugov: GPU service has no lock\n");
+		thread_terminate(current_thread());
+		return;
+	}
+	printf(" MHz, now %u\n", dcvs_khz[dcvs_index] / 1000);
+	then = idle_since = mach_absolute_time();
+	busy_then = gpu_busy_total;
+	fence_then = gpu_fence;
+	last_submit = __atomic_load_n(&gov_submissions, __ATOMIC_RELAXED);
+	HakiosGPUGovernorUnlock();
+
+	for (;;) {
+		uint64_t now, span_ns, busy_ns, busy_now, input_at;
+		uint32_t pct, fence_now, submissions, previous, top, want, submit_now;
+
+		if (nap_next) {
+			uint64_t deadline;
+
+			/* (armed first, then the flag, a fence, the submission's number and the touch time read: the submit path
+			 * and the touch path store theirs, a fence, read the flag -- one of the two sees the other) */
+			clock_interval_to_deadline(GPU_GOV_NAP_MS, NSEC_PER_MSEC, &deadline);
+			(void)assert_wait_deadline((event_t)(uintptr_t)&hakios_gpu_gov_napping, THREAD_UNINT, deadline);
+			__atomic_store_n(&hakios_gpu_gov_napping, true, __ATOMIC_RELAXED);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			if (!__atomic_load_n(&gpu_kept, __ATOMIC_RELAXED) ||
+			    __atomic_load_n(&gov_submissions, __ATOMIC_RELAXED) != last_submit ||
+			    hakios_input_activity() != last_input) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				(void)thread_block(THREAD_CONTINUE_NULL);
+			}
+			__atomic_store_n(&hakios_gpu_gov_napping, false, __ATOMIC_RELAXED);
+		} else {
+			sleep_ms(DCVS_EVERY_MS);
+		}
+		HakiosGPUGovernorLock(&submissions);
+		if (!gpu_kept || gpu_recovery_failed) {
+			gov_running = false;
+			HakiosGPUGovernorUnlock();
+			break;
+		}
+		gov_looks++;
+		now = mach_absolute_time();
+		submit_now = __atomic_load_n(&gov_submissions, __ATOMIC_RELAXED);
+		if (nap_next) {
+			gov_naps++;
+			if (submit_now != last_submit) {
+				gov_nap_submits++;
+			} else if (hakios_input_activity() != last_input) {
+				gov_nap_touches++;
+			}
+		}
+		last_submit = submit_now;
+		if (gpu_asleep) {
+			nap_next = gov_idle_on;
+			idle_since = then = now;
+			last_input = hakios_input_activity();
+			HakiosGPUGovernorUnlock();
+			continue;
+		}
+		if (then < dcvs_time_before) {
+			then = dcvs_time_before;
+			busy_then = gpu_busy_total;
+			low_since = 0;
+		}
+		gpu_times();
+		busy_now = gpu_busy_total;
+		fence_now = gpu_fence;
+		previous = want = dcvs_index;
+		top = dcvs_high;
+		if (dcvs_hot) {
+			while (top > dcvs_low && dcvs_khz[top] > DCVS_HOT_KHZ) {
+				top--;
+			}
+		}
+		absolutetime_to_nanoseconds(now - then, &span_ns);
+		busy_ns = (busy_now - busy_then) * 10000 / 192;        /* (19.2 ticks of the core's counter a microsecond) */
+		pct = span_ns ? (uint32_t)MIN(100, 100 * busy_ns / span_ns) : 0;
+		gov_level_us[dcvs_index] += span_ns / 1000;
+		if (fence_now != fence_then || !hakios_gpu_done(fence_now)) {
+			idle_since = now;
+		}
+		input_at = hakios_input_activity();
+		if (touch_window != 0 && input_at != 0 && (input_at >= now || now - input_at < touch_window)) {
+			want = top;
+			low_since = 0;
+		} else if (now - idle_since >= idle_window) {
+			want = dcvs_low;
+			low_since = 0;
+		} else if (pct >= gov_up) {
+			want = gov_jump ? top : MIN(top, previous + 1);
+			low_since = 0;
+		} else if (pct < gov_down) {
+			if (low_since == 0) {
+				low_since = now;
+			} else if (now - low_since >= down_window) {
+				want = MAX(dcvs_low, previous - 1);
+				low_since = now;
+			}
+		} else {
+			low_since = 0;
+		}
+		bool animating = dcvs_animating(now, submissions);
+		uint32_t load = MIN(want, top);
+
+		want = animating ? MIN(top, MAX(load, dcvs_floor_index)) : load;
+		if (want != previous) {
+			if (dcvs_vote(want)) {
+				gov_votes++;
+				refused_in_row = 0;
+			} else {
+				gov_refused++;
+				if (++refused_in_row == 3) {
+					printf("adreno: gpugov: THE GMU REFUSED THREE SPEEDS IN A ROW: the governor stops at %u MHz\n",
+					    dcvs_khz[dcvs_index] / 1000);
+					gov_running = false;
+				}
+			}
+		}
+		dcvs_record(now, span_ns, previous, pct, animating, want > load);
+		nap_next = gov_idle_on && dcvs_index == dcvs_low && !animating && now - idle_since >= idle_window &&
+		    !(touch_window != 0 && input_at != 0 && (input_at >= now || now - input_at < touch_window));
+		last_input = input_at;
+		then = now;
+		busy_then = busy_now;
+		fence_then = fence_now;
+		bool running = gov_running;
+
+		HakiosGPUGovernorUnlock();
+		if (!running) {
+			break;
+		}
+	}
+	thread_terminate(current_thread());
+}
+
+/* Alioth's governor arguments, with out-of-range values leaving the defaults in place. */
+static void
+gpu_gov_start(void)
+{
+	thread_t thread;
+	uint32_t v;
+
+	if (PE_parse_boot_argn("gpugov_up", &v, sizeof(v)) && v >= 10 && v <= 100) {
+		gov_up = v;
+	}
+	if (PE_parse_boot_argn("gpugov_down", &v, sizeof(v)) && v < gov_up) {
+		gov_down = v;
+	}
+	if (PE_parse_boot_argn("gpugov_down_ms", &v, sizeof(v)) && v >= DCVS_EVERY_MS && v <= 5000) {
+		gov_down_ms = v;
+	}
+	if (PE_parse_boot_argn("gpugov_touch_ms", &v, sizeof(v)) && v <= 5000) {
+		gov_touch_ms = v;
+	}
+	PE_parse_boot_argn("gpugov_jump", &gov_jump, sizeof(gov_jump));
+	PE_parse_boot_argn("gpugov_idle", &gov_idle_on, sizeof(gov_idle_on));
+	gov_idle_on = gov_idle_on == 1;
+	if (gov_idle_on) {
+		printf("adreno: gpugov: gpugov_idle=1: at its lowest level, nothing submitted for %u ms and no touch for %u ms, "
+		    "the governor waits for the next submission or a finger (%u ms at most) instead of looking every %u ms\n",
+		    GPU_GOV_IDLE_MS, gov_touch_ms, GPU_GOV_NAP_MS, DCVS_EVERY_MS);
+	}
+	gov_running = true;
+	if (kernel_thread_start(gpu_gov_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "adreno:gpu_gov_thread");
+		thread_deallocate(thread);
+	} else {
+		gov_running = false;
+		dcvs_enabled = false;
+	}
 }
 
 static void
@@ -4368,24 +4564,11 @@ dcvs_start(void)
 		return;
 	}
 	PE_parse_boot_argn("fb_stats", &dcvs_stats, sizeof(dcvs_stats));
-	if (gpugov) {
-		uint32_t v;
-		if (PE_parse_boot_argn("gpugov_up", &v, sizeof(v)) && v >= 10 && v <= 100) {
-			gov_up = v;
-		}
-		if (PE_parse_boot_argn("gpugov_down", &v, sizeof(v)) && v < gov_up) {
-			gov_down = v;
-		}
-		if (PE_parse_boot_argn("gpugov_down_ms", &v, sizeof(v)) && v >= DCVS_EVERY_MS && v <= 5000) {
-			gov_down_ms = v;
-		}
-		if (PE_parse_boot_argn("gpugov_touch_ms", &v, sizeof(v)) && v <= 5000) {
-			gov_touch_ms = v;
-		}
-		PE_parse_boot_argn("gpugov_jump", &gov_jump, sizeof(gov_jump));
-	}
 	dcvs_index = board->speed_start;
 	dcvs_high = board->speed_count - 1;
+	for (uint32_t i = 0; i <= dcvs_high; i++) {
+		dcvs_khz[i] = board->speeds[i].khz;
+	}
 	if (hakios_soc_is("sm8250")) {
 		uint32_t floor_mhz = 0;
 
@@ -4407,11 +4590,12 @@ dcvs_start(void)
 	dcvs_enabled = true;
 	dcvs_resumed();
 	dcvs_last_note = dcvs_time_before;
-	if (kernel_thread_start(dcvs_thread, NULL, &thread) == KERN_SUCCESS) {
+	if (gpugov) {
+		gpu_gov_start();
+	} else if (kernel_thread_start(dcvs_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
-		printf("adreno: %s: the 3D core's speed follows its load, %u to %u MHz, every %u ms (gpu_dcvs=0: kept at %u)\n",
-		    gpugov ? "gpugov" : "dcvs", board->speeds[dcvs_low].khz / 1000, board->speeds[dcvs_high].khz / 1000,
-		    DCVS_EVERY_MS, core_khz / 1000);
+		printf("adreno: dcvs: the 3D core's speed follows its load, %u to %u MHz, every %u ms (gpu_dcvs=0: kept at %u)\n",
+		    dcvs_khz[dcvs_low] / 1000, dcvs_khz[dcvs_high] / 1000, DCVS_EVERY_MS, core_khz / 1000);
 	}
 }
 
@@ -4428,7 +4612,12 @@ hakios_gpu_stop(void)
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
-		gpu_kept = false;                       /* (nothing more is taken) */
+		__atomic_store_n(&gpu_kept, false, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		gov_running = false;
+		if (gov_idle_on) {
+			thread_wakeup((event_t)&hakios_gpu_gov_napping);
+		}
 		quiet = false;
 		/*
 		 * What the core has been given, it finishes first: told to slumber in the middle of a
@@ -4932,7 +5121,7 @@ gpu_times(void)
 			}
 			gpu_timed_by[by]++;
 			gpu_ticks += ticks;
-			gov_busy_ticks += ticks;
+			gpu_busy_total += ticks;
 			gpu_timed_count++;
 		}
 	}
@@ -5032,6 +5221,13 @@ gpu_submit(struct gpu_space *switch_to, const uint64_t *addresses, const uint32_
 	ring(0);
 	ring(gpu_fence);
 	ring_send();
+	if (gov_idle_on) {
+		__atomic_add_fetch(&gov_submissions, 1, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&hakios_gpu_gov_napping, __ATOMIC_RELAXED)) {
+			thread_wakeup((event_t)&hakios_gpu_gov_napping);
+		}
+	}
 	return gpu_fence;
 }
 
@@ -5247,8 +5443,13 @@ hakios_gpu_report(const char *why)
 {
 	uint32_t context = smmu_context(&core_space);
 
-	if (gpu_asleep || !core_runs || !core_is_on ||
-	    !(rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
+	if (gpu_asleep) {
+		/* (the core's registers without power: reading them would hang the bus) */
+		printf("adreno: gpu: %s: submission %u is the last, the core has done %u; THE GPU SLEEPS\n", why, gpu_fence,
+		    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT));
+		return;
+	}
+	if (!core_runs || !core_is_on || !(rd(gpucc.base + GPUCC_GX_GDSCR) & GDSC_POWER_ON)) {
 		printf("adreno: gpu: %s while the command processor is stopped\n", why);
 		return;
 	}
@@ -5264,8 +5465,9 @@ hakios_gpu_report(const char *why)
 		volatile uint32_t *taken = (volatile uint32_t *)(core_scratch.memory + GPU_RING_ROOT_AT);
 
 		to_memory((vm_offset_t)taken, 8);
-		printf("adreno: gpu: %u in-ring switches, last completed table %#llx\n",
-		    ring_switches, (uint64_t)taken[1] << 32 | taken[0]);
+		printf("adreno: gpu:   gpu_ring_switch=1: %u switches in the ring; the last the core took was to %#llx, the "
+		    "ring's end is in %#llx\n", ring_switches, (uint64_t)taken[1] << 32 | taken[0],
+		    (uint64_t)kvtophys((vm_offset_t)(gpu_space_now != NULL ? gpu_space_now : &core_space)->root));
 	}
 	step = 0;
 	if (space_faulted(&core_space)) {
@@ -5320,14 +5522,46 @@ hakios_adreno_minute(void)
 	printf("adreno: the GPU's sensors read %d.%d and %d.%d degrees; its clock is set to %u MHz\n", tenths[0] / 10,
 	    tenths[0] % 10 < 0 ? -(tenths[0] % 10) : tenths[0] % 10, tenths[1] / 10,
 	    tenths[1] % 10 < 0 ? -(tenths[1] % 10) : tenths[1] % 10, core_khz / 1000);
-	if (gpu_sleeps || gpu_wake_failures) {
-		printf("adreno: gpu: %s, %u sleeps, %u wakes, %u failures, max wake %llu us\n",
-		    gpu_asleep ? "asleep" : "awake", gpu_sleeps, gpu_wakes, gpu_wake_failures, gpu_wake_us_most);
+	if (gpu_sleeps != 0 || gpu_wake_failures != 0) {
+		printf("adreno: gpu: %s; slept %u times, woke %u times (%u failed), the last wake %llu ms, the longest %llu ms\n",
+		    gpu_asleep ? "ASLEEP" : "awake", gpu_sleeps, gpu_wakes, gpu_wake_failures, gpu_wake_us_last / 1000,
+		    gpu_wake_us_most / 1000);
 	}
 	if (gpu_spaces > 0) {
-		printf("adreno: gpu: %u client spaces, %u CPU switches, %u ring switches, %u refused\n",
-		    gpu_spaces_made, gpu_space_switches, ring_switches, gpu_space_refused);
+		printf("adreno: gpu: clients' own spaces: %u made, %u switches, %u refused; the core in %s; %u submissions\n",
+		    gpu_spaces_made, gpu_space_switches, gpu_space_refused, gpu_space_now != NULL ? "a client's" : "the shared one",
+		    gpu_fence);
+		if (ring_switch_wanted()) {
+			printf("adreno: gpu: gpu_ring_switch=1: %u switches in the ring; TrustZone's window %s (asked %u times, "
+			    "refused %u)\n", ring_switches, ring_window_open ? "open" : "SHUT: this processor switches",
+			    ring_window_asked, ring_window_refused);
+		}
 	}
+	if (!HakiosGPUGovernorLock(NULL)) {
+		return;
+	}
+	if (gov_running || gov_votes != 0 || gov_refused != 0) {
+		uint64_t all = 0;
+		char line[160];
+		int at;
+
+		for (uint32_t i = 0; i < board->speed_count; i++) {
+			all += gov_level_us[i];
+		}
+		at = snprintf(line, sizeof(line), "adreno: gpugov: since the last line:");
+		for (uint32_t i = 1; i < board->speed_count && all != 0 && at < (int)sizeof(line) - 24; i++) {
+			at += snprintf(line + at, sizeof(line) - at, " %u MHz %llu%%", dcvs_khz[i] / 1000, 100 * gov_level_us[i] / all);
+		}
+		printf("%s; %u votes, %u refused%s\n", line, gov_votes, gov_refused, gov_running ? "" : " (STOPPED)");
+		if (gov_idle_on) {
+			printf("adreno: gpugov: gpugov_idle: since the last line %u looks, %u of them after a nap; %u naps ended by "
+			    "a submission, %u by a touch\n", gov_looks, gov_naps, gov_nap_submits, gov_nap_touches);
+		}
+		gov_looks = gov_naps = gov_nap_submits = gov_nap_touches = 0;
+		bzero(gov_level_us, sizeof(gov_level_us));
+		gov_votes = gov_refused = 0;
+	}
+	HakiosGPUGovernorUnlock();
 }
 
 /* ---- beside the steps: what the firmware left the display doing (boot-arg display_probe=1) ---------------- */
@@ -5623,7 +5857,7 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			PE_parse_boot_argn("gpu_irq", &gpu_irq_wanted, sizeof(gpu_irq_wanted));
-			gpu_kept = true;
+			__atomic_store_n(&gpu_kept, true, __ATOMIC_RELAXED);
 			gpu_irq_on();
 			quiet = true;
 			printf("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");

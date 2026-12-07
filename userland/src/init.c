@@ -1,5 +1,8 @@
 /*
  * Process 1 of the Darwin bring-up, until it hands over to the real launchd.
+ * Munch's volatile preference seeds follow xiongnemo/hakios-alioth (17ffadb, 5920ee5, a97e9ce).
+ * The injection list capacity follows xiongnemo/hakios-alioth (226b0f0).
+ * RAM keybag startup follows JopangJovan/hackios-xnu-kernel-umi 0afc2bf.
  *
  * It lives in the small image mounted on /redwood (see stage0.c) and
  *   - mounts the data volume on /private/var -- HFS Plus on the phone's flash
@@ -63,7 +66,7 @@ join(const char *a, const char *b, const char *c)
 static const char *
 boot_arg(const char *name)
 {
-	static char args[1024], value[128];
+	static char args[4096], value[128];
 	size_t len = sizeof(args) - 1, n = strlen(name);
 
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
@@ -71,19 +74,19 @@ boot_arg(const char *name)
 	}
 	args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
 	for (char *p = args; *p;) {
-		while (*p == ' ') {
+		while (*p == ' ' || *p == '\t') {
 			p++;
 		}
 		if (strncmp(p, name, n) == 0 && p[n] == '=') {
 			size_t i = 0;
 
-			for (p += n + 1; *p && *p != ' ' && i < sizeof(value) - 1; p++) {
+			for (p += n + 1; *p && *p != ' ' && *p != '\t' && i < sizeof(value) - 1; p++) {
 				value[i++] = *p;
 			}
 			value[i] = 0;
 			return value;
 		}
-		while (*p && *p != ' ') {
+		while (*p && *p != ' ' && *p != '\t') {
 			p++;
 		}
 	}
@@ -100,6 +103,71 @@ bind_dir(const char *from, const char *to)
 		printf("  bindfs %s on %s: %s\n", from, to, strerror(errno));
 	}
 	return ok;
+}
+
+static const char *ram_jobs = "/LaunchDaemons";
+
+static void
+select_ram_telephony_jobs(int passcode)
+{
+	const char *enabled = boot_arg("munch_modem_sim");
+	if (enabled == NULL || strcmp(enabled, "1") != 0) {
+		return;
+	}
+	const char *profile = boot_arg("munch_modem");
+	if (profile == NULL) {
+		return;
+	}
+	unsigned mode = 0;
+	for (const char *p = profile; *p; p++) {
+		if (*p < '0' || *p > '9') return;
+		if (mode < 7) mode = 10 * mode + (unsigned)(*p - '0');
+	}
+	if (mode < 7) {
+		return;
+	}
+	char source[256];
+	struct stat st;
+
+	strcpy(source, in_image("/LaunchDaemons.munch"));
+	if (stat(source, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
+		if (passcode) ram_jobs = "/LaunchDaemons.munch";
+		else check(bind_dir(source, in_image("/LaunchDaemons")), "the Munch SIM telephony jobs");
+	}
+}
+
+/* JopangJovan/hackios-xnu-kernel-umi 924a0a0 (MIT) loads the stock job
+ * after modem startup. Wait before handing PID 1 to launchd so demand for
+ * a Mach service cannot start CommCenter before its IOKit provider exists. */
+static void
+select_ram_commcenter_jobs(int passcode)
+{
+	const char *value = boot_arg("munch_commcenter");
+	if (value == NULL || strcmp(value, "1") != 0) return;
+	value = boot_arg("munch_modem");
+	if (value == NULL || strcmp(value, "7") != 0) return;
+	value = boot_arg("munch_modem_sim");
+	if (value == NULL || strcmp(value, "1") != 0) return;
+	value = boot_arg("baseband");
+	if (value == NULL || strcmp(value, "1") != 0) return;
+	value = boot_arg("var_store");
+	if ((value != NULL && strcmp(value, "0") != 0) || boot_arg("var_hfs") != NULL) return;
+
+	struct stat st;
+	char source[256];
+	strcpy(source, in_image("/LaunchDaemons.munch-commcenter"));
+	if (stat(source, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) return;
+
+	/* run88: the X55 is ONLINE well after launchd must start, so PID 1 no longer waits; the job goes in when the
+	 * kernel has the readiness sysctl at all, and CommCenter's own bridge (munch_commcenter_boot.c) waits for it */
+	int online = 0;
+	size_t size = sizeof(online);
+	if (sysctlbyname("kern.hakios.munch_commcenter_online", &online, &size, NULL, 0) == 0) {
+		if (passcode) ram_jobs = "/LaunchDaemons.munch-commcenter";
+		else check(bind_dir(source, in_image("/LaunchDaemons")), "the Munch native CommCenter jobs");
+		return;
+	}
+	printf("init: native CommCenter services unavailable, leaving the stock job unloaded\n");
 }
 
 static void
@@ -925,6 +993,8 @@ mount_writable(void)
 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
 	int ok, fd, made = 0, files = 0;
 	const char *jb;
+	const char *store = boot_arg("var_store");
+	int ram_seeds = store == NULL || strcmp(store, "1") != 0;
 	struct stat st;
 
 	printf("\n-- writable filesystem --\n");
@@ -967,9 +1037,10 @@ mount_writable(void)
 			made++;
 		} else if (count == 3 && f[0][0] == 'l') {
 			symlink(f[1], f[2]);
-		} else if (count == 6 && f[0][0] == 'f') {
+		} else if (count == 6 && (f[0][0] == 'f' || (f[0][0] == 'r' && !var_kept && ram_seeds))) {
 			/* a file of ours to start with (build.sh: the var/ directory): mode, owner, group, path, source in the image;
-			 * on the kept volume only if it is not there yet -- what Darwin made of it since is what counts */
+			 * on the kept volume only if it is not there yet -- what Darwin made of it since is what counts.
+			 * The 'r' entries are overrides only when /private/var is in RAM and the saver is disabled. */
 			if (var_kept && lstat(f[4], &st) == 0) {
 				files++;
 			} else if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8), (int)parse_number(f[2], 10),
@@ -1089,6 +1160,47 @@ mount_writable(void)
 		    users ? ", users resolvable" : "");
 		check(grafted, "graft the package manager's prefix onto the data volume");
 	}
+}
+
+/* JopangJovan/hackios-xnu-kernel-umi 0afc2bf. Stock keybagd --init runs
+ * before launchd publishes clients of the MobileKeyBag service. */
+static int
+init_ram_keybag(void)
+{
+	struct stat bridge;
+	if (stat(in_image("/lib/libhakios.munch-passcode.dylib"), &bridge) != 0 ||
+	    (bridge.st_mode & S_IFMT) != S_IFREG) {
+		printf("passcode: use the MUNCH_PASSCODE=1 RAM image\n");
+		return 0;
+	}
+	const char *helper = in_image("/bin/munch_keybag_boot");
+	char *argv[] = { (char *)helper, NULL };
+	int status;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		execve(helper, argv, environ);
+		printf("passcode: use a MUNCH_PASSCODE=1 RAM image (%s)\n", strerror(errno));
+		_exit(127);
+	}
+	pid_t waited;
+	do {
+		waited = pid > 0 ? wait4(pid, &status, 0, NULL) : -1;
+	} while (pid > 0 && waited < 0 && errno == 4 /* EINTR */);
+	if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		printf("passcode: keybagd --init failed\n");
+		return 0;
+	}
+	printf("passcode: keybagd --init exited successfully\n");
+	return 1;
+}
+
+static int
+select_passcode_jobs(void)
+{
+	char source[256];
+	strcpy(source, in_image(join(ram_jobs, ".passcode", "")));
+	return bind_dir(source, in_image("/LaunchDaemons"));
 }
 
 /*
@@ -1474,16 +1586,17 @@ static void
 configure_inject(void)
 {
 	/*
-	 * 4 KB and not 512 bytes: the file was already 267 bytes with three insertions in it,
-	 * half the buffer, and what overflowing it does is the worst of the three places this
-	 * pattern was in. The tail is not dropped -- it is handed to kern.exec_inject as half a
-	 * program name, which then matches nothing, so the insertion simply never happens and
-	 * nothing says why.
+	 * xiongnemo/hakios-alioth (226b0f0): the kernel accepts 4096 bytes including NUL.
+	 * Read one extra byte so an oversized file cannot install a partial injection list.
 	 */
-	char conf[4096];
+	char conf[4096 + 1];
 	long n = (long)read_whole(in_image("/etc/inject.conf"), conf, sizeof(conf));
 
 	if (n < 0) {
+		return;
+	}
+	if ((size_t)n >= sizeof(conf) - 1) {
+		printf("init: inject.conf exceeds the 4095-byte kernel limit\n");
 		return;
 	}
 	while (n > 0 && (conf[n - 1] == '\n' || conf[n - 1] == ' ')) {
@@ -1572,6 +1685,19 @@ main(int argc, char **argv, char **envp)
 	}
 
 	printf("\n=== init: process %d, started as %s ===\n", getpid(), argc > 0 ? argv[0] : "?");
+
+	const char *passcode_arg = boot_arg("munch_passcode");
+	int passcode = passcode_arg != NULL && strcmp(passcode_arg, "1") == 0;
+	if (passcode) {
+		const char *store = boot_arg("var_store");
+		if ((store != NULL && strcmp(store, "0") != 0) || boot_arg("root_apfs") != NULL ||
+		    boot_arg("var_hfs") != NULL || boot_arg("ufs") != NULL ||
+		    boot_arg("ufs_write") != NULL || boot_arg("ufs_native") != NULL || boot_arg("ufs_probe") != NULL) {
+			printf("passcode: refusing a storage-backed boot\n");
+			reboot(RB_HALT);
+			return 1;
+		}
+	}
 	{
 		const char *dev = boot_arg("root_apfs");
 
@@ -1584,7 +1710,14 @@ main(int argc, char **argv, char **envp)
 
 	show_system();
 	mount_writable();
+	if (passcode && !init_ram_keybag()) {
+		reboot(RB_HALT);
+		return 1;
+	}
 	restore_var();
+	if (!flash_root_mode && boot_arg("root_apfs") == NULL) {
+		select_ram_telephony_jobs(passcode);
+	}
 	test_files();
 	test_writable();
 	test_memory();
@@ -1598,6 +1731,14 @@ main(int argc, char **argv, char **envp)
 	chmod("/dev/console", 0666);
 	configure_inject();
 	configure_vnodes();
+	if (!flash_root_mode && boot_arg("root_apfs") == NULL) {
+		select_ram_commcenter_jobs(passcode);
+	}
+	if (passcode && !select_passcode_jobs()) {
+		printf("passcode: stock keybagd job could not be published\n");
+		reboot(RB_HALT);
+		return 1;
+	}
 	run_rc(in_image("/etc/rc"));
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);

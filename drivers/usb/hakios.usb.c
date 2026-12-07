@@ -1,8 +1,11 @@
+/* Host handoff from xiongnemo/hakios-alioth 4a893b6 and 4d09acb. */
 /*
  * SM8250 USB device controller on POCO F4 (munch).
  * Ported from xiongnemo/hakios-alioth, using FFT-infra/QcomXnuUsbDebug
  * and the Asahi Linux m1n1 DWC3 core.
  *
+ * AMDS profile adapted from printlndarling/hakios-thyme 464ea40.
+ * usb_gadget=N  3 selects the RAM-only Windows AMDS profile (default 0).
  * usb=N  Select the SM8250 USB mode (0 off, 1 read-only, 2 CDC ACM, 3 iPhone usbmux).
  * Mode 1 reads DWC3, QSCRATCH, GCC and SMMU state while fastboot stays live.
  * Mode 2 exposes 1209:316d and mode 3 exposes 05ac:12a8 with a local random UDID.
@@ -66,8 +69,10 @@ extern volatile uint64_t loader_log_tee_total;
 #define DWC3_GEVNTCOUNT0        0xc40c
 #define DWC3_DCFG               0xc700
 #define DWC3_DCTL               0xc704
+#define DWC3_RUN_STOP           (1u << 31)
 #define DWC3_DEVTEN             0xc708
 #define DWC3_DSTS               0xc70c
+#define DWC3_DEVCTRLHLT         (1u << 22)
 #define DWC3_DALEPENA           0xc720
 #define DWC3_DEPCMDPAR2(n)      (0xc800 + 0x10 * (n))
 #define DWC3_DEPCMD(n)          (0xc80c + 0x10 * (n))
@@ -77,6 +82,12 @@ extern void loader_log_line(const char *line);
 extern void loader_log_usb_enable(void);
 
 static uint32_t level;
+static bool usb_amds;
+static bool amds_reattach;
+static unsigned amds_reconnects;
+
+#define AMDS_RECONNECT_LIMIT 8
+#define AMDS_DETACH_MS 750
 static vm_offset_t gcc, dwc, smmu;
 
 /*
@@ -257,6 +268,7 @@ static LCK_GRP_DECLARE(usb_lck_grp, "hakios-usb");
 static LCK_MTX_DECLARE(usb_lock, &usb_lck_grp);
 static volatile bool usb_owned;         /* dwc3_init() done: the controller is ours until hakios_usb_quiesce() */
 static volatile bool usb_stopping;
+static bool usb_paused;                 /* under usb_lock; the host thread owns the controller */
 static volatile bool usb_failed;
 static uint64_t log_at;                 /* the next character of the log tee for the port */
 static uint64_t log_skipped;            /* characters of the log that came faster than the port took them */
@@ -296,6 +308,7 @@ struct hakios_usb_note {
 	char text[160];
 };
 #define HAKIOS_USB_NOTE         _IOW('u', 5, struct hakios_usb_note)
+#define HAKIOS_USB_REATTACH     _IO('u', 6)
 extern int hakios_usbmux_publish(void);
 extern void hakios_usbmux_host(bool connected);
 extern void thread_set_thread_name(thread_t thread, const char *name);
@@ -315,6 +328,17 @@ usb_mode_sysctl SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_mode, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, usb_mode_sysctl, "I", "Active HakiOS USB device mode");
+
+static int
+usb_amds_sysctl SYSCTL_HANDLER_ARGS
+{
+	int active = usb_amds && usb_taken && !usb_failed && !usb_stopping;
+
+	return sysctl_handle_int(oidp, &active, 0, req);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_amds, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, usb_amds_sysctl, "I", "Windows Apple Mobile Device Service USB profile");
 
 static volatile int mux_pid = -1;       /* ... that program, the phone's USB mux, while it has the port */
 
@@ -503,7 +527,7 @@ bring_up(void)
 		/* an iPhone X (iPhone10,3: PID 0x12a8, as Apple's Windows driver lists it) */
 		identity = (struct dwc3_identity){
 			.vid = 0x05ac, .pid = 0x12a8, .manufacturer = "Apple Inc.", .product = "iPhone", .serial = mux_serial,
-			.mux = 1, .bcd_device = 0x1006,
+			.mux = usb_amds ? DWC3_AMDS : 1, .bcd_device = 0x1006,
 		};
 	}
 	int r = dwc3_init(usb_context, sizeof(usb_context), &io, &identity, usb_dma, usb_dma_pa, sizeof(usb_dma));
@@ -548,7 +572,7 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	}
 	lck_mtx_lock(&usb_lock);
-	r = bring_up();
+	r = usb_paused ? 0 : bring_up();
 	lck_mtx_unlock(&usb_lock);
 	if (r != 0) {
 		usb_failed = true;
@@ -557,9 +581,11 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	if (level == 3) {
-		say("usb: iPhone (05ac:12a8, serial ...%.4s) with Apple's usbmux interface; DMA at %#llx\n",
-		    mux_serial + 36, usb_dma_pa);
+		say("usb: iPhone (05ac:12a8) with Apple's usbmux interface; DMA at %#llx\n", usb_dma_pa);
 		log_mode = false;
+		if (usb_amds) {
+			say("usb: Windows AMDS profile active\n");
+		}
 		r = hakios_usbmux_publish();
 		say("usb: AppleUSBDeviceMux for lockdownd: %s (%d)\n", r == 0 ? "published" : "NOT PUBLISHED", r);
 	} else {
@@ -577,7 +603,22 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 			lck_mtx_unlock(&usb_lock);
 			break;
 		}
-		r = dwc3_poll(usb_dev, 64);
+		if (usb_paused) {
+			lck_mtx_unlock(&usb_lock);
+			delay_for_interval(20, NSEC_PER_MSEC);
+			continue;
+		}
+		bool halted = usb_owned && usb_amds && !(rd(dwc, DWC3_DCTL) & DWC3_RUN_STOP) &&
+		    (rd(dwc, DWC3_DSTS) & DWC3_DEVCTRLHLT);
+		bool reattach = usb_owned && (amds_reattach || halted);
+
+		if (!usb_owned) {
+			r = bring_up();
+			restarted = true;
+			say("usb: device mode resumed after host (%d)\n", r);
+		} else {
+			r = reattach ? -1 : dwc3_poll(usb_dev, 64);
+		}
 		if (r < 0) {
 			restarted = true;
 			/*
@@ -585,14 +626,42 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 			 * leave and come back), not the shared core's dwc3_recover(), which reconfigures the endpoints
 			 * but leaves its idea of what is armed as it was, and EP0 then never gets a SETUP again.
 			 */
-			(void)dwc3_stop(usb_dev);
-			r = bring_up();
+			int stopped = usb_owned ? dwc3_stop(usb_dev) : 0;
+
+			/* A failed halt can still need another stop on return. */
+			if (stopped == 0) {
+				usb_owned = false;
+			}
+			if (reattach) {
+				amds_reattach = false;
+				if (stopped != 0 || amds_reconnects >= AMDS_RECONNECT_LIMIT) {
+					r = stopped != 0 ? stopped : -1;
+				} else {
+					amds_reconnects++;
+					say("usb: AMDS reattach %u (%s)\n", amds_reconnects,
+					    halted ? "controller halted" : "lockdownd is listening");
+					lck_mtx_unlock(&usb_lock);
+					assert_wait_timeout(&usb_poll_event, THREAD_UNINT, AMDS_DETACH_MS, NSEC_PER_MSEC);
+					thread_block(THREAD_CONTINUE_NULL);
+					lck_mtx_lock(&usb_lock);
+					if (usb_stopping) {
+						lck_mtx_unlock(&usb_lock);
+						break;
+					}
+					if (usb_paused) {
+						lck_mtx_unlock(&usb_lock);
+						continue;
+					}
+					r = bring_up();
+				}
+			} else {
+				r = bring_up();
+			}
 			if (++usb_failures <= 20) {
 				say("usb: the controller failed, started again from scratch (%d; %u so far)\n", r, usb_failures);
 			}
 			if (r != 0) {
 				usb_failed = true;
-				usb_owned = false;
 				wakeup(rx_ring);
 				selwakeup(&usb_rsel);
 				lck_mtx_unlock(&usb_lock);
@@ -702,7 +771,7 @@ usbdev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 
 	lck_mtx_lock(&usb_lock);
 	while (rx_head == rx_tail) {
-		if (usb_failed || usb_stopping || (!usb_owned && level != 3)) {
+		if (usb_failed || usb_stopping || (!usb_owned && !usb_paused && level != 3)) {
 			lck_mtx_unlock(&usb_lock);
 			return EIO;
 		}
@@ -843,7 +912,7 @@ usbdev_select(__unused dev_t dev, int which, void *wql, struct proc *p)
 	int ready = 0;
 
 	lck_mtx_lock(&usb_lock);
-	if (usb_failed || usb_stopping || (!usb_owned && level != 3)) {
+	if (usb_failed || usb_stopping || (!usb_owned && !usb_paused && level != 3)) {
 		ready = 1;
 	} else if (which == FREAD) {
 		ready = rx_head != rx_tail;
@@ -900,6 +969,10 @@ usbdev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __
 		if (level != 3 || hakios_usb_mux_pid() != proc_selfpid()) {
 			return level != 3 ? ENOTSUP : EPERM;
 		}
+		lck_mtx_lock(&usb_lock);
+		if (usb_paused) {
+			here = 0;
+		}
 		if (here != host_was) {
 			if (changes++ < 400) {
 				if (again != 0) {
@@ -914,6 +987,7 @@ usbdev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __
 		} else {
 			again++;
 		}
+		lck_mtx_unlock(&usb_lock);
 		hakios_usbmux_host(here);
 		return 0;
 	}
@@ -928,6 +1002,18 @@ usbdev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __
 			say("usbmux: %.*s\n", (int)strnlen(note->text, sizeof(note->text)), note->text);
 		}
 		return 0;
+	}
+	case HAKIOS_USB_REATTACH: {
+		if (!usb_amds || hakios_usb_mux_pid() != proc_selfpid()) {
+			return !usb_amds ? ENOTSUP : EPERM;
+		}
+		lck_mtx_lock(&usb_lock);
+		bool can_reattach = usb_owned && !usb_stopping && amds_reconnects < AMDS_RECONNECT_LIMIT;
+		if (can_reattach) {
+			amds_reattach = true;
+		}
+		lck_mtx_unlock(&usb_lock);
+		return can_reattach ? 0 : EBUSY;
 	}
 	case HAKIOS_USB_IPHONE: {
 		const struct hakios_usb_iphone *ask = (const struct hakios_usb_iphone *)(void *)data;
@@ -972,6 +1058,43 @@ static const struct cdevsw usb_cdevsw = {
  * not waited for (a processor that held it is gone); the shared core's stop ends the transfers and halts the
  * device side and discards its event-DMA mapping before UEFI restarts its link.
  */
+bool hakios_usb_device_pause(bool pause);
+
+bool
+hakios_usb_device_pause(bool pause)
+{
+	int result = 0;
+
+	lck_mtx_lock(&usb_lock);
+	if (pause && usb_owned) {
+		result = usb_stopping ? EIO : dwc3_stop(usb_dev);
+		if (result == 0) {
+			usb_owned = false;
+		} else {
+			usb_stopping = true;
+			usb_failed = true;
+		}
+	}
+	usb_paused = pause;
+	if (pause) {
+		amds_reattach = false;
+		usb_generation++;
+		rx_head = rx_tail = 0;
+		wakeup(rx_ring);
+		wakeup(&usb_wchan);
+		selwakeup(&usb_rsel);
+		selwakeup(&usb_wsel);
+	}
+	lck_mtx_unlock(&usb_lock);
+	if (pause && usb_taken) {
+		if (level == 3) {
+			hakios_usbmux_host(false);
+		}
+		say("usb: gadget handoff %s\n", result == 0 ? "complete" : "failed to stop DMA");
+	}
+	return result == 0;
+}
+
 void hakios_usb_quiesce(void);
 
 void
@@ -1010,21 +1133,39 @@ hakios_usb_quiesce(void)
 	}
 }
 
-static void
-take_controller(void)
+bool hakios_usb_controller_lent(void);
+bool hakios_usb_dma_passthrough(void);
+
+bool
+hakios_usb_controller_lent(void)
 {
 	uint32_t usbfree = 0;
-	thread_t thread;
-	int major;
 	DTEntry chosen;
 	const void *lent;
 	unsigned int lent_size;
 
-	PE_parse_boot_argn("usbfree", &usbfree, sizeof(usbfree));
+	return PE_parse_boot_argn("usbfree", &usbfree, sizeof(usbfree)) && usbfree == 1 &&
+	       SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+	       SecureDTGetProperty(chosen, "hakios-usb-lent", &lent, &lent_size) == kSuccess &&
+	       lent_size == sizeof(uint32_t) && *(const uint32_t *)lent == 1;
+}
 
-	if (usbfree != 1 || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
-	    SecureDTGetProperty(chosen, "hakios-usb-lent", &lent, &lent_size) != kSuccess ||
-	    lent_size != sizeof(uint32_t) || *(const uint32_t *)lent != 1) {
+bool
+hakios_usb_dma_passthrough(void)
+{
+	if (smmu == 0) {
+		smmu = ml_io_map(SMMU_BASE, 0x1000);
+	}
+	return smmu != 0 && look_smmu();
+}
+
+static void
+take_controller(void)
+{
+	thread_t thread;
+	int major;
+
+	if (!hakios_usb_controller_lent()) {
 		say("usb: the loader did not lend the controller; leaving it alone\n");
 		return;
 	}
@@ -1073,8 +1214,15 @@ void
 hakios_usb_init(void)
 {
 	char hw[16] = { 0 };
+	char gadget[16] = { 0 };
+	uint32_t otg = 0;
 
-	if (!PE_parse_boot_argn("usb", &level, sizeof(level)) || level == 0 || level > 3) {
+	PE_parse_boot_argn("usb", &level, sizeof(level));
+	usb_amds = PE_parse_boot_arg_str("usb_gadget", gadget, sizeof(gadget)) && strcmp(gadget, "3") == 0;
+	if (usb_amds) {
+		level = 3;
+	}
+	if (level == 0 || level > 3) {
 		return;
 	}
 	if (!PE_parse_boot_arg_str("hw", hw, sizeof(hw)) || strcmp(hw, "munch") != 0) {
@@ -1087,7 +1235,8 @@ hakios_usb_init(void)
 		say("usb: cannot map the registers\n");
 		return;
 	}
-	if (level == 2) {
+	(void)PE_parse_boot_argn("otg", &otg, sizeof(otg));
+	if (level == 2 && otg < 3) {
 		loader_log_usb_enable();
 	}
 	say("usb: level %u: reading controller state\n", level);
@@ -1095,7 +1244,7 @@ hakios_usb_init(void)
 	look_controller();
 	bool passthrough = look_smmu();
 
-	if (level >= 2) {
+	if (level >= 2 && otg < 3) {
 		if (!passthrough) {
 			say("usb: stream 0 physical DMA is unconfirmed; controller left alone\n");
 			return;

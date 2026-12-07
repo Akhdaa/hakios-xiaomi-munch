@@ -3,7 +3,9 @@
  * which on real hardware talks to the Secure Enclave), as seen by MobileKeyBag.framework
  * and libaks.
  *
- * It describes one fixed situation: a device that has no passcode -- never locked, unlocked
+ * JopangJovan/hackios-xnu-kernel-umi 0afc2bf
+ *
+ * The default path describes a device that has no passcode -- never locked, unlocked
  * since boot. No keys exist here. The keychain (securityd) gives every item a key of its own and
  * has it wrapped by the key of the item's protection class (kAKSWrapKey) before it stores it, and
  * unwrapped (kAKSUnwrapKey) to read the item: that is answered, so that the keychain works -- but
@@ -23,6 +25,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <libkern/c++/OSBoolean.h>
 
 #include "MiniDrivers.h"
 
@@ -111,6 +114,8 @@ configuration(uint8_t * buf)
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+#include "PasscodeSystem.h"
+
 class AppleKeyStore : public IOService
 {
 	OSDeclareDefaultStructors(AppleKeyStore);
@@ -127,6 +132,18 @@ AppleKeyStore::start(IOService * provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
+	/* munch_passcode=1  Enable the session-only keybag on the Munch RAM loader */
+	int passcode = 0, software = 0;
+	if (PE_parse_boot_argn("munch_passcode", &passcode, sizeof(passcode)) && passcode == 1 &&
+	    PE_get_default("no-effaceable-storage", &software, sizeof(software)) && software == 1) {
+		gSystemBag.lock = IOLockAlloc();
+		if (!gSystemBag.lock) {
+			IOLog("MiniAppleKeyStore: could not allocate system bag lock\n");
+			return false;
+		}
+		gSystemBag.awaitingLoad = true;
+		IOLog("MiniAppleKeyStore: RAM passcode waiting for keybagd initialization\n");
+	}
 	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
 	setName("AppleKeyStore");
 	registerService();
@@ -139,8 +156,12 @@ class AppleKeyStoreUserClient : public IOUserClient
 
 	static IOReturn answer(IOExternalMethodArguments * args, const uint8_t * bytes, size_t length);
 	IOReturn method(uint32_t selector, IOExternalMethodArguments * args);
+	PasscodeClient *fPasscode;
+	bool fDeviceEntitled;
 
 public:
+	virtual bool initWithTask(task_t owner, void *token, UInt32 type, OSDictionary *properties) APPLE_KEXT_OVERRIDE;
+	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
@@ -148,6 +169,29 @@ public:
 };
 
 OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient);
+
+bool
+AppleKeyStoreUserClient::initWithTask(task_t owner, void *token, UInt32 type, OSDictionary *properties)
+{
+	fPasscode = NULL;
+	fDeviceEntitled = false;
+	if (!IOUserClient::initWithTask(owner, token, type, properties)) return false;
+	if (!gSystemBag.lock) return true;
+
+	fPasscode = aks_alloc(owner);
+	if (!fPasscode) return false;
+	OSObject *entitlement = copyClientEntitlement(owner, "com.apple.keystore.device");
+	fDeviceEntitled = entitlement == kOSBooleanTrue;
+	OSSafeReleaseNULL(entitlement);
+	return true;
+}
+
+void
+AppleKeyStoreUserClient::free(void)
+{
+	aks_free(fPasscode);
+	IOUserClient::free();
+}
 
 IOReturn
 AppleKeyStoreUserClient::clientClose(void)
@@ -158,7 +202,8 @@ AppleKeyStoreUserClient::clientClose(void)
 	return kIOReturnSuccess;
 }
 
-/* keybagd asks to be told about keys to back up and bags to save; there never are any. */
+/* Candidate saving is synchronous. MobileKeyBag state events go through the
+ * service interest channel, independently of keybagd's backup/save ports. */
 IOReturn
 AppleKeyStoreUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon)
 {
@@ -224,6 +269,28 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 IOReturn
 AppleKeyStoreUserClient::method(uint32_t selector, IOExternalMethodArguments * args)
 {
+	if (fPasscode && aks_native_selector(selector)) {
+		bool admin = clientHasPrivilege((void *)fPasscode->owner, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+		IOLockLock(fPasscode->lock);
+		IOLockLock(gSystemBag.lock);
+		uint8_t before = aks_system_flags();
+		IOReturn ret = aks_system_method(fPasscode, selector, args, admin, fDeviceEntitled);
+		uint8_t after = aks_system_flags();
+		bool changed = ret == kIOReturnSuccess && before != after;
+		bool first = ret == kIOReturnSuccess && gSystemBag.installed &&
+		    gSystemBag.bag.everUnlocked && !gSystemBag.firstEventSent;
+		if (first) gSystemBag.firstEventSent = true;
+		IOLockUnlock(gSystemBag.lock);
+		IOLockUnlock(fPasscode->lock);
+		IOService *provider = getProvider();
+		if (changed) {
+			IOLog("MiniAppleKeyStore: system bag state %u -> %u\n", before, after);
+			if (provider) provider->messageClients(kAKSStateEvent);
+		}
+		if (first && provider) provider->messageClients(kAKSFirstUnlockEvent);
+		return ret;
+	}
+
 	static const uint8_t bagUUID[16] = { 0x72, 0x65, 0x64, 0x77, 0x6f, 0x6f, 0x64, 0x00, 0x6b, 0x65, 0x79, 0x62, 0x61, 0x67, 0x00, 0x01 };
 	uint8_t der[128];
 	uint64_t * out = args->scalarOutput;

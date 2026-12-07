@@ -11,7 +11,7 @@ SRC=${1:-${XNU_SRC:-$HERE/../xnu-src/xnu-8796.121.2}}
 BASE=c54f35ca767986246321eb901baf8f5ff7923f6a           # tag xnu-8796.121.2
 # never part of the work: build output and what editors, patch and python leave behind
 # nor what tools/hakios-config.py kernel writes for one configuration (the drivers' choice)
-JUNK='^BUILD/|^config/MASTER\.hakios$|^bsd/dev/hakios\.drivers\.h$|(^|/)__pycache__/|\.(orig|rej|pyc|o|swp)$|\.bak[0-9]*$|~$|(^|/)\.DS_Store$'
+JUNK='^BUILD/|^config/MASTER\.(hakios|usbfs)$|^bsd/dev/hakios\.drivers\.h$|(^|/)__pycache__/|\.(orig|rej|pyc|o|swp)$|\.bak[0-9]*$|~$|(^|/)\.DS_Store$'
 
 cd "$SRC"
 git cat-file -e "$BASE^{commit}" 2>/dev/null || { echo "export.sh: $SRC is not a clone of xnu at $BASE" >&2; exit 1; }
@@ -42,6 +42,10 @@ fi
 while read -r f; do rm -f "$HERE/files.new/bsd/hfs/$f"; done < "$HERE/hfs/core.list"
 while read -r f; do rm -f "$HERE/files.new/bsd/hfs_encodings/$f"; done < "$HERE/hfs/encodings.list"
 "$HERE/hfs/hfs.sh" export "$SRC"
+
+# xiongnemo/hakios-alioth 6fd3064: preserve the USB file-system patches and leave the Apple sources with their releases.
+"$HERE/usbfs/usbfs.sh" export "$SRC"
+rm -rf "$HERE/files.new/bsd/msdosfs" "$HERE/files.new/bsd/ntfs"
 
 # The drivers (drivers/map) are kept by subsystem in drivers/<subsystem>/, not under files/: take them out of
 # files.new and put each one where the map says. A hakios.* file the map does not list is refused, not guessed at.

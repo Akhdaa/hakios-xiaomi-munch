@@ -1,5 +1,8 @@
+/* Ported from xiongnemo/hakios-alioth 6dbd53e (devices/redmi-k40/overlays/wifi/lx/src/lx_bus.c), APSL 2.0. */
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/wifi/lx/src/lx_bus.c), APSL 2.0.
+ * Short WLAN-off reply wait from xiongnemo/hakios-alioth (8f4b0b0, b0b440c).
+ * Firmware log privacy for the Settings port from xiongnemo/hakios-alioth 3870751.
  *
  * The radio's bus, for as long as ath11k's own (ahb.c, pcic.c) is not built: what stands between
  * the driver's core and this phone's WCN6750. It does what ahb.c's probe does for this chip, in
@@ -98,6 +101,8 @@ static struct ath11k_msi_user msi_users[] = {
 	{ .name = "DP", .num_vectors = 18, .base_vector = 10 },
 };
 static void irq_say(void);
+/* xiongnemo/hakios-alioth b6f69df (lx_bus.c), APSL 2.0. */
+static bool ce_storm_enabled;
 
 static const struct ath11k_msi_config msi_config_wcn6750 = {
 	.total_vectors = 28,
@@ -642,7 +647,7 @@ lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi
 		/*
 		 * From xiongnemo/hakios-alioth (8f4b0b0). Munch's MHI queues the packet;
 		 * the separate QMI transaction wait is where the missing reply costs time.
-		 * wifi_off_wait=N  Wait up to N ms for the PCIe WLAN-off reply (0: normal timeout).
+		 * wifi_off_wait=N  Wait up to N ms for the PCIe WLAN-off reply (Munch: 300, 0: normal timeout).
 		 */
 		if (bus.pcie && mode == ATH11K_FIRMWARE_MODE_OFF) {
 			unsigned wait_ms = lx_os_option("wifi_off_wait");
@@ -674,16 +679,75 @@ lx_qmi_txn_wait(struct qmi_txn *txn, unsigned long timeout)
 
 /* ---- the radio's interrupts ---------------------------------------------------------------------- */
 
+/*
+ * With wifi_ce_storm=1, per copy engine: interrupts, those whose service called none of the pipe's
+ * callbacks (empty), and a guard -- CE_EMPTY_STORM empty ones within a second (a storm; one that did work starts the
+ * count again) and the CE's vector is left masked, its ring served by the 100 ms look as without interrupts. (A CE
+ * whose interrupts are empty by nature and few -- CE3's send completions, ~80 a run -- never reaches it: session
+ * 201602 with a plain 64-in-a-row rule left CE3 too.) The callbacks are wrapped (one wrapper a pipe, so whoever serves
+ * the ring, the look too, still reaches the driver's own) and only counted.
+ */
+#define CE_EMPTY_STORM	32			/* empty interrupts within one second: a storm */
+static void (*ce_recv_orig[CE_COUNT_MAX])(struct ath11k_base *, struct sk_buff *);
+static void (*ce_send_orig[CE_COUNT_MAX])(struct ath11k_base *, struct sk_buff *);
+static unsigned long long ce_calls[CE_COUNT_MAX], ce_irqs[CE_COUNT_MAX], ce_empty[CE_COUNT_MAX];
+static unsigned ce_empty_run[CE_COUNT_MAX];	/* empty ones in the current second */
+static unsigned long long ce_window[CE_COUNT_MAX];	/* when that second began (ns) */
+static bool ce_left[CE_COUNT_MAX];
+#define CE_WRAP(n) \
+	static void ce_recv_##n(struct ath11k_base *ab, struct sk_buff *skb) { __atomic_add_fetch(&ce_calls[n], 1, __ATOMIC_RELAXED); ce_recv_orig[n](ab, skb); } \
+	static void ce_send_##n(struct ath11k_base *ab, struct sk_buff *skb) { __atomic_add_fetch(&ce_calls[n], 1, __ATOMIC_RELAXED); ce_send_orig[n](ab, skb); }
+CE_WRAP(0) CE_WRAP(1) CE_WRAP(2) CE_WRAP(3) CE_WRAP(4) CE_WRAP(5) CE_WRAP(6) CE_WRAP(7) CE_WRAP(8) CE_WRAP(9)
+CE_WRAP(10) CE_WRAP(11)
+static void (*const ce_recv_wrap[])(struct ath11k_base *, struct sk_buff *) = { ce_recv_0, ce_recv_1, ce_recv_2,
+	ce_recv_3, ce_recv_4, ce_recv_5, ce_recv_6, ce_recv_7, ce_recv_8, ce_recv_9, ce_recv_10, ce_recv_11 };
+static void (*const ce_send_wrap[])(struct ath11k_base *, struct sk_buff *) = { ce_send_0, ce_send_1, ce_send_2,
+	ce_send_3, ce_send_4, ce_send_5, ce_send_6, ce_send_7, ce_send_8, ce_send_9, ce_send_10, ce_send_11 };
+_Static_assert(CE_COUNT_MAX <= 12, "one wrapper a pipe");
+
 /* A copy engine's interrupt (pcic.c: ath11k_pcic_ce_interrupt_handler() and its tasklet). */
 static void
 irq_ce(void *argument)
 {
 	struct ath11k_ce_pipe *pipe = argument;
 
+	unsigned n = pipe->pipe_num;
+	unsigned long long before;
+	bool has_cb = pipe->recv_cb == ce_recv_wrap[n];	/* (receive rings only: a send ring left masked starves the WMI commands, 211414) */
+
 	mutex_lock(&bus.service);
-	ath11k_ce_per_engine_service(pipe->ab, pipe->pipe_num);
+	if (!ce_storm_enabled) {
+		ath11k_ce_per_engine_service(pipe->ab, n);
+		mutex_unlock(&bus.service);
+		lx_os_irq_enable(bus.ce_vector[n]);
+		return;
+	}
+	before = __atomic_load_n(&ce_calls[n], __ATOMIC_RELAXED);
+	ath11k_ce_per_engine_service(pipe->ab, n);
+	ce_irqs[n]++;
+	if (__atomic_load_n(&ce_calls[n], __ATOMIC_RELAXED) == before) {
+		unsigned long long now = lx_os_nanoseconds();
+
+		ce_empty[n]++;
+		if (now - ce_window[n] > 1000000000ull) {
+			ce_window[n] = now;
+			ce_empty_run[n] = 0;
+		}
+		ce_empty_run[n]++;
+	} else {
+		ce_empty_run[n] = 0;
+	}
+	if (has_cb && (ce_left[n] || ce_empty_run[n] >= CE_EMPTY_STORM)) {
+		if (!ce_left[n]) {
+			ce_left[n] = true;
+			lx_tell("lx: CE%u: %u interrupts within a second brought nothing (%llu of %llu so far): its vector stays masked, the "
+			    "100 ms look serves it\n", n, CE_EMPTY_STORM, ce_empty[n], ce_irqs[n]);
+		}
+		mutex_unlock(&bus.service);
+		return;
+	}
 	mutex_unlock(&bus.service);
-	lx_os_irq_enable(bus.ce_vector[pipe->pipe_num]);
+	lx_os_irq_enable(bus.ce_vector[n]);
 }
 
 /* A data path group's (pcic.c: ath11k_pcic_ext_interrupt_handler() and its NAPI poll, until it has less to do than allowed). */
@@ -703,6 +767,25 @@ irq_group(void *argument)
 	}
 }
 
+static void
+irq_unwrap_ce(struct ath11k_base *ab)
+{
+	/* An HTC poll already in a wrapper still needs its original callback. */
+	if (!ce_storm_enabled) {
+		return;
+	}
+	for (unsigned i = 0; i < ab->hw_params.ce_count; i++) {
+		struct ath11k_ce_pipe *pipe = &ab->ce.ce_pipe[i];
+
+		if (pipe->recv_cb == ce_recv_wrap[i]) {
+			pipe->recv_cb = ce_recv_orig[i];
+		}
+		if (pipe->send_cb == ce_send_wrap[i]) {
+			pipe->send_cb = ce_send_orig[i];
+		}
+	}
+}
+
 /* pcic.c: ath11k_pcic_config_irq(), for this chip: which vector is whose, and the functions for them, all masked */
 static int
 irq_attach(struct ath11k_base *ab)
@@ -713,6 +796,9 @@ irq_attach(struct ath11k_base *ab)
 
 	for (unsigned i = 0; i < CE_COUNT_MAX; i++) {
 		bus.ce_vector[i] = -1;
+		__atomic_store_n(&ce_calls[i], 0, __ATOMIC_RELAXED);
+		ce_irqs[i] = ce_empty[i] = ce_window[i] = ce_empty_run[i] = 0;
+		ce_left[i] = false;
 	}
 	for (unsigned i = 0; i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
 		bus.group_vector[i] = -1;
@@ -721,7 +807,17 @@ irq_attach(struct ath11k_base *ab)
 		if (ath11k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR) {
 			continue;
 		}
+		struct ath11k_ce_pipe *pipe = &ab->ce.ce_pipe[i];
+
 		bus.ce_vector[i] = (int)(index++ % ce->num_vectors + ce->base_vector);
+		if (ce_storm_enabled && pipe->recv_cb != NULL) {
+			ce_recv_orig[i] = pipe->recv_cb;
+			pipe->recv_cb = ce_recv_wrap[i];
+		}
+		if (ce_storm_enabled && pipe->send_cb != NULL) {
+			ce_send_orig[i] = pipe->send_cb;
+			pipe->send_cb = ce_send_wrap[i];
+		}
 		if ((ret = lx_os_irq_attach((unsigned)bus.ce_vector[i], irq_ce, &ab->ce.ce_pipe[i])) != 0) {
 			return (ret);
 		}
@@ -758,6 +854,18 @@ irq_say(void)
 	}
 	lx_tell("lx: the radio's interrupts by vector (the copy engines' first, then the data path's groups):%s the thread found "
 	    "%llu times work no interrupt had brought\n", line[0] ? line : " NONE", bus.late);
+	if (ce_storm_enabled) {
+		line[0] = 0;
+		mutex_lock(&bus.service);
+		for (unsigned i = 0; i < CE_COUNT_MAX; i++) {
+			if (ce_irqs[i] != 0) {
+				snprintf(line + strlen(line), sizeof(line) - strlen(line), " CE%u %llu/%llu%s,", i, ce_irqs[i],
+				    ce_empty[i], ce_left[i] ? " (polled)" : "");
+			}
+		}
+		mutex_unlock(&bus.service);
+		lx_tell("lx: copy engine interrupts / empty interrupts:%s\n", line[0] != 0 ? line : " none");
+	}
 }
 
 static int
@@ -813,6 +921,7 @@ bus_start(struct ath11k_base *ab)
 	if (bus.irq && (ret = irq_attach(ab)) != 0) {
 		lx_tell("lx: wifi_irq: the radio's interrupts cannot be had (%d): its rings are looked at every 100 ms only\n", ret);
 		lx_os_irq_detach_all();
+		irq_unwrap_ce(ab);
 	}
 	if (bus.irq) {
 		for (unsigned i = 0; i < CE_COUNT_MAX; i++) {
@@ -834,6 +943,10 @@ bus_start(struct ath11k_base *ab)
 		__atomic_store_n(&bus.looks, false, __ATOMIC_RELEASE);
 		lx_os_wakeup(&bus.looks);
 		lx_os_unlock();
+		if (ce_storm_enabled) {
+			lx_os_irq_detach_all();
+			irq_unwrap_ce(ab);
+		}
 		return (-ENOMEM);
 	}
 	return (0);
@@ -844,6 +957,7 @@ static void
 bus_stop(struct ath11k_base *ab)
 {
 	bus_quiet();
+	irq_unwrap_ce(ab);
 	bus.closed = true;
 	timer_delete_sync(&ab->rx_replenish_retry);
 	ath11k_ce_cleanup_pipes(ab);
@@ -993,10 +1107,7 @@ say_radio(struct ath11k_base *ab)
 	    "transmit power %d..%d; phy %#x, HT %#x, VHT %#x (MCS %#x), system %#x\n", ab->num_radios, t->num_rf_chains,
 	    t->txrx_chainmask, t->max_num_scan_channels, t->max_supported_macs, (int)t->hw_min_tx_power, (int)t->hw_max_tx_power,
 	    t->phy_capability, t->ht_cap_info, t->vht_cap_info, t->vht_supp_mcs, t->sys_cap_info);
-	/* (the second number is from the same structure of "ready" as the address: it shows that was read) */
-	printf("lx: its address, by the firmware: %02x:%02x:%02x:%02x:%02x:%02x (and its check sum of the packet log's "
-	    "definitions: %#x)\n", ab->mac_addr[0], ab->mac_addr[1], ab->mac_addr[2], ab->mac_addr[3], ab->mac_addr[4],
-	    ab->mac_addr[5], ab->pktlog_defs_checksum);
+	printf("lx: firmware ready, packet log definitions checksum %#x\n", ab->pktlog_defs_checksum);
 	for (unsigned i = 0; i < ab->num_radios && i < MAX_RADIOS; i++) {
 		const struct ath11k_hal_reg_capabilities_ext *r = &ab->hal_reg_cap[i];
 		const struct ath11k_pdev_cap *c = &ab->pdevs[i].cap;
@@ -1021,6 +1132,8 @@ say_radio(struct ath11k_base *ab)
 }
 
 /* ---- the entries ---------------------------------------------------------------------------------- */
+
+void lx_mon_timer_is(struct timer_list *timer);
 
 static struct ath11k_base *volatile driver;	/* the driver, while it is up: between lx_start() and lx_stop() */
 
@@ -1094,6 +1207,7 @@ lx_start(void)
 	}
 	ab->hif.ops = &bus_ops;
 	bus.irq = false;
+	ce_storm_enabled = false;
 	if (lx_os_option("wifi_irq")) {
 		unsigned long long address;
 		unsigned data;
@@ -1108,6 +1222,7 @@ lx_start(void)
 			set_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags);
 			ab->hif.ops = &bus_ops_irq;
 			bus.irq = true;
+			ce_storm_enabled = bus.pcie && lx_os_option("wifi_ce_storm") == 1;
 		} else {
 			lx_tell("lx: wifi_irq: the radio cannot be shown where to raise an interrupt: the rings are looked at, as before\n");
 		}
@@ -1131,7 +1246,9 @@ lx_start(void)
 	ab->qmi.service_ins_id = ab->hw_params.qmi_service_ins_id;
 	printf("lx: the driver (\"%s\") is set up; its exchange with the firmware begins (registers: %s)\n", ab->hw_params.name,
 	    bus.how >= 2 ? "for real" : "NOT TOUCHED, wifi_lx=1");
+	lx_mon_timer_is(&ab->mon_reap_timer);
 	if ((ret = ath11k_core_init(ab)) != 0) {
+		lx_mon_timer_is(NULL);
 		lx_tell("lx: the driver's start fails: %d\n", ret);
 		return (-ret);
 	}
@@ -1152,6 +1269,7 @@ lx_start(void)
 	    &ab->dev_flags) ? "HAS GIVEN UP on the way and wound itself down" : "HAS NOT GOT THROUGH its exchange with the firmware",
 	    ab->dev_flags);
 	if (!up) {
+		lx_mon_timer_is(NULL);
 		lx_pause_ms(600);		/* (for core.c to have wound down: the mode "off") */
 		ath11k_qmi_deinit_service(ab);
 		return (test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) ? ETIMEDOUT : EIO);
@@ -1199,13 +1317,12 @@ lx_stop(void)
 	driver = NULL;
 	/*
 	 * The QRTR transport outlives the driver. Drop late QMI events while
-	 * tearing down IRQ mode so a server exit cannot start crash recovery.
+	 * tearing down the driver so a server exit cannot start crash recovery.
 	 */
-	if (lx_os_option("wifi_irq")) {
-		set_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
-	}
+	set_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
 	lx_station_withdraw();
 	lx_station_leave();
+	lx_mon_timer_is(NULL);
 	ath11k_core_deinit(ab);
 	lx_tell("lx: the driver is down again\n");
 }

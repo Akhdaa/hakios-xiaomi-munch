@@ -11,6 +11,9 @@
 #   ADB=...            the adb to use (on WSL the kit fetches Google's Windows platform tools and uses their adb.exe)
 #   IPSW=FILE          an iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw you already have
 #   SSID=... PSK=...   the Wi-Fi network, instead of being asked
+#   WIFI_SETUP=preconfigured (default) reuse or ask for a boot-time network. An empty name selects Settings.
+#   WIFI_SETUP=settings      choose the network in Settings and omit any saved password from this package.
+#   WIFI_RSSI_EVENT=1/0      report Wi-Fi signal strength immediately on reconnect (default 1).
 #   FW_FROM=DIR        take the fw-* directories from DIR instead of the phone (a second assembly)
 #   FW_PULL=1          pull every enabled firmware group again (complete groups are reused by default)
 #   BACKUP=1/0         back up the firmware partitions as .img files before pulling firmware (default 0)
@@ -20,10 +23,23 @@
 #   PERSIST_IMG=FILE   with SENSORS=1, take calibration from an offline dump of your persist partition
 #   SYSIMAGE_FROM=DIR  use an IPSW extraction already made (another tree's sysimage/)
 #   BT_AUDIO=0        leave out the stock Bluetooth audio plug-in
-#   PANEL_HZ=60       the panel at 60 Hz instead of 120 Hz
+#   PANEL_HZ=60|90    the panel at 60 or 90 Hz instead of 120 Hz
+# Matched panel and framebuffer rates adapted from printlndarling/hakios-thyme ff33411.
 #
 # The structure follows xiongnemo/hakios-alioth's kit (assemble.sh, kit-v1.4) for the Redmi K40.
+# Wi-Fi setup adapted from xiongnemo/hakios-alioth c0bdf94.
+# Wi-Fi signal reporting default adapted from xiongnemo/hakios-alioth 64b3ea8.
 set -euo pipefail
+WIFI_SETUP=${WIFI_SETUP:-preconfigured}
+case "$WIFI_SETUP" in
+	preconfigured|settings) ;;
+	*) echo "assemble: WIFI_SETUP must be preconfigured or settings" >&2; exit 1 ;;
+esac
+WIFI_RSSI_EVENT=${WIFI_RSSI_EVENT:-1}
+case "$WIFI_RSSI_EVENT" in
+	0|1) ;;
+	*) echo "assemble: WIFI_RSSI_EVENT must be 0 or 1" >&2; exit 1 ;;
+esac
 KIT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # A kit on a Windows drive: the work is done in the Linux file system (iOS's file names differ in case only, which
 # a Windows drive cannot keep apart, and it is much faster); only the finished package is written beside the kit.
@@ -89,8 +105,9 @@ if [ -t 0 ]; then
 			question_total=$((question_total + 1))
 		fi
 	done
-	if { [ -z "${SSID:-}" ] && [ ! -f "$wifi_dir/network" ]; } ||
-	   { [ -n "${SSID:-}" ] && [ -z "${PSK:-}" ]; }; then
+	if [ "$WIFI_SETUP" = preconfigured ] &&
+	   { { [ -z "${SSID:-}" ] && [ ! -f "$wifi_dir/network" ]; } ||
+	     { [ -n "${SSID:-}" ] && [ -z "${PSK:-}" ]; }; }; then
 		question_total=$((question_total + 1))
 	fi
 fi
@@ -125,7 +142,7 @@ if [ -z "${JB:-}" ] && [ -t 0 ]; then
 	ask_yes_no JB 0 "  Include it? [y/N]"
 fi
 
-if [ ! -f "$wifi_dir/network" ] || [ -n "${SSID:-}" ]; then
+if [ "$WIFI_SETUP" = preconfigured ] && { [ ! -f "$wifi_dir/network" ] || [ -n "${SSID:-}" ]; }; then
 	if [ -z "${SSID:-}" ] && [ -t 0 ]; then
 		question "Wi-Fi"
 		printf '%s\n' \
@@ -138,6 +155,7 @@ if [ ! -f "$wifi_dir/network" ] || [ -n "${SSID:-}" ]; then
 		read -r -s -p "  Password (hidden): " PSK || die "no Wi-Fi password given (PSK=...)"
 		printf '\n'
 	fi
+	if [ -z "${SSID:-}" ]; then WIFI_SETUP=settings; fi
 fi
 
 SYSTEM_CHECK=${SYSTEM_CHECK:-1}
@@ -148,10 +166,10 @@ case "$SENSORS" in 0|1) ;; *) die "SENSORS must be 0 or 1" ;; esac
 case "$BACKUP" in 0|1) ;; *) die "BACKUP must be 0 or 1" ;; esac
 export SENSORS
 
-wifi_status=none
-if [ -n "${SSID:-}" ]; then
+wifi_status=settings
+if [ "$WIFI_SETUP" = preconfigured ] && [ -n "${SSID:-}" ]; then
 	wifi_status=set
-elif [ -f "$wifi_dir/network" ]; then
+elif [ "$WIFI_SETUP" = preconfigured ] && [ -f "$wifi_dir/network" ]; then
 	wifi_status=saved
 fi
 printf '\n'
@@ -165,14 +183,15 @@ printf '  %-16s   %s\n' "Wi-Fi" "$wifi_status"
 # Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/kit/assemble.sh), MIT.
 profile=$(python3 "$ROOT/tools/hakios-config.py" args --defconfig munch --fragment munch-live-camera)
 case "${PANEL_HZ:-}" in
-	60) panel_arg= ;;
+	60) panel_arg="panel_hz=60 fb_hz=60 " ;;
+	90) panel_arg="panel_hz=90 fb_hz=90 fb_back=1 " ;;
 	''|120) panel_arg="panel_hz=120 fb_hz=120 fb_back=1 " ;;
-	*) die "PANEL_HZ must be 60 or 120" ;;
+	*) die "PANEL_HZ must be 60, 90 or 120" ;;
 esac
 kver=$(cat "$KIT/prebuilt/kernel-munch.ver")
 
 # The selected app paths need the matching prebuilt libraries in the kit.
-for dylib in ipainstall IPAInstaller libhakios.ui.dylib libhakios.pb.dylib libhakios.search.dylib libhakios.air.dylib libhakios.metal.dylib libhakios.alioth-app.dylib \
+for dylib in ipainstall IPAInstaller libhakios.ui.dylib libhakios.pb.dylib libhakios.search.dylib libhakios.np.dylib libhakios.air.dylib libhakios.metal.dylib libhakios.alioth-app.dylib \
 	libhakios.appgl.dylib libhakios.appgl-inject.dylib libhakios.media.dylib; do
 	[ -s "$KIT/prebuilt/userland/$dylib" ] || die "missing prebuilt userland library: $dylib"
 done
@@ -227,12 +246,14 @@ if [[ " $needed_firmware " == *" fw-sensors "* ]] && [ -n "${PERSIST_IMG:-}" ] &
 	sudo apt-get install -y -qq e2fsprogs >/dev/null
 fi
 bash "$pull_firmware" "$ROOT"
-if [ -n "${SSID:-}" ]; then
+if [ "$WIFI_SETUP" = settings ]; then
+	echo "Wi-Fi setup in Settings. The package carries no saved network."
+elif [ -n "${SSID:-}" ]; then
 	mkdir -p "$ROOT/fw-wifi"
 	(umask 077; printf '%s\n%s\n' "$SSID" "$PSK" > "$ROOT/fw-wifi/network")
-elif [ ! -f "$ROOT/fw-wifi/network" ]; then
-	echo "no network kept: join Wi-Fi in Settings after each boot"
 fi
+wifi_file=1
+if [ "$WIFI_SETUP" = settings ]; then wifi_file=0; fi
 
 log "2/4 iOS 16.5 IPSW (iPhone X, 20F66): first download ~6.2 GB from Apple"
 missing=
@@ -352,7 +373,7 @@ fi
 		mv -- "$ROOT/fw-sensors" "$sensor_cache/" || exit 1
 	fi
 	# The system image cache does not track apps/ or SLPI firmware as inputs.
-	cd "$ROOT/userland" && HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 MUNCH_BT_AUDIO="$bt_audio" \
+	cd "$ROOT/userland" && HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 INCLUDE_WIFI_NETWORK="$wifi_file" MUNCH_BT_AUDIO="$bt_audio" \
 		MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 bash build.sh
 ) > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }
@@ -376,15 +397,34 @@ if [ "$bt_audio" = 1 ]; then
 	fi
 fi
 # start.bat's launcher refuses arguments it does not list: find that out here, not on the phone
-python3 - "$ROOT/win-boot/boot-ios.ps1" "$args jb=0" <<'EOF' || die "win-boot/boot-ios.ps1 would refuse this package's arguments"
+args=$(python3 - "$ROOT/win-boot/boot-ios.ps1" "$OUT/boot-ios.ps1" "$args" "$wifi_file" "$WIFI_RSSI_EVENT" <<'EOF'
 import re, sys
-text = open(sys.argv[1], encoding="utf-8-sig").read()
-allowed = set(re.findall(r"'([a-z0-9_]+)'", re.search(r"\$allowedKeys = @\((.*?)\)", text, re.S).group(1)))
-keys = [a.split("=", 1)[0] for a in sys.argv[2].split()]
+from pathlib import Path
+
+source, output, args, wifi_file, wifi_rssi_event = sys.argv[1:]
+text = Path(source).read_text(encoding="utf-8-sig")
+allowlist = re.search(r"\$allowedKeys = @\((.*?)\)", text, re.S)
+if allowlist is None:
+    sys.exit("assemble: missing PowerShell boot-argument allowlist")
+allowed = set(re.findall(r"'([a-z0-9_]+)'", allowlist.group(1)))
+# Stage the regular launcher with this kit's Wi-Fi options understood.
+wifi_args = {"wifi_file": wifi_file, "wifi_rssi_event": wifi_rssi_event}
+missing = [key for key in wifi_args if key not in allowed]
+if missing:
+    i = allowlist.end(1)
+    text = text[:i] + "".join(f",'{key}'" for key in missing) + text[i:]
+    allowed.update(missing)
+args = [word for word in args.split() if word.split("=", 1)[0] not in wifi_args]
+args.extend(f"{key}={value}" for key, value in wifi_args.items())
+keys = [a.split("=", 1)[0] for a in args + ["jb=0"]]
 bad = sorted({k for k in keys if k not in allowed} | {k for k in keys if keys.count(k) > 1})
 if bad:
     sys.exit("assemble: not allowed (or given twice): " + " ".join(bad))
+with Path(output).open("w", encoding="utf-8-sig", newline="\r\n") as launcher:
+    launcher.write(text)
+print(" ".join(args))
 EOF
+) || die "win-boot/boot-ios.ps1 would refuse this package's arguments"
 # Include the loader prefix, kernel version and direct-scanout slot handoff, plus the optional " jb=0".
 prefix=$((160 + ${#kver}))
 (( prefix + ${#args} + 5 <= 1022 )) ||
@@ -409,7 +449,7 @@ if [ "${JB:-0}" = 1 ]; then
 fi
 echo "copying the system image ($(( $(stat -c %s "$U/system.apfs") >> 20 )) MB)"
 cp "$U/system.apfs" "$OUT/system.apfs"
-cp "$ROOT/win-boot/boot-ios.ps1" "$ROOT/devices/munch/kit/start.bat" "$ROOT/devices/munch/kit/get-log.bat" \
+cp "$ROOT/devices/munch/kit/start.bat" "$ROOT/devices/munch/kit/get-log.bat" \
 	"$ROOT/devices/munch/kit/README-package.txt" "$OUT/"
 windows_platform_tools
 cp "$PT"/adb.exe "$PT"/fastboot.exe "$PT"/AdbWinApi.dll "$PT"/AdbWinUsbApi.dll "$OUT/bin/" 2> /dev/null || true

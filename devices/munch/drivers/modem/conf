@@ -1,7 +1,14 @@
 # devices/munch/drivers/modem/conf: the POCO F4's external modem, a Snapdragon X55 on PCIe 2 (docs/porting/drivers.md).
 
+# Native CommCenter IOKit services follow JopangJovan/hackios-xnu-kernel-umi (MIT).
+# Alternate X55 transport and bridge: printlndarling/hakios-thyme f5561db.
+
 driver MUNCH_MODEM
 	file    bsd/dev/hakios.munch_modem.c
+	file    bsd/dev/hakios.munch_esoc.c
 	file    bsd/dev/hakios.munch_x55.c
+	file    iokit/Kernel/hakios.munch_commcenter.cpp iokitcpp
+	file    bsd/dev/hakios.munch_pcie2.c
+	file    iokit/Kernel/hakios.munch_baseband.cpp iokitcpp
 	requires CELL
 	help    the POCO F4's Snapdragon X55 on PCIe 2 over MHI (munch_modem=1: a look at its GPIOs, power and link)

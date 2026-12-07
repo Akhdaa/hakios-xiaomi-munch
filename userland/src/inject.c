@@ -1,4 +1,5 @@
 /*
+ * Wired HID from xiongnemo/hakios-alioth bb63813 and d16cafe.
  * libhakios.dylib: code of ours inside stock Darwin programs.
  *
  * launchd starts the jobs named in INJECT (see build.sh / mkjobs.py) with
@@ -1188,6 +1189,9 @@ static const struct virtual_service_callbacks als_callbacks = {
 static IOHIDServiceClientRef
 make_service_with(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
     const struct virtual_service_callbacks *callbacks);
+static IOHIDServiceClientRef
+make_service_full(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
+    const struct virtual_service_callbacks *callbacks, bool usb);
 
 static IOHIDServiceClientRef
 make_service(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display)
@@ -1198,6 +1202,13 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 static IOHIDServiceClientRef
 make_service_with(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
     const struct virtual_service_callbacks *callbacks)
+{
+	return make_service_full(client, product, page, usage, display, callbacks, false);
+}
+
+static IOHIDServiceClientRef
+make_service_full(IOHIDEventSystemClientRef client, const char *product, int page, int usage, bool display,
+    const struct virtual_service_callbacks *callbacks, bool usb)
 {
 	struct service *made = calloc(1, sizeof(*made));
 	IOHIDServiceClientRef service = NULL;
@@ -1217,9 +1228,9 @@ make_service_with(IOHIDEventSystemClientRef client, const char *product, int pag
 	CFDictionarySetValue(properties, CFSTR("DeviceUsagePage"), page_number);
 	CFDictionarySetValue(properties, CFSTR("DeviceUsage"), usage_number);
 	CFDictionarySetValue(properties, CFSTR("DeviceUsagePairs"), pairs);
-	CFDictionarySetValue(properties, CFSTR("Built-In"), kCFBooleanTrue);
-	CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
-	CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("redwood"));
+	CFDictionarySetValue(properties, CFSTR("Built-In"), usb ? kCFBooleanFalse : kCFBooleanTrue);
+	CFDictionarySetValue(properties, CFSTR("Transport"), usb ? CFSTR("USB") : CFSTR("SPI"));
+	CFDictionarySetValue(properties, CFSTR("Manufacturer"), usb ? CFSTR("HakiOS") : CFSTR("redwood"));
 	CFDictionarySetValue(properties, CFSTR("Product"), name);
 	CFDictionarySetValue(properties, CFSTR("VendorID"), zero);
 	CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
@@ -1391,6 +1402,131 @@ light_thread(void *arg)
 	}
 }
 
+#define HID_EVENT_LED 26u
+extern CFIndex IOHIDEventGetIntegerValue(IOHIDEventRef event, uint32_t field);
+extern IOHIDEventRef IOHIDEventCreateRelativePointerEvent(CFAllocatorRef allocator, uint64_t time, double x,
+    double y, double z, uint32_t buttons, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateScrollEvent(CFAllocatorRef allocator, uint64_t time, double x,
+    double y, double z, uint32_t options);
+
+static int
+usb_keyboard_output(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service, IOHIDEventRef event)
+{
+	static uint32_t leds = 1;      /* Num Lock is on for a numeric keypad in iOS. */
+	if (event == NULL || IOHIDEventGetType(event) != HID_EVENT_LED) {
+		return 0;
+	}
+	CFIndex number = IOHIDEventGetIntegerValue(event, (HID_EVENT_LED << 16) | 1);
+	CFIndex value = IOHIDEventGetIntegerValue(event, (HID_EVENT_LED << 16) | 2);
+	if (number < 1 || number > 3) {
+		return 0;
+	}
+	uint32_t bit = 1u << (number - 1);
+	leds = value ? leds | bit : leds & ~bit;
+
+	int fd = open(HAKIOS_TOUCH_DEVICE, O_WRONLY);
+	if (fd >= 0) {
+		struct hakios_touch record = { .type = HAKIOS_OUTPUT, .finger = HAKIOS_OUTPUT_USB_LEDS, .x = leds };
+		ssize_t written = write(fd, &record, sizeof(record));
+		close(fd);
+		if (written == sizeof(record)) {
+			return 0;
+		}
+	}
+	say("hakios: input: USB keyboard LEDs could not be passed on\n");
+	return 0;
+}
+
+static const struct virtual_service_callbacks usb_keyboard_callbacks = {
+	.version = 2, .notification = service_notification, .setProperty = service_set_property,
+	.copyProperty = service_copy_property, .setOutputEvent = usb_keyboard_output,
+};
+
+/* The stock server can return zero for a pointeruid context covering the screen in points. */
+struct usb_point { double x, y; };
+static IMP usb_pointer_convert_original;
+static bool usb_pointer_context = true;
+static unsigned usb_pointer_scale = 3;
+
+static struct usb_point
+usb_pointer_convert(id self, SEL selector, struct usb_point pixels, uint32_t context, id display)
+{
+	struct usb_point point = ((struct usb_point (*)(id, SEL, struct usb_point, uint32_t, id))
+	    usb_pointer_convert_original)(self, selector, pixels, context, display);
+	if (point.x == 0 && point.y == 0 && context != 0) {
+		point = (struct usb_point){ pixels.x / usb_pointer_scale, pixels.y / usb_pointer_scale };
+	}
+	return point;
+}
+
+static void
+usb_pointer_context_install(void)
+{
+	Class cls = objc_getClass("BKDisplayController");
+	SEL selector = sel_registerName("convertCAScreenLocation:toContextID:displayUUID:");
+	Method method = cls != Nil ? class_getInstanceMethod(cls, selector) : NULL;
+	const char *encoding = method != NULL ? method_getTypeEncoding(method) : NULL;
+
+	if (encoding != NULL && strcmp(encoding, "{CGPoint=dd}44@0:8{CGPoint=dd}16I32@36") == 0) {
+		usb_pointer_convert_original = method_getImplementation(method);
+		method_setImplementation(method, (IMP)usb_pointer_convert);
+	}
+	say("hakios: input: USB pointer context %s\n", usb_pointer_convert_original != NULL ? "ready" : "unavailable");
+}
+
+static void
+send_usb_input(IOHIDEventSystemClientRef client, const struct hakios_touch *t)
+{
+	static IOHIDServiceClientRef keyboard, mouse;
+	static bool tried_context;
+	uint32_t kind = t->finger & HAKIOS_USB_INPUT_MASK;
+	bool presence = kind == HAKIOS_USB_PRESENCE;
+	unsigned device = t->finger & 0xffu;
+	if (presence && device != 1 && device != 2) {
+		return;
+	}
+	bool keys = kind == HAKIOS_USB_KEY || (presence && device == 1);
+	IOHIDServiceClientRef *service = keys ? &keyboard : &mouse;
+	const char *name = keys ? "USB keyboard" : "USB mouse";
+
+	if (presence && t->x == 0) {
+		if (*service != NULL) {
+			IOHIDVirtualServiceClientRemove(*service);
+			CFRelease(*service);
+			*service = NULL;
+			say("hakios: input: %s service removed\n", name);
+		}
+		return;
+	}
+	if (*service == NULL) {
+		if (!keys && usb_pointer_context && !tried_context) {
+			tried_context = true;
+			usb_pointer_context_install();
+		}
+		*service = make_service_full(client, name, 1, keys ? 6 : 2, false,
+		    keys ? &usb_keyboard_callbacks : &service_callbacks, true);
+		say("hakios: input: %s service %s\n", name, *service != NULL ? "ready" : "unavailable");
+	}
+	if (presence || *service == NULL) {
+		return;
+	}
+
+	IOHIDEventRef event;
+	if (keys) {
+		event = IOHIDEventCreateKeyboardEvent(NULL, t->time, (t->finger >> 16) & 0xffu, t->finger & 0xffffu,
+		    t->type == HAKIOS_BUTTON_DOWN, 0);
+	} else if (kind == HAKIOS_USB_POINTER) {
+		event = IOHIDEventCreateRelativePointerEvent(NULL, t->time, (int)t->x - 32768, (int)t->y - 32768,
+		    0, t->finger & 0xffffu, 0);
+	} else {
+		event = IOHIDEventCreateScrollEvent(NULL, t->time, (int)t->x - 32768, (int)t->y - 32768, 0, 0);
+	}
+	if (event != NULL) {
+		IOHIDVirtualServiceClientDispatchEvent(*service, event);
+		CFRelease(event);
+	}
+}
+
 static void *
 input_thread(__unused void *arg)
 {
@@ -1410,6 +1546,10 @@ input_thread(__unused void *arg)
 		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 			touch_latency = strstr(arguments, "touch_lat=1") != NULL;
 			light_wanted = has_boot_arg(arguments, "hw=munch") && has_boot_arg(arguments, "slpi=1");
+			usb_pointer_context = strstr(arguments, "pointer_ctx=0") == NULL;
+			if (has_boot_arg(arguments, "fbscale=2")) {
+				usb_pointer_scale = 2;
+			}
 		}
 		mach_timebase_info(&timebase);
 	}
@@ -1453,6 +1593,11 @@ input_thread(__unused void *arg)
 	while (read(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) {
 		uint64_t read_at = mach_absolute_time();
 
+		uint32_t kind = t.finger & HAKIOS_USB_INPUT_MASK;
+		if (t.type >= HAKIOS_BUTTON_DOWN && kind >= HAKIOS_USB_KEY && kind <= HAKIOS_USB_PRESENCE) {
+			send_usb_input(client, &t);
+			continue;
+		}
 		if (count++ < 4) {
 			say("hakios: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
 		}

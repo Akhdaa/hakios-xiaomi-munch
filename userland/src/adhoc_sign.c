@@ -1,4 +1,5 @@
 /* Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/adhoc_sign.c), MIT. */
+/* Read-only inspection from xiongnemo/hakios-alioth 86bbc2b, MIT. */
 /*
  * adhoc_sign.c: an ad hoc code signature for an arm64 Mach-O (see adhoc_sign.h for why).
  *
@@ -694,7 +695,7 @@ read_file(const char *path, unsigned char **data, size_t *len, mode_t *mode)
 	if (fd < 0) {
 		return -1;
 	}
-	if (fstat(fd, &st) != 0 || st.st_size < 32) {
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 28 || (uint64_t)st.st_size > SIZE_MAX) {
 		close(fd);
 		errno = EINVAL;
 		return -1;
@@ -745,7 +746,7 @@ thin_arm64(unsigned char *data, size_t *len)
 		uint64_t off = wide ? be64(a + 8) : be32(a + 8), size = wide ? be64(a + 16) : be32(a + 12);
 
 		/* (plain arm64 first: this phone has no pointer authentication for arm64e) */
-		if (type == CPU_TYPE_ARM64 && (!found || sub == 0) && off + size <= *len) {
+		if (type == CPU_TYPE_ARM64 && (!found || sub == 0) && off <= *len && size <= *len - off) {
 			pick_off = off, pick_size = size, found = 1 + (sub == 0);
 		}
 	}
@@ -814,7 +815,7 @@ macho_scan(struct macho *m, char *err, size_t errlen)
 					m->exec_right = fileoff + filesize;
 				}
 			}
-			for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80 <= size; s++) {
+			for (uint32_t s = 0; s < nsects && s < (size - 72) / 80; s++) {
 				const unsigned char *sec = d + at + 72 + s * 80;
 				uint32_t offset = rd32(sec + 48), type = rd32(sec + 64) & 0xff;
 
@@ -898,39 +899,263 @@ adhoc_is_encrypted(const char *path)
 	return encrypted;
 }
 
-char *
-adhoc_entitlements(const char *path, size_t *len)
+static char *
+macho_entitlements(const struct macho *m, size_t *len)
 {
-	struct macho m;
 	char *out = NULL;
 
-	if (load(path, &m, NULL, NULL, 0) != 0) {
-		return NULL;
-	}
-	if (m.cs != 0) {
-		uint64_t off = rd32(m.d + m.cs + 8), size = rd32(m.d + m.cs + 12);
+	if (m->cs != 0) {
+		uint64_t off = rd32(m->d + m->cs + 8), size = rd32(m->d + m->cs + 12);
 
-		if (off + size <= m.len && size >= 12 && be32(m.d + off) == CSMAGIC_EMBEDDED_SIGNATURE) {
-			const unsigned char *sb = m.d + off;
-			uint32_t count = be32(sb + 8);
+		if (off + size <= m->len && size >= 12 && be32(m->d + off) == CSMAGIC_EMBEDDED_SIGNATURE) {
+			const unsigned char *sb = m->d + off;
+			uint32_t blob_len = be32(sb + 4), count = be32(sb + 8);
 
-			for (uint32_t i = 0; i < count && 12 + (i + 1) * 8 <= size; i++) {
+			if (blob_len < 12 || blob_len > size || count > (blob_len - 12) / 8) {
+				return NULL;
+			}
+			for (uint32_t i = 0; i < count; i++) {
 				uint32_t type = be32(sb + 12 + i * 8), boff = be32(sb + 16 + i * 8);
 
-				if (type == 5 && boff + 8 <= size && be32(sb + boff) == CSMAGIC_ENTITLEMENTS) {
+				if (type == 5 && boff <= blob_len - 8 && be32(sb + boff) == CSMAGIC_ENTITLEMENTS) {
 					uint32_t blen = be32(sb + boff + 4);
 
-					if (blen >= 8 && boff + blen <= size && (out = malloc(blen - 8 + 1)) != NULL) {
+					if (blen >= 8 && blen <= blob_len - boff && (out = malloc(blen - 8 + 1)) != NULL) {
 						memcpy(out, sb + boff + 8, blen - 8);
 						out[blen - 8] = 0;
 						*len = blen - 8;
+						break;
 					}
 				}
 			}
 		}
 	}
+	return out;
+}
+
+char *
+adhoc_entitlements(const char *path, size_t *len)
+{
+	struct macho m;
+
+	if (load(path, &m, NULL, NULL, 0) != 0) {
+		return NULL;
+	}
+	char *out = macho_entitlements(&m, len);
+
 	free(m.d);
 	return out;
+}
+
+/* ---------------------------------------------------------------- what an installer shows (2026-12-02) */
+
+static const char *
+arch_name(uint32_t type, uint32_t sub)
+{
+	sub &= 0x00ffffff;
+	if (type == CPU_TYPE_ARM64) {
+		return sub == 2 ? "arm64e" : "arm64";
+	}
+	if (type == 0x0200000cu) {
+		return "arm64_32";
+	}
+	if (type == 12) {
+		return sub == 9 ? "armv7" : sub == 11 ? "armv7s" : sub == 12 ? "armv7k" : sub == 6 ? "armv6" : "arm (32-bit)";
+	}
+	if (type == 0x01000007u) {
+		return "x86_64";
+	}
+	if (type == 7) {
+		return "i386";
+	}
+	return "unknown";
+}
+
+static void
+arch_add(struct adhoc_report *r, uint32_t type, uint32_t sub)
+{
+	const char *n = arch_name(type, sub);
+
+	if (r->archs[0] != 0) {
+		strlcat(r->archs, ", ", sizeof(r->archs));
+	}
+	strlcat(r->archs, n, sizeof(r->archs));
+	if (type == CPU_TYPE_ARM64 && (sub & 0x00ffffff) != 2) {
+		r->runs = 1;
+	} else if (type == CPU_TYPE_ARM64 && r->runs == 0) {
+		r->runs = 2;
+	}
+}
+
+static void
+version_text(uint32_t v, char *out, size_t n)
+{
+	if ((v & 0xff) != 0) {
+		snprintf(out, n, "%u.%u.%u", v >> 16, (v >> 8) & 0xff, v & 0xff);
+	} else {
+		snprintf(out, n, "%u.%u", v >> 16, (v >> 8) & 0xff);
+	}
+}
+
+/* 1: the signature's SHA-256 code directory matches every page; 2: it does not; 3: no SHA-256 one, or damaged */
+static int
+signature_matches(const struct macho *m)
+{
+	uint64_t off = rd32(m->d + m->cs + 8), size = rd32(m->d + m->cs + 12);
+	const unsigned char *sb, *cd = NULL;
+	uint32_t cd_len = 0;
+
+	if (off + size > m->len || size < 12 || be32(m->d + off) != CSMAGIC_EMBEDDED_SIGNATURE) {
+		return 3;
+	}
+	sb = m->d + off;
+	uint32_t blob_len = be32(sb + 4), count = be32(sb + 8);
+
+	if (blob_len < 12 || blob_len > size || count > (blob_len - 12) / 8) {
+		return 3;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t type = be32(sb + 12 + i * 8), boff = be32(sb + 16 + i * 8);
+
+		if ((type == 0 || (type >= 0x1000 && type < 0x1005)) && boff <= blob_len &&
+		    blob_len - boff >= 40 && be32(sb + boff) == CSMAGIC_CODEDIRECTORY &&
+		    sb[boff + 37] == 2 && sb[boff + 36] == 32) {
+			cd = sb + boff;
+			cd_len = be32(cd + 4);
+			if (cd_len < 40 || cd_len > blob_len - boff) {
+				return 3;
+			}
+			break;
+		}
+	}
+	if (cd == NULL) {
+		return 3;
+	}
+	uint32_t version = be32(cd + 8), hash_off = be32(cd + 16), slots = be32(cd + 28);
+	uint64_t limit = be32(cd + 32);
+	unsigned shift = cd[39];
+
+	if (version >= 0x20100 && (cd_len < 48 || be32(cd + 44) != 0)) {
+		return 3;	/* Scatter directories use a different page layout. */
+	}
+	if (version >= 0x20300) {
+		if (cd_len < 64) {
+			return 3;
+		}
+		if (limit == UINT32_MAX && be64(cd + 56) != 0) {
+			limit = be64(cd + 56);
+		}
+	}
+	if (limit == 0 || limit != off || shift >= 32 || hash_off < 40 ||
+	    (uint64_t)hash_off + (uint64_t)slots * 32 > cd_len) {
+		return 3;
+	}
+	uint64_t page = shift != 0 ? (UINT64_C(1) << shift) : limit;
+
+	if (slots != 1 + (limit - 1) / page) {
+		return 3;
+	}
+	for (uint32_t i = 0; i < slots; i++) {
+		uint64_t start = (uint64_t)i * page;
+		size_t length = (size_t)(limit - start < page ? limit - start : page);
+		unsigned char h[32];
+
+		sha256(m->d + start, length, h);
+		if (memcmp(h, cd + hash_off + (uint64_t)i * 32, 32) != 0) {
+			return 2;
+		}
+	}
+	return 1;
+}
+
+int
+adhoc_inspect(const char *path, struct adhoc_report *r, char **xml, size_t *xml_len)
+{
+	unsigned char *raw;
+	size_t raw_len;
+	struct macho m = { 0 };
+	size_t at = 32;
+
+	memset(r, 0, sizeof(*r));
+	if (xml != NULL) {
+		*xml = NULL;
+		*xml_len = 0;
+	}
+	if (read_file(path, &raw, &raw_len, NULL) != 0) {
+		return -1;
+	}
+	uint32_t magic = be32(raw);
+
+	m.d = raw;
+	m.len = raw_len;
+	if (magic == FAT_MAGIC || magic == FAT_MAGIC_64) {
+		uint32_t n = be32(raw + 4);
+		size_t entry = magic == FAT_MAGIC_64 ? 32 : 20;
+
+		if (n == 0 || n > 32 || n > (raw_len - 8) / entry) {
+			free(raw);
+			return -1;
+		}
+		for (uint32_t i = 0; i < n; i++) {
+			const unsigned char *record = raw + 8 + i * entry;
+			uint32_t type = be32(record), sub = be32(record + 4);
+			uint64_t off = entry == 32 ? be64(record + 8) : be32(record + 8);
+			uint64_t len = entry == 32 ? be64(record + 16) : be32(record + 12);
+
+			if (off < 8 + n * entry || off > raw_len || len > raw_len - off || len < 28) {
+				free(raw);
+				return -1;
+			}
+			int previous = r->runs;
+
+			arch_add(r, type, sub);
+			if (r->runs != previous) {
+				m.d = raw + off;
+				m.len = (size_t)len;
+			}
+		}
+	} else if (rd32(raw) == MH_MAGIC_64 || rd32(raw) == 0xfeedfaceu) {
+		arch_add(r, rd32(raw + 4), rd32(raw + 8));
+	} else {
+		free(raw);
+		return -1;
+	}
+	if (r->runs == 0) {
+		free(raw);
+		return 0;
+	}
+	if ((((rd32(m.d + 8) & 0x00ffffff) == 2) != (r->runs == 2)) ||
+	    macho_scan(&m, NULL, 0) != 0) {
+		free(raw);
+		return -1;
+	}
+	r->encrypted = m.cryptid != 0;
+	r->signature = m.cs == 0 ? 0 : signature_matches(&m);
+	if (xml != NULL) {
+		*xml = macho_entitlements(&m, xml_len);
+	}
+	for (uint32_t i = 0; i < m.ncmds; i++) {
+		uint32_t cmd = rd32(m.d + at), size = rd32(m.d + at + 4);
+
+		if ((cmd == 0xc || cmd == 0x80000018u || cmd == 0x8000001fu || cmd == 0x80000023u) && size >= 24 &&
+		    r->nlibs < (int)(sizeof(r->libs) / sizeof(r->libs[0]))) {
+			uint32_t name = rd32(m.d + at + 8);
+
+			if (name >= 24 && name < size && memchr(m.d + at + name, 0, size - name) != NULL) {
+				strlcpy(r->libs[r->nlibs], (const char *)m.d + at + name, sizeof(r->libs[0]));
+				version_text(rd32(m.d + at + 16), r->libs_version[r->nlibs], sizeof(r->libs_version[0]));
+				r->libs_weak[r->nlibs] = cmd == 0x80000018u;
+				r->nlibs++;
+			}
+		} else if (cmd == 0x32 && size >= 24 && r->minos[0] == 0 && rd32(m.d + at + 8) == 2) {
+			version_text(rd32(m.d + at + 12), r->minos, sizeof(r->minos));
+		} else if (cmd == 0x25 && size >= 16 && r->minos[0] == 0) {
+			version_text(rd32(m.d + at + 8), r->minos, sizeof(r->minos));
+		}
+		at += size;
+	}
+	free(raw);
+	return 0;
 }
 
 int

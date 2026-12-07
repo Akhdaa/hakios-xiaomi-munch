@@ -1,3 +1,9 @@
+/* Command-mode miss counters adapted from printlndarling/hakios-thyme 7fc62da. */
+/* Synchronized layer clears adapted from printlndarling/hakios-thyme f50a469. */
+/* Scan-out capture adapted from printlndarling/hakios-thyme e480170. */
+/* Carrying unpresented rows adapted from printlndarling/hakios-thyme b0fe074. */
+/* Command-mode tear avoidance adapted from printlndarling/hakios-thyme 62229fa. */
+/* Async swap reporting adapted from xiongnemo/hakios-alioth 1102b85. */
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp), APSL 2.0.
  *
@@ -266,6 +272,15 @@ static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
  * devices/munch/drivers/display/munch_dsi.c). Until then a blanked screen was a lit panel shown black frames.
  */
 static TUNABLE(uint32_t, gFBSleep, "fb_sleep", 1);
+/* fb_cmd_sync=1: stage single-buffer Munch composition and wait for a command-mode copy window (default 0). */
+static TUNABLE(uint32_t, gCmdSync, "fb_cmd_sync", 0);
+/* fb_clear_sync=1: compose a cleared layer on black before publishing the remaining layers (default 0). */
+static TUNABLE(uint32_t, gClearSync, "fb_clear_sync", 0);
+/* fb_scan_miss=1: log command-mode copy misses and flip timeouts every five seconds of swaps (default 0). */
+static TUNABLE(uint32_t, gScanMiss, "fb_scan_miss", 0);
+/* hdb_screen=1: allow a root-only RAM snapshot of the latched scan-out source (default 0). */
+static TUNABLE(uint32_t, gHDBScreen, "hdb_screen", 0);
+extern "C" bool hakios_munch_wait_copy(uint64_t copy_ns, uint32_t hz) __attribute__((weak));
 /* Boot-arg fb_yuv=1: composite 420f and 420v video beneath the other swap layers (default 0). */
 static TUNABLE(uint32_t, gYUV, "fb_yuv", 0);
 static TUNABLE(uint32_t, gSwapAsync, "fb_swap_async", 0);
@@ -660,6 +675,15 @@ public:
 	IOLock *        fLock;
 	uint8_t *       fBase;                  /* the draw target */
 	uint8_t *       fBootBase;
+	uint8_t *       fCmdShadow;
+	bool            fCmdDrawing, fCmdValid;
+	uint32_t        fCmdHz;
+	uint32_t        fCmdFirst, fCmdEnd, fCmdPendingFirst, fCmdPendingEnd;
+	uint64_t        fCmdCopyNs;
+	uint32_t        fCmdLateCopies, fCmdLateDrops, fCmdFlipTimeouts;
+	void cmdBegin(void);
+	void cmdRows(uint32_t first, uint32_t end);
+	bool cmdFinish(bool maySupersede = false);
 	IOMemoryMap *   fBackMap[2];
 	uint8_t *       fBackBase[2];
 	uint64_t        fBackPhys[2];
@@ -828,6 +852,7 @@ public:
 	uint32_t        fDirectStride, fDirectWidth, fDirectHeight; /* the source geometry VIG0 has now */
 	MiniIOSurface * fDirectHeld;            /* the surface being scanned out: held, and in use, until the next is taken */
 	uint32_t        fStatDirect, fStatDirectMissed;
+	uint32_t        fStatAsync, fStatAsyncNot, fStatAsyncFreed;
 	uint32_t        fStatHidden, fStatHeldBack;
 	uint32_t        fNoDirectFrames;         /* copy app frames while their drawables have mixed slot availability */
 	uint32_t        fStatWhy[4];            /* frames not scanned out: no slot, visible lower layers, geometry */
@@ -858,6 +883,7 @@ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
 
 /* The framebuffer is registered for the life of the kernel, like its presenter. */
 static IOMobileFramebuffer * gBackFramebuffer;
+static IOMobileFramebuffer * gCaptureFramebuffer;
 
 static void
 munchBackReservation(uint64_t (&slots)[2])
@@ -1141,10 +1167,15 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 
 	bool measurePacing = gVSyncLayout == 2 || gRefreshIdle;
-	if ((measurePacing || (gTouchSync && gMunchPanelHz == 0)) && hakios_munch_refresh_hz != NULL) {
+	const bool stageCopy = (gCmdSync || gClearSync) && !fBack && hakios_munch_wait_copy != NULL;
+	fCmdHz = gMunchPanelHz;
+	if ((measurePacing || ((gTouchSync || stageCopy) && gMunchPanelHz == 0)) && hakios_munch_refresh_hz != NULL) {
 		uint32_t configured;
 		uint32_t measured = hakios_munch_refresh_hz();
 
+		if (fCmdHz == 0) {
+			fCmdHz = measured;
+		}
 		if (gTouchSync) {
 			__atomic_store_n(&gTouchPanelHz, measured, __ATOMIC_RELEASE);
 		}
@@ -1166,6 +1197,12 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	if (gTouchSync && gMunchPanelHz != 0) {
 		__atomic_store_n(&gTouchPanelHz, gMunchPanelHz, __ATOMIC_RELEASE);
+	}
+	/* The back-buffer and direct paths already publish with a hardware flip. */
+	if (stageCopy && fCmdHz != 0 && fPanelHeight <= 4096 && fRowBytes <= 32768) {
+		fCmdShadow = IONew(uint8_t, (size_t)fRowBytes * fPanelHeight);
+		IOLog("MiniIOMobileFramebuffer: command-mode CPU copy staging %s\n",
+		    fCmdShadow != NULL ? "enabled" : "allocation failed");
 	}
 	gVSyncClientLock = IOLockAlloc();
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
@@ -1517,6 +1554,76 @@ surfaceHolds(const MiniIOSurface * s, uint32_t rows, uint32_t columns)
 	return s->info.offset <= s->info.allocSize &&
 	       rowsFit(s->info.bytesPerRow, rows, (uint64_t) columns * 4, s->info.allocSize - s->info.offset);
 }
+
+/* Copy the confirmed source while its IOSurface and the software front buffer are pinned. */
+static int
+hdbFramebuffer SYSCTL_HANDLER_ARGS
+{
+	if (gHDBScreen != 1) {
+		return ENOENT;
+	}
+	if (req->p == NULL || proc_suser(req->p) != 0) {
+		return EPERM;
+	}
+	IOMobileFramebuffer *fb = __atomic_load_n(&gCaptureFramebuffer, __ATOMIC_ACQUIRE);
+	if (fb == NULL) {
+		return ENXIO;
+	}
+	struct {
+		char magic[4];
+		uint32_t width, height, stride;
+	} header = { { 'H', 'K', 'F', 'B' }, 0, 0, 0 };
+	uint8_t *snapshot = NULL;
+	size_t pixels = 0;
+	int error = 0;
+
+	IOLockLock(fb->fLock);
+	if (!fb->fGraphics || fb->fSwapsShown == 0 || __atomic_load_n(&gDisplayDark, __ATOMIC_ACQUIRE) ||
+	    !fb->latchFlip(40000)) {
+		error = EAGAIN;
+	} else {
+		const MiniIOSurface *direct = fb->fDirectHeld;
+		header.width = direct != NULL ? direct->info.width : fb->fPanelWidth;
+		header.height = direct != NULL ? direct->info.height : fb->fPanelHeight;
+		header.stride = header.width * 4;
+		const uint32_t stride = direct != NULL ? direct->info.bytesPerRow : fb->fRowBytes;
+		if (header.width == 0 || header.height == 0 || header.width > 4096 || header.height > 4096 ||
+		    (uint64_t)header.stride * header.height > 16 * 1024 * 1024 ||
+		    stride < header.stride || (direct != NULL && !surfaceHolds(direct, header.height, header.width))) {
+			error = EOVERFLOW;
+		} else {
+			pixels = (size_t)header.stride * header.height;
+			if (req->oldptr != USER_ADDR_NULL) {
+				snapshot = (uint8_t *)IOMalloc(pixels);
+				if (snapshot == NULL) {
+					error = ENOMEM;
+				} else {
+					const uint8_t *base = direct != NULL ? direct->readPixels() :
+					    fb->fBack ? fb->fBackBase[fb->fBackFront] : fb->fBootBase;
+
+					for (uint32_t y = 0; y < header.height; y++) {
+						memcpy(snapshot + (size_t)y * header.stride, base + (size_t)y * stride, header.stride);
+					}
+				}
+			}
+		}
+	}
+	IOLockUnlock(fb->fLock);
+	if (error == 0 && req->oldptr == USER_ADDR_NULL) {
+		error = SYSCTL_OUT(req, NULL, sizeof(header) + pixels);
+	} else if (error == 0) {
+		error = SYSCTL_OUT(req, &header, sizeof(header));
+		if (error == 0) {
+			error = SYSCTL_OUT(req, snapshot, pixels);
+		}
+	}
+	if (snapshot != NULL) {
+		IOFree(snapshot, pixels);
+	}
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, hdb_framebuffer, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, hdbFramebuffer, "S,hdb_framebuffer", "debug snapshot of the confirmed scan-out source");
 
 /* Layer 0's surface of the display's size, all of it shown over all of the display. */
 static bool
@@ -2248,6 +2355,7 @@ IOMobileFramebuffer::drawVideo(MiniIOSurface * s, const int32_t * src, const int
 	}
 	const int32_t cy0 = MAX(py0, 0), cy1 = MIN(py1, (int32_t) fPanelHeight);
 	const int32_t end = firstLayer ? (int32_t) fPanelHeight : cy1;
+	cmdRows(firstLayer ? 0 : cy0, end);
 	for (int32_t y = firstLayer ? 0 : cy0; y < end; y++) {
 		uint32_t * to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
 
@@ -2419,6 +2527,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.cx1 = cx1;
 	job.ry0 = py0 < 0 ? 0 : py0;
 	job.ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
+	cmdRows(job.ry0, job.ry1);
 	job.filter = filter;
 	job.over = over;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
@@ -2497,6 +2606,7 @@ IOMobileFramebuffer::drawGlass(void)
 		return;
 	}
 	fGlassDrawn = true;
+	cmdRows(0, fPanelHeight);
 	for (uint32_t r = 0; r < fCorner && r < fPanelHeight / 2; r++) {
 		uint32_t up = fCorner - r, inset = fCorner - root_of(fCorner * fCorner - up * up);
 
@@ -2626,6 +2736,9 @@ IOMobileFramebuffer::latchFlip(uint32_t timeout)
 		return true;
 	}
 	if (!hakios_munch_flip_wait(timeout)) {
+		if (gScanMiss) {
+			fCmdFlipTimeouts++;
+		}
 		if (fBackPending) {
 			fStatBackTimeouts++;
 		}
@@ -2709,7 +2822,7 @@ void
 IOMobileFramebuffer::power(bool on, bool notifyGPU)
 {
 	IOLockLock(fSwapLock);
-	__atomic_store_n(&gDisplayDark, !on, __ATOMIC_RELEASE);
+	const bool wasDark = __atomic_exchange_n(&gDisplayDark, !on, __ATOMIC_ACQ_REL);
 	__atomic_store_n(&gTEAt, 0, __ATOMIC_RELEASE);
 	touchTiming(false);
 	if (fIdleCall != NULL) {
@@ -2732,6 +2845,10 @@ IOMobileFramebuffer::power(bool on, bool notifyGPU)
 		hakios_gpu_screen(on);
 	}
 	if (on) {
+		if (wasDark && fCmdShadow != NULL) {
+			fCmdValid = false;
+			fBeamScan = 0;
+		}
 		if (fBack) (void)latchFlip(40000);
 		if (fColorPCC) colorApply();
 		if (fColorBuffered) colorRefresh();
@@ -2790,6 +2907,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	fQueuedDirect[slot] = direct != NULL && gSwapAsync ? direct->sid : 0;
 	if (fQueuedDirect[slot] != 0) {
 		MiniIOSurfaceUse(direct, 1);
+		__atomic_fetch_add(&fStatAsync, 1, __ATOMIC_RELAXED);
+	} else if (gSwapAsync != 0) {
+		__atomic_fetch_add(&fStatAsyncNot, 1, __ATOMIC_RELAXED);
 	}
 	if (gSwapWaitTruth) {
 		fSwapRecent[fSwapRecentNext++ % (sizeof(fSwapRecent) / sizeof(fSwapRecent[0]))] = sid;
@@ -2914,6 +3034,93 @@ IOMobileFramebuffer::presenter(void)
 	}
 }
 
+void
+IOMobileFramebuffer::cmdBegin(void)
+{
+	if (fCmdShadow == NULL || (!gCmdSync && !gClearSync)) {
+		return;
+	}
+	fCmdFirst = fPanelHeight;
+	fCmdEnd = 0;
+	if (!fCmdValid) {
+		memcpy(fCmdShadow, fBootBase, (size_t)fRowBytes * fPanelHeight);
+		fCmdValid = true;
+		fCmdFirst = 0;
+		fCmdEnd = fPanelHeight;
+		fCmdPendingEnd = 0;
+	}
+	fBase = fCmdShadow;
+	fCmdDrawing = true;
+}
+
+void
+IOMobileFramebuffer::cmdRows(uint32_t first, uint32_t end)
+{
+	if (fCmdDrawing && end > first) {
+		fCmdFirst = MIN(first, fCmdFirst);
+		fCmdEnd = MAX(end, fCmdEnd);
+	}
+}
+
+bool
+IOMobileFramebuffer::cmdFinish(bool maySupersede)
+{
+	if (!fCmdDrawing) {
+		return true;
+	}
+	fCmdDrawing = false;
+	fBase = fBootBase;
+	if (fCmdPendingEnd != 0) {
+		fCmdFirst = MIN(fCmdFirst, fCmdPendingFirst);
+		fCmdEnd = MAX(fCmdEnd, fCmdPendingEnd);
+	}
+	if (fCmdEnd <= fCmdFirst) {
+		return true;
+	}
+	uint32_t rows = fCmdEnd - fCmdFirst;
+	uint64_t estimate = fCmdCopyNs ? fCmdCopyNs : 1800000ULL;
+
+	if (rows >= fPanelHeight / 4) {
+		estimate = MAX(estimate, 1800000ULL);
+	}
+	bool window = true;
+	if (!fDirectOn) {
+		const uint64_t waitBegan = mach_absolute_time();
+		window = hakios_munch_wait_copy(estimate, fCmdHz);
+		fStatBeatWait += mach_absolute_time() - waitBegan;
+		fStatScans++;
+		fStatScansMissed += !window;
+	}
+	if (!window && maySupersede) {
+		IOLockLock(fSwapLock);
+		const bool newer = fSwapsWaiting > 1; /* the queue still contains this swap */
+		IOLockUnlock(fSwapLock);
+		if (newer) {
+			if (gScanMiss) {
+				fCmdLateDrops++;
+			}
+			fCmdPendingFirst = fCmdFirst;
+			fCmdPendingEnd = fCmdEnd;
+			return false;
+		}
+	}
+	if (!window && gScanMiss) {
+		fCmdLateCopies++;
+	}
+	fCmdPendingEnd = 0;
+	const size_t offset = (size_t)fCmdFirst * fRowBytes;
+	const uint64_t copyBegan = mach_absolute_time();
+	memcpy(fBootBase + offset, fCmdShadow + offset, (size_t)rows * fRowBytes);
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (rows >= fPanelHeight / 2) {
+		uint64_t elapsed;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - copyBegan, &elapsed);
+		fCmdCopyNs = fCmdCopyNs == 0 ? elapsed : (fCmdCopyNs * 7 + elapsed) / 8;
+	}
+	return true;
+}
+
 /*
  * The frame on the panel once more, filtered (fb_filter=2): the same layers from the same surfaces where show() put
  * them, nothing else (no turn to wait for, no swap to hand on, nothing counted). Its surfaces were held since.
@@ -2930,6 +3137,7 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces, boo
 		return;
 	}
 	if (fBack) beginBack();
+	cmdBegin();
 	colorBeginDraw();
 	fSettling = true;
 	bool drawnLayer = !hides && gYUV && drawVideoLayers(swap, surfaces);
@@ -2949,6 +3157,7 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces, boo
 		drawGlass();
 	}
 	colorFinishDraw();
+	cmdFinish();
 	if (fBack) {
 		issueBack(0);
 		(void)latchFlip(40000);
@@ -3019,11 +3228,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 	}
 	fStatHidden += hides;
 	bool colorCompose = __atomic_load_n(&fColorActive, __ATOMIC_RELAXED);
-	fBeamScan = direct == NULL && !fBack && !colorCompose && fBeamIntf != 0 ? beamNextScan(began) : 0;
+	fBeamScan = direct == NULL && !fBack && fCmdShadow == NULL && !colorCompose && fBeamIntf != 0 ? beamNextScan(began) : 0;
 	if (fBeamScan != 0) {
 		/* (on the panel when that scan reads it: that is the beat now, kept by the panel) */
 		fStatOnBeat++;
-	} else if (direct == NULL && !fBack && gOnTheBeat) {
+	} else if (direct == NULL && !fBack && fCmdShadow == NULL && gOnTheBeat) {
 		uint64_t period, aim, next;
 
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
@@ -3107,6 +3316,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 		}
 		if (gSwapAsync >= 2 && sendEnded) {
 			setPanelSwap(direct->sid, 0);
+			fStatAsyncFreed++;
 		}
 		if (gSwapEarly == 2 || ((gSwapEarly == 1 || gSwapEarly == 3) && triple) ||
 		    (gSwapEarly == 3 && sendEnded)) {
@@ -3126,9 +3336,21 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 			}
 		}
 	}
+	const bool clear = direct == NULL && gClearSync && (fBack || fCmdShadow != NULL) &&
+	    (set & 1) && swapWord(swap, SWAP_SURFACE(0)) == 0 &&
+	    (fGraphics || (swapWord(swap, SWAP_SURFACE(1)) | swapWord(swap, SWAP_SURFACE(2)) |
+	    swapWord(swap, SWAP_SURFACE(3))) != 0);
 	if (direct == NULL) {
 		if (fBack) beginBack();
+		cmdBegin();
 		colorBeginDraw();
+		if (clear) {
+			/* Clear the composition target before blending any surviving layers. */
+			takeGraphics();
+			prepareBack(true);
+			fillPixels(fBase, fRowBytes, fPanelWidth, fPanelHeight, 0);
+			cmdRows(0, fPanelHeight);
+		}
 	}
 	bool drawnLayer = direct == NULL && !hides && gYUV && drawVideoLayers(swap, surfaces);
 	for (int layer = SWAP_LAYERS - 1; direct == NULL && layer >= 0; layer--) {
@@ -3146,8 +3368,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 		}
 		if (sid == 0) {
 			/* the bottom layer taken away: nothing is shown, the screen is black */
-			if (layer == 0 && layers == 0 && (set & 1) && fGraphics) {
+			if (!clear && layer == 0 && layers == 0 && (set & 1) && fGraphics) {
 				prepareBack(true);
+				cmdRows(0, fPanelHeight);
 				for (uint32_t y = 0; y < fPanelHeight; y++) {
 					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
 				}
@@ -3181,7 +3404,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 		prepareBack(false);
 		drawGlass();
 		colorFinishDraw();
+		const bool copied = cmdFinish(!fDirectOn);
 		if (queuedDirect != 0) MiniIOSurfaceUse(surfaces[0], -1);
+		if (!copied) {
+			drainSwap();
+			completeSwap(serial);
+			setPanelSwap(fPanelSid, swapID);
+			IOLockUnlock(fLock);
+			return;
+		}
 		if (fBack && fGraphics) {
 			backFrame = true;
 			fBackSwapID = swapID;
@@ -3263,6 +3494,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
+		if (gScanMiss && (fCmdLateCopies || fCmdLateDrops || fCmdFlipTimeouts)) {
+			hakios_tl("fbshow: command TE misses: %u copied without a window, %u superseded, %u flip timeouts\n",
+			    fCmdLateCopies, fCmdLateDrops, fCmdFlipTimeouts);
+			fCmdLateCopies = fCmdLateDrops = fCmdFlipTimeouts = 0;
+		}
 		fStatScans = fStatScansMissed = 0;
 		if (fBeamIntf != 0) {
 			char shares[8 * 24] = "";
@@ -3293,6 +3529,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, uint6
 			    "%u surfaces of all kinds were made, in %llu us each (%u of them of memory kept from one before), and %u "
 			    "freed, in %llu us each\n", fStatSurfaces[0], fStatSurfaces[1], fStatSurfaces[2], fStatSurfaces[3],
 			    fStatSurfaces[4], made, making, again, freed, freeing);
+		}
+		if (gSwapAsync != 0) {
+			uint32_t async = __atomic_exchange_n(&fStatAsync, 0, __ATOMIC_RELAXED);
+			uint32_t fallback = __atomic_exchange_n(&fStatAsyncNot, 0, __ATOMIC_RELAXED);
+
+			hakios_tl("fb_swap_async=%u: %u swaps finished on queue, %u used normal pacing; %u scan-out surfaces, "
+			    "%u guards released at send completion before latch\n", gSwapAsync, async, fallback, different, fStatAsyncFreed);
+			fStatAsyncFreed = 0;
 		}
 		bzero(fStatSurfaces, sizeof(fStatSurfaces));
 		fStatHeld = fStatLost = fStatOnBeat = fStatSettled = 0;
@@ -3966,6 +4210,7 @@ IOMobileFramebuffer::colorFinishDraw(void)
 	fBase = fColorScanout;
 	fColorScanout = NULL;
 	fColorBuffered = true;
+	cmdRows(0, fPanelHeight);
 	colorWritePixels();
 }
 
@@ -3978,7 +4223,10 @@ IOMobileFramebuffer::colorRefresh(void)
 		if (!fGraphics || fDirectOn) return;
 		beginBack();
 	}
+	cmdBegin();
 	colorWritePixels();
+	cmdRows(0, fPanelHeight);
+	cmdFinish();
 	if (fBack) {
 		issueBack(0);
 		(void)latchFlip(40000);
@@ -4916,7 +5164,10 @@ IOMobileFramebuffer::kernelPicture(const uint8_t *pixels, uint32_t columns, uint
 			colorBeginDraw();
 			prepareBack(columns == fPanelWidth && rows == fPanelHeight);
 		}
+		cmdBegin();
 		copyKernelPicture(fBase, fRowBytes, pixels, columns, rows, rowBytes);
+		cmdRows(0, rows);
+		cmdFinish();
 		if (fBack) {
 			drawGlass();
 			colorFinishDraw();
@@ -4955,6 +5206,9 @@ MiniIOMobileFramebufferStart(IOService * provider)
 		return;
 	}
 	if (fb->start(provider)) {
+		if (gHDBScreen == 1) {
+			__atomic_store_n(&gCaptureFramebuffer, fb, __ATOMIC_RELEASE);
+		}
 		publishDisplayNode();
 		publishAccelerator(provider);
 		publishBacklight(fb);

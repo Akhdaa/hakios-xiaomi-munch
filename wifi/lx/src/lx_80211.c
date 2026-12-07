@@ -1,5 +1,8 @@
+/* Ported from xiongnemo/hakios-alioth 6dbd53e (devices/redmi-k40/overlays/wifi/lx/src/lx_80211.c), APSL 2.0. */
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/wifi/lx/src/lx_80211.c), APSL 2.0.
+ * Wi-Fi 6 association from xiongnemo/hakios-alioth (6ea1b80, b0b440c).
+ * Scan log privacy for the Settings port from xiongnemo/hakios-alioth 3870751.
  *
  * SPDX-License-Identifier: APSL-2.0
  * Portions of the WPA3-SAE station support are from dekefake/hackios-op8pro 37f3812.
@@ -161,6 +164,7 @@ struct lx_radio {
 	int8_t signal;				/* dBm, of the last beacon of the network joined */
 	int last_error;
 	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
+	unsigned monitor_rx;		/* monotonically counts received data frames for wifi_mon_ms */
 	/* (TODO 2n: of those sent to everybody, how many to the broadcast address; data frames not made Ethernet of; those
 	 * sent to everybody that came as Ethernet -- an access point's multicast made unicast -- and as 802.11, deciphered
 	 * with the group's key) */
@@ -239,8 +243,10 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 	printf("lx: the driver registers a radio: channels:%s (0: 2.4 GHz, 1: 5 GHz, 3: 6 GHz); %s; up to %d names and %u "
 	    "bytes of extras in a scan\n", bands, is_zero_ether_addr(hw->wiphy->perm_addr) ? "IT HAS NO ADDRESS" :
 	    "it has an address", hw->wiphy->max_scan_ssids, hw->wiphy->max_scan_ie_len);
+	lx_os_lock();
 	radio->registered = true;
 	the_radio = radio;
+	lx_os_unlock();
 	return (0);
 }
 
@@ -629,7 +635,7 @@ ext_element(const uint8_t *elements, unsigned length, unsigned extension)
 }
 
 /*
- * wifi_he=1 uses the driver's station HE capabilities on the selected band.
+ * wifi_he=1  Use the driver's station HE capabilities on the selected band (Munch wifi=1 default; 0 disables HE).
  */
 static const struct ieee80211_sta_he_cap *
 station_he_cap(const struct ieee80211_supported_band *band)
@@ -757,7 +763,7 @@ linuxkpi_ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_
 	lx_os_unlock();
 }
 
-/* What was heard, the strongest first. Names and addresses of other people's networks: for the log of the run only. */
+/* What was heard, the strongest first, with the network names and addresses omitted. */
 static void
 say_heard(struct lx_radio *radio)
 {
@@ -768,9 +774,7 @@ say_heard(struct lx_radio *radio)
 
 	for (unsigned n = 0; n < radio->heard_count; n++) {
 		const struct lx_heard *network = NULL;
-		char name[33], address[18];
 		unsigned which = 0, channel;
-		bool wanted;
 
 		for (unsigned i = 0; i < radio->heard_count; i++) {
 			if (!said[i] && (network == NULL || radio->heard[i].signal > network->signal)) {
@@ -779,10 +783,6 @@ say_heard(struct lx_radio *radio)
 			}
 		}
 		said[which] = true;
-		for (unsigned i = 0; i < network->name_length; i++) {
-			name[i] = network->name[i] >= 0x20 && network->name[i] < 0x7f ? (char)network->name[i] : '?';
-		}
-		name[network->name_length] = 0;
 		channel = channel_of(network->frequency);
 		if (channel < nitems(on_channel)) {
 			on_channel[channel]++;
@@ -792,15 +792,9 @@ say_heard(struct lx_radio *radio)
 		nameless += network->name_length == 0 || network->name[0] == 0;
 		strongest = network->signal > strongest ? network->signal : strongest;
 		weakest = network->signal < weakest ? network->signal : weakest;
-		/* (the network that is wanted is the user's own: its name is not said even here) */
-		wanted = radio->want_length != 0 && network->name_length == radio->want_length &&
-		    memcmp(network->name, radio->want, radio->want_length) == 0;
-		/* (nor is its address said: the BSSID of the user's own access point says where the user is) */
-		snprintf(address, sizeof(address), "%02x:%02x:%02x:%02x:%02x:%02x", network->sender[0], network->sender[1],
-		    network->sender[2], network->sender[3], network->sender[4], network->sender[5]);
-		printf("lx: heard: channel %3u (%u MHz) %4d dBm  %s  %s, %u times  \"%s\"\n", channel,
-		    network->frequency, network->signal, wanted ? "xx:xx:xx:xx:xx:xx" : address, !(network->capability & 0x10) ? "open" :
-		    network->protected ? "RSN" : "protected", network->times, wanted ? "(the network that is wanted)" : name);
+		printf("lx: heard: channel %3u (%u MHz) %4d dBm, %s, %u times\n", channel, network->frequency,
+		    network->signal, !(network->capability & 0x10) ? "open" :
+		    network->protected ? "RSN" : "protected", network->times);
 	}
 	for (unsigned channel = 0; channel < nitems(on_channel); channel++) {
 		if (on_channel[channel] != 0) {
@@ -1180,6 +1174,7 @@ ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
 		}
 	} else if (radio->joined && skb->len >= 14) {
 		*(skb->data[0] & 1 ? &radio->received_group : &radio->received) += 1;
+		__atomic_add_fetch(&radio->monitor_rx, 1, __ATOMIC_RELAXED);
 		radio->received_broadcast += is_broadcast_ether_addr(skb->data);
 		lx_os_net_input(skb->data, skb->len);
 	}
@@ -3026,6 +3021,17 @@ lx_station_join(void)
 	error = station_join(radio, &what);
 	explicit_bzero(&what, sizeof(what));
 	return (error);
+}
+
+/* (2026-11-26, N29) frames received for us and to everybody. Called with lx_os_lock held (wifi_mon_ms) */
+unsigned lx_frames_in(void);
+
+unsigned
+lx_frames_in(void)
+{
+	struct lx_radio *radio = the_radio;
+
+	return (radio != NULL ? __atomic_load_n(&radio->monitor_rx, __ATOMIC_RELAXED) : 0);
 }
 
 /* What has passed since the network was joined. */

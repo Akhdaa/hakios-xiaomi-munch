@@ -1,5 +1,7 @@
 /* Ported from xiongnemo/hakios-alioth dfcd597 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.haptic.c), APSL 2.0. */
 /* Ported from xiongnemo/hakios-alioth 88ec9e6 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.haptic.c), APSL 2.0. */
+/* AW86927 fault handling adapted from xiongnemo/hakios-alioth fdca1b4 and e420646. */
+/* AW86927 fault and reset values checked against xxruu/xiaomi_sm8250_kernel_e404_fork ddf23eb06d03. */
 /*
  * The vibration motor of the POCO X5 Pro (redwood): a linear resonant actuator driven by an
  * Awinic AW86927 (chip ID 0x9270), Android's "haptic_hv" (Xiaomi's driver aw8692x, version 1.7.0).
@@ -48,6 +50,10 @@
  *   haptic_tap_wave=N   Selects a short RAM waveform (1..10, default 1).
  *   haptic_tap_floor=P   Sets the minimum service gain to P percent of the stock cap (1..100, 0: five eighths).
  *   haptic_warm=1   Plays waveform 11 once at low gain before serving requests (default off).
+ *   haptic_recover=1  Reinitialize the Munch AW86927 after an isolated boost short in service, with a lower gain cap
+ *                    and battery diagnostics (default on for Munch haptic=5, off for other modes and boards).
+ *   Tap and warm-up options from xiongnemo/hakios-alioth (88ec9e6, dfcd597).
+ *   Alioth's AW8697 boost and gain tuning uses a different register map.
  *   haptic_i2c_fix=0 restores the original bit-bang timing. By default, GPIO writes are flushed
  *                    and repeated starts observe the data setup and clock low times.
  *
@@ -55,8 +61,8 @@
  * waveforms); no effect longer than HAPTIC_MAX_MS, and the chip is told to stop and put into
  * standby when that is over whether it has stopped or not; any fault the chip reports (under-
  * voltage, over-current, over-temperature, the boost's short circuit or over-voltage), a write that
- * does not read back or a byte nobody acknowledges, and the chip is put into reset and nothing more
- * is done for the rest of the run. At the run's end (and on a panic's way out) the chip goes back
+ * does not read back or a byte nobody acknowledges, and the chip is put into reset. Only an isolated boost short
+ * in the Munch service is eligible for bounded recovery. At the run's end (and on a panic's way out) the chip goes back
  * into reset. Nothing is written anywhere but to the chip's registers and its RAM.
  */
 #include <sys/hakios.idle.h>
@@ -400,13 +406,22 @@ regs_write(uint8_t reg, const uint8_t *values, unsigned count)
 #define AW_CHIPID               0x9270
 
 #define SYSINT_FAULTS           0xe6            /* boost short circuit and over-voltage, under-voltage, over-current, over-temperature */
+#define SYSINT_BOOST_SHORT      0x80            /* AW86927 SYSINT bit 7 */
+#define SYSST_UNDER_VOLTAGE     0x20            /* AW86927 SYSST UVLS, distinct from the interrupt latch */
 #define HAPTIC_MAX_MS           1000
+#define HAPTIC_RECOVERIES       3
+
+static uint32_t haptic_recover;
+static bool boost_short;
+static unsigned recoveries;
+static uint8_t service_gain_cap;
 
 static void
 give_up(const char *why)
 {
 	broken = true;
-	say("haptic: %s: THE CHIP IS PUT INTO RESET (gpio%u low) and nothing more is done\n", why, PIN_RESET);
+	boost_short = false;
+	say("haptic: %s: THE CHIP IS PUT INTO RESET (gpio%u low)\n", why, PIN_RESET);
 	if (tlmm != 0) {
 		reset_pin(false);
 	}
@@ -417,6 +432,9 @@ get(uint8_t reg, uint8_t *value)
 {
 	if (!regs_read(reg, value, 1)) {
 		say("haptic: %#04x NOT READ\n", reg);
+		if (haptic_recover != 0) {
+			give_up("a register could not be read");
+		}
 		return false;
 	}
 	return true;
@@ -454,15 +472,26 @@ healthy(const char *when)
 {
 	uint8_t flags = 0;
 
+	if (broken) {
+		return false;
+	}
 	if (!get(AW_SYSINT, &flags)) {
-		give_up("the flags could not be read");
+		if (!broken) {
+			give_up("the flags could not be read");
+		}
 		return false;
 	}
 	if (flags & SYSINT_FAULTS) {
-		say("haptic: %s: the chip reports %#04x:%s%s%s%s%s\n", when, flags, flags & 0x80 ? " BOOST SHORT CIRCUIT" : "",
+		say("haptic: %s: the chip reports %#04x:%s%s%s%s%s\n", when, flags, flags & SYSINT_BOOST_SHORT ? " BOOST SHORT CIRCUIT" : "",
 		    flags & 0x40 ? " BOOST OVER-VOLTAGE" : "", flags & 0x20 ? " UNDER-VOLTAGE" : "", flags & 0x04 ? " OVER-CURRENT" : "",
 		    flags & 0x02 ? " OVER-TEMPERATURE" : "");
+		if (haptic_recover != 0) {
+			int mv, ma, c, action, soc;
+			hakios_battery_now(&mv, &ma, &c, &action, &soc);
+			say("haptic: battery at the fault: %d mV, %d mA, %d C, %d%%, charger state %d\n", mv, ma, c, soc, action);
+		}
 		give_up("a fault");
+		boost_short = haptic_recover != 0 && (flags & SYSINT_FAULTS) == SYSINT_BOOST_SHORT;
 		return false;
 	}
 	return true;
@@ -506,8 +535,7 @@ show_registers(void)
 		if (reg == 0x32 || reg == 0x42) {
 			continue;
 		}
-		if (!regs_read((uint8_t)reg, &value, 1)) {
-			say("haptic: %#04x NOT READ\n", reg);
+		if (!get((uint8_t)reg, &value)) {
 			return;
 		}
 		if (value != android_regs[reg]) {
@@ -849,8 +877,17 @@ stop_waveform(void)
 {
 	uint8_t stop = 0x02;
 
-	if (!regs_write(AW_PLAYCFG4, &stop, 1) || !wait_standby(50)) {
+	if (broken) {
+		return false;
+	}
+	if (!regs_write(AW_PLAYCFG4, &stop, 1)) {
 		give_up("it does not stop");
+		return false;
+	}
+	if (!wait_standby(50)) {
+		if (!broken && (haptic_recover == 0 || healthy("at the stop timeout"))) {
+			give_up("it does not stop");
+		}
 		return false;
 	}
 	return true;
@@ -872,7 +909,7 @@ static uint32_t haptic_warm;
 static void
 warm_up(void)
 {
-	uint8_t gain = MIN(android_regs[AW_PLAYCFG2], 0x08);
+	uint8_t gain = MIN(service_gain_cap, 0x08);
 
 	if (!start_waveform(11, false, gain)) {
 		return;
@@ -897,10 +934,52 @@ warm_up(void)
 static uint8_t
 gain_for(uint32_t peak)
 {
-	uint32_t top = android_regs[AW_PLAYCFG2], third = 32767 / 3;
+	uint32_t top = service_gain_cap, third = 32767 / 3;
 	uint32_t low = tap_floor_pct ? top * tap_floor_pct / 100 : top * 5 / 8;
 
 	return (uint8_t)(peak >= third ? top : low + (top - low) * peak / third);
+}
+
+/* The AW86927 starts with Munch's register and waveform setup and keeps its stock boost settings. */
+static bool
+recover_service(void)
+{
+	if (!boost_short || recoveries >= HAPTIC_RECOVERIES || leaving) {
+		return false;
+	}
+	recoveries++;
+	uint8_t previous_cap = service_gain_cap, stock_cap = android_regs[AW_PLAYCFG2];
+	service_gain_cap = recoveries == 1 ? stock_cap * 3 / 4 : stock_cap / 2;
+	boost_short = false;
+	say("haptic: recovering boost short (%u/%u), gain cap %#x -> %#x\n",
+	    recoveries, HAPTIC_RECOVERIES, previous_cap, service_gain_cap);
+
+	wait_ms(100);              /* keep reset asserted while the boost discharges */
+	if (leaving) {
+		return false;
+	}
+	reset_pin(true);
+	wait_ms(8);
+	broken = false;
+	const uint8_t reset = 0xaa;
+	if (!regs_write(AW_RSTCFG, &reset, 1)) {
+		give_up("the soft reset was not acknowledged");
+		return false;
+	}
+	wait_ms(3);                /* e404's AW86927 family driver waits 2–2.5 ms after soft reset */
+	if (!chip_answers() || !configure() || !load_waveforms()) {
+		if (!broken) {
+			give_up("reinitialization failed");
+		}
+		return false;
+	}
+	if (haptic_warm) {
+		warm_up();
+	}
+	if (!broken) {
+		say("haptic: the motor plays again\n");
+	}
+	return !broken;
 }
 
 static void
@@ -921,9 +1000,18 @@ serve(void)
 	if (haptic_idle_ms != 0) {
 		say("haptic: waits up to %u ms for a waveform while idle (haptic_idle)\n", haptic_idle_ms);
 	}
-	while (!broken) {
+	while (!leaving) {
+		if (broken) {
+			if (!recover_service()) {
+				break;
+			}
+			state = IDLE;
+			tap_onset = onset_us;        /* do not replay the waveform that arrived during recovery */
+			continue;
+		}
 		uint64_t heard = heard_us, now = now_us();
 		bool active = heard != 0 && now - heard < ACTIVE_US;
+		bool was_playing = state == TAP || state == LOOP;
 		uint32_t peak = heard_peak;
 		uint8_t gain = gain_for(peak);
 
@@ -938,6 +1026,9 @@ serve(void)
 			if (active && onset_us != tap_onset && now - onset_us >= SETTLE_US) {
 				uint64_t began = onset_us;
 
+				if (haptic_recover != 0 && state == TAP && !healthy("between taps")) {
+					break;
+				}
 				if (state == TAP && !wait_standby(0) && !stop_waveform()) {
 					break;
 				}
@@ -950,6 +1041,17 @@ serve(void)
 				taps++;
 				if (taps + loops <= TOLD_EVENTS) {
 					wait_ms(4);
+					if (taps == 1 && !healthy("first tap")) {
+						break;
+					}
+					if (haptic_recover != 0 && taps == 1) {
+						uint8_t status;
+						if (!get(AW_SYSST, &status)) {
+							break;
+						}
+						say("haptic: first tap AW86927 SYSST=%#04x (UVLS %s)\n", status,
+						    status & SYSST_UNDER_VOLTAGE ? "set" : "clear");
+					}
 					say("haptic: tap %u: Darwin's waveform peaks at %u of 32768: Android's waveform %u at gain %#04x; the "
 					    "chip's state %u\n", taps, peak, tap_wave, gain ? gain : 1, chip_state());
 				}
@@ -1013,10 +1115,16 @@ serve(void)
 			}
 			break;
 		}
+		if (broken) {
+			continue;
+		}
+		if (haptic_recover != 0 && was_playing && (state == IDLE || state == REST) && !healthy("after playback")) {
+			continue;
+		}
 		if (state != IDLE && state != REST && now - last_look > 50000) {
 			last_look = now;
 			if (!healthy("while playing")) {
-				break;
+				continue;
 			}
 		}
 		if (haptic_idle_ms != 0 && state == IDLE && !active && !leaving) {
@@ -1060,8 +1168,14 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	} else {
 		show_registers();
+		if (!broken && haptic_recover != 0) {
+			uint8_t status;
+			if (get(AW_SYSST, &status)) {
+				say("haptic: standby AW86927 SYSST=%#04x (UVLS checked again during playback)\n", status);
+			}
+		}
 		/* (kept apart from `level == 4' so that level 5 can tell that the waveforms are really in the RAM) */
-		loaded = level >= 3 && configure() && load_waveforms();
+		loaded = !broken && level >= 3 && configure() && load_waveforms();
 		if (loaded && level == 4) {
 			uint32_t effect = 1;
 
@@ -1075,7 +1189,7 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 			if (haptic_warm) {
 				warm_up();
 			}
-			if (!broken) {
+			if (!broken || boost_short) {
 				serve();
 			}
 		} else if (level == 5 && !broken) {
@@ -1114,6 +1228,11 @@ hakios_haptic_init(void)
 		say("haptic: haptic_tap_wave=%u: taps play Android's waveform %u\n", wave, wave);
 	}
 	(void)PE_parse_boot_argn("haptic_warm", &haptic_warm, sizeof(haptic_warm));
+	service_gain_cap = android_regs[AW_PLAYCFG2];
+	if (board == &board_munch && level == 5) {
+		haptic_recover = 1;
+		(void)PE_parse_boot_argn("haptic_recover", &haptic_recover, sizeof(haptic_recover));
+	}
 	if (PE_parse_boot_argn("haptic_tap_floor", &tap_floor_pct, sizeof(tap_floor_pct))) {
 		if (tap_floor_pct > 100) {
 			tap_floor_pct = 100;
@@ -1131,8 +1250,8 @@ hakios_haptic_init(void)
 void
 hakios_haptic_quiesce(void)
 {
+	leaving = true;
 	if (released && tlmm != 0) {
-		leaving = true;
 		reset_pin(false);
 		if (level == 5) {
 			say("haptic: at the run's end: %u taps and %u vibrations played (%u cut at %u ms), from %llu frames Darwin "

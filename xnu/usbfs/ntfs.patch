@@ -1,0 +1,16 @@
+--- a/bsd/ntfs/ntfs_vfsops.c
++++ b/bsd/ntfs/ntfs_vfsops.c
+@@ -62,6 +62,13 @@
+ #include <libkern/OSKextLib.h>
+ #include <IOKit/IOLib.h>
+ 
++/*
++ * xiongnemo/hakios-alioth 6fd3064: built into the kernel, there is no kext to keep loaded while a volume is mounted -- and a kernel has no
++ * "current load tag" of a kext to give: OSKextGetCurrentLoadTag() is what a kext's own link brings.
++ */
++#define OSKextRetainKextWithLoadTag(tag)        ((void)0)
++#define OSKextReleaseKextWithLoadTag(tag)       ((void)0)
++
+ #include <kern/debug.h>
+ #include <kern/locks.h>
+ 

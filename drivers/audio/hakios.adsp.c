@@ -1,3 +1,5 @@
+/* Voice APR ports and the PCM event consumer follow JopangJovan/hackios-xnu-kernel-umi (APSL 2.0). */
+/* Ported from xiongnemo/hakios-alioth 52284ee (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adsp.c), APSL 2.0. */
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adsp.c), APSL 2.0.
  *
@@ -1463,7 +1465,10 @@ dsp_shutdown(const char *why)
 	int32_t result;
 
 	printf("adsp: %u: %s: the audio DSP is asked to stop, then TrustZone to shut it down\n", step, why);
-	if (!leaving) {
+	if (leaving) {
+		hakios_ipcc_quiesce();
+	} else {
+		hakios_ipcc_leave(HAKIOS_IPCC_ADSP);
 		link_stop();
 	}
 	stopped_by_its_word = dsp_ask_to_stop(leaving ? 2000 : 5000);
@@ -2181,7 +2186,9 @@ link_wake(void)
 {
 	if (link_idle_ms != 0) {
 		__atomic_add_fetch(&link_kick, 1, __ATOMIC_RELEASE);
-		thread_wakeup((event_t)&link_kick);
+		if (hakios_ipcc_kick_wanted(HAKIOS_IPCC_ADSP)) {
+			thread_wakeup((event_t)&link_kick);
+		}
 	}
 }
 
@@ -2890,6 +2897,7 @@ static uint32_t apr_waited_for, apr_waited_opcode;
 static uint32_t apr_in, apr_out, apr_next_token = 1;
 static bool audio_up;                   /* the core service has said that the audio services are up (step 11) */
 static hakios_apr_events_t apr_events; /* the sound's (hakios.sound.c): what nobody waits for */
+static hakios_apr_events_t apr_events_voice;
 static hakios_apr_events_t apr_events_second;  /* the microphones' (hakios.mic.c) */
 static LCK_MTX_DECLARE(apr_lock, &adsp_lock_group);     /* one question at a time */
 
@@ -2952,6 +2960,11 @@ apr_input(const uint8_t *data, uint32_t length)
 		    payload < sizeof(words) ? payload : sizeof(words))) {
 			return;
 		}
+		events = os_atomic_load(&apr_events_voice, acquire);
+		if (events != NULL && events(header.from_service, header.from_port, header.opcode, header.token, words,
+		    MIN(payload, sizeof(words)))) {
+			return;
+		}
 	}
 	if (apr_in <= 40) {
 		uint32_t w[4] = { 0, 0, 0, 0 };
@@ -2969,8 +2982,8 @@ apr_input(const uint8_t *data, uint32_t length)
  * The port is the service's own numbering of what the command is for (ASM: session << 8 | stream).
  */
 bool
-hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
-    uint32_t ms, struct hakios_apr_answer *answer)
+hakios_adsp_apr_ports(uint8_t service, uint16_t source, uint16_t destination, uint32_t token, uint32_t opcode,
+    const void *payload, uint32_t length, uint32_t ms, struct hakios_apr_answer *answer)
 {
 	uint8_t packet[sizeof(struct apr_header) + 256];
 	struct apr_header *header = (struct apr_header *)packet;
@@ -2985,10 +2998,10 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 	header->size = (uint16_t)(sizeof(*header) + length);
 	header->from_service = service;
 	header->from_domain = APR_DOMAIN_APPS;
-	header->from_port = port;
+	header->from_port = source;
 	header->to_service = service;
 	header->to_domain = APR_DOMAIN_ADSP;
-	header->to_port = port;
+	header->to_port = destination;
 	header->opcode = opcode;
 	if (length != 0) {
 		memcpy(packet + sizeof(*header), payload, length);
@@ -3036,6 +3049,19 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 	lck_mtx_unlock(&apr_reply_lock);
 	lck_mtx_unlock(&apr_lock);
 	return answered;
+}
+
+bool
+hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
+    uint32_t ms, struct hakios_apr_answer *answer)
+{
+	return hakios_adsp_apr_ports(service, port, port, token, opcode, payload, length, ms, answer);
+}
+
+void
+hakios_adsp_apr_events_voice(hakios_apr_events_t handler)
+{
+	os_atomic_store(&apr_events_voice, handler, release);
 }
 
 void
@@ -3292,10 +3318,12 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	bool gave_up = false;
 	uint32_t quiet = 0, kicks = 0, rings = doorbell.glink + doorbell.smp2p, heard = 0;
 	uint32_t follow = 0, lazies = 0;
+	struct hakios_ipcc_link irq = { .name = "adsp", .who = HAKIOS_IPCC_ADSP };
 
 	thread_set_thread_name(current_thread(), "adsp-glink");
 	if (link_idle_ms != 0) {
 		printf("adsp: link: checks every %u ms after %u quiet polls (glink_idle)\n", link_idle_ms, LINK_QUIET);
+		(void)hakios_ipcc_join(&irq, (void *)&link_kick, ipcc.base);
 		/*
 		 * glink_follow=N  Fast polls after DSP traffic and unwaited APR sends, with glink_idle enabled.
 		 * Zero keeps the full tail, as do waited commands and changes in the DSP state words.
@@ -3315,12 +3343,17 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	while (link_wanted) {
 		bool busy = false, ours = false;
 
-		if (link_idle_ms != 0 && quiet >= LINK_QUIET) {
-			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, link_idle_ms, NSEC_PER_MSEC);
-			if (!link_wanted || __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE) != kicks) {
+		uint32_t wait_ms = hakios_ipcc_wait(&irq);
+		wait_result_t waited = THREAD_AWAKENED;
+
+		if (wait_ms != 0 || (link_idle_ms != 0 && quiet >= LINK_QUIET)) {
+			assert_wait_timeout((event_t)&link_kick, THREAD_UNINT, wait_ms != 0 ? wait_ms : link_idle_ms,
+			    NSEC_PER_MSEC);
+			if (!link_wanted || __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE) != kicks ||
+			    hakios_ipcc_rang(&irq) || (wait_ms != 0 && hakios_ipcc_wait(&irq) == 0)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
-				thread_block(THREAD_CONTINUE_NULL);
+				waited = thread_block(THREAD_CONTINUE_NULL);
 			}
 			if (!link_wanted) {
 				break;
@@ -3328,7 +3361,14 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		} else {
 			sleep_us(1000);
 		}
+		if (irq.on) {
+			hakios_ipcc_begin(&irq, waited == THREAD_TIMED_OUT);
+		}
 		doorbells();
+		if (irq.on) {
+			hakios_ipcc_looked(&irq, rd(ipcc.base + IPCC_RECEIVED), doorbell.glink + doorbell.smp2p - rings,
+			    __atomic_load_n(&link_kick, __ATOMIC_ACQUIRE) != kicks);
+		}
 		bool have_words = dsp_words(&words);
 
 		if (have_words && memcmp(&words, &last, sizeof(words)) != 0) {
@@ -3415,6 +3455,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 	}
+	hakios_ipcc_leave(HAKIOS_IPCC_ADSP);
 	link_runs = false;
 	thread_terminate(current_thread());
 }
@@ -3427,7 +3468,10 @@ link_stop(void)
 	lck_mtx_unlock(&glink_lock);
 	if (link_runs) {
 		link_wanted = false;
-		link_wake();
+		if (link_idle_ms != 0) {
+			__atomic_add_fetch(&link_kick, 1, __ATOMIC_RELEASE);
+			thread_wakeup((event_t)&link_kick);
+		}
 		while (link_runs) {
 			sleep_ms(1);
 		}

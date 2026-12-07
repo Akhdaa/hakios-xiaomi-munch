@@ -1,3 +1,5 @@
+/* en1 DHCP/ARP adaptation follows JopangJovan/hackios-xnu-kernel-umi (APSL 2.0)
+ * and dekefake/hackios-op8pro (APSL 2.0). */
 /*
  * en1: the modem's packets as a network interface Darwin will use.
  *
@@ -135,7 +137,7 @@ arp_answer(const uint8_t *frame, size_t length)
 	memcpy(reply + 32, arp + 8, 10);                /* the asker's addresses */
 	cell_count.arp++;
 	if (cell_trace) {
-		printf("cell: ARP: %u.%u.%u.%u is the router\n", arp[24], arp[25], arp[26], arp[27]);
+		printf("cell: answered ARP\n");
 	}
 	hakios_net_input_unit(CELL_UNIT, reply, sizeof(reply));
 	return true;
@@ -267,13 +269,10 @@ dhcp_answer(const uint8_t *udp, const uint8_t *end)
 	memcpy(reply + 6, router_mac, 6);
 	put16(reply + 12, 0x0800);
 	cell_count.dhcp++;
-	printf("cell: DHCP %s answered with %s: %u.%u.%u.%u/%u.%u.%u.%u, router %u.%u.%u.%u, DNS %u.%u.%u.%u %u.%u.%u.%u, MTU %u\n",
-	    type == DHCP_DISCOVER ? "discover" : "request", kind == DHCP_OFFER ? "an offer" : kind == DHCP_ACK ? "an acknowledgement" : "a refusal",
-	    session.address >> 24, (session.address >> 16) & 0xff, (session.address >> 8) & 0xff, session.address & 0xff,
-	    session.mask >> 24, (session.mask >> 16) & 0xff, (session.mask >> 8) & 0xff, session.mask & 0xff,
-	    session.router >> 24, (session.router >> 16) & 0xff, (session.router >> 8) & 0xff, session.router & 0xff,
-	    session.dns1 >> 24, (session.dns1 >> 16) & 0xff, (session.dns1 >> 8) & 0xff, session.dns1 & 0xff,
-	    session.dns2 >> 24, (session.dns2 >> 16) & 0xff, (session.dns2 >> 8) & 0xff, session.dns2 & 0xff, session.mtu);
+	if (cell_trace) {
+		printf("cell: DHCP reply type %u, DNS count %u, MTU %u\n", type,
+		    (session.dns1 != 0) + (session.dns2 != 0), session.mtu);
+	}
 	hakios_net_input_unit(CELL_UNIT, reply, 14 + 20 + 8 + size);
 	return true;
 }
@@ -582,14 +581,9 @@ hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, 
 	session.up = up && address != 0 && mask != 0;
 	up = session.up;
 	lck_mtx_unlock(&cell_lock);
-	printf("cell: the data session is %s: %u.%u.%u.%u (the modem's mask %u.%u.%u.%u and gateway %u.%u.%u.%u; en1 is told /%u and router "
-	    "%u.%u.%u.%u), DNS %u.%u.%u.%u %u.%u.%u.%u, MTU %u%s\n", up ? "UP" : "down",
-	    address >> 24, (address >> 16) & 0xff, (address >> 8) & 0xff, address & 0xff,
-	    session.modem_mask >> 24, (session.modem_mask >> 16) & 0xff, (session.modem_mask >> 8) & 0xff, session.modem_mask & 0xff,
-	    gateway >> 24, (gateway >> 16) & 0xff, (gateway >> 8) & 0xff, gateway & 0xff, (unsigned)__builtin_popcount(mask),
-	    router >> 24, (router >> 16) & 0xff, (router >> 8) & 0xff, router & 0xff,
-	    dns1 >> 24, (dns1 >> 16) & 0xff, (dns1 >> 8) & 0xff, dns1 & 0xff, dns2 >> 24, (dns2 >> 16) & 0xff, (dns2 >> 8) & 0xff, dns2 & 0xff,
-	    mtu, cell_attached ? "" : " (no en1: the modem transport is not up)");
+	printf("cell: IPv4 %s, address %s, modem gateway %s, DNS count %u, MTU %u\n",
+	    up ? "up" : "down", address ? "present" : "absent", gateway ? "present" : "absent",
+	    (dns1 != 0) + (dns2 != 0), mtu);
 	if (cell_attached) {
 		if (changed && up) {
 			hakios_net_link_state_unit(CELL_UNIT, false);
@@ -605,7 +599,13 @@ hakios_cell_attach_transport(const char *name, bool (*transmit)(uint8_t, const v
 		uint32_t guard = 0;
 
 		PE_parse_boot_argn("cell_ipv4_guard", &guard, sizeof(guard));
-		cell_ipv4_guard = guard != 0;
+#ifdef HAKIOS_MODEM
+		cell_ipv4_guard = guard != 0 || transmit != hakios_ipa_transmit;
+#else
+		/* no IPA in this kernel (the POCO F4's X55 is on PCIe): every transport is guarded */
+		(void)guard;
+		cell_ipv4_guard = true;
+#endif
 		cell_link.name = name;
 		cell_send = transmit;
 		cell_attached = hakios_net_attach(&cell_link);

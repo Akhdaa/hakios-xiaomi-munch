@@ -1,4 +1,5 @@
 // Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/ipainstall.m), MIT.
+// Read-only archive inspection from xiongnemo/hakios-alioth 86bbc2b, MIT.
 // ipainstall: put an application on the phone the way the original release had its extra one (RedwoodTriangle.app,
 // unsigned, in /Applications of its system image, which LaunchServices registers at every boot): unpack the IPA
 // into a bundle directory of its own, make its data container, and register it with LaunchServices as a system
@@ -28,6 +29,7 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -39,6 +41,7 @@
 #include <unistd.h>
 #include <zlib.h>
 #include "adhoc_sign.h"
+#include "ipa_inspect_boot.h"
 
 @interface LSApplicationWorkspace : NSObject
 + (instancetype)defaultWorkspace;
@@ -125,16 +128,24 @@ le64(const uint8_t *p)
 
 // the directories above PATH, made as they are needed
 static int
-make_parents(const char *path)
+make_parents(const char *path, BOOL preview)
 {
 	char buf[PATH_MAX];
 
-	strlcpy(buf, path, sizeof(buf));
+	if (strlcpy(buf, path, sizeof(buf)) >= sizeof(buf)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
 	for (char *p = buf + 1; *p; p++) {
 		if (*p == '/') {
 			*p = 0;
-			if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
-				return -1;
+			if (mkdir(buf, 0755) != 0) {
+				struct stat entry;
+
+				if (errno != EEXIST ||
+				    (preview && (lstat(buf, &entry) != 0 || !S_ISDIR(entry.st_mode)))) {
+					return -1;
+				}
 			}
 			*p = '/';
 		}
@@ -143,16 +154,18 @@ make_parents(const char *path)
 }
 
 static int
-write_entry(const char *path, const uint8_t *data, uint64_t csize, uint64_t size, int method, mode_t mode)
+write_entry(const char *path, const uint8_t *data, uint64_t csize, uint64_t size, int method, mode_t mode, BOOL preview)
 {
-	if (method != 0 && method != 8) {
-		say("ipainstall: %s: compression method %d, which this does not unpack\n", path, method);
+	if ((method != 0 && method != 8) || (method == 0 && csize != size) ||
+	    (method == 8 && csize > UINT_MAX)) {
+		errno = EINVAL;
 		return -1;
 	}
 	if (S_ISLNK(mode)) {
 		char target[PATH_MAX];
 
-		if (method != 0 || size >= sizeof(target)) {
+		if (method != 0 || size >= sizeof(target) ||
+		    (preview && (size == 0 || data[0] == '/' || memchr(data, '\0', size) != NULL))) {
 			return -1;
 		}
 		memcpy(target, data, size);
@@ -167,7 +180,7 @@ write_entry(const char *path, const uint8_t *data, uint64_t csize, uint64_t size
 	 * want of reading it (Flutter Check, 2026-11-10). Executable stays executable.
 	 */
 	mode_t perm = (mode & 0111) ? 0755 : 0644;
-	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, perm);
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | (preview ? O_NOFOLLOW : 0), perm);
 
 	if (fd < 0) {
 		return -1;
@@ -181,9 +194,12 @@ write_entry(const char *path, const uint8_t *data, uint64_t csize, uint64_t size
 		static uint8_t out[1 << 20];
 		z_stream z = { .next_in = (Bytef *)data, .avail_in = (uInt)csize };
 		uint64_t total = 0;
-		int zr = Z_OK;
-
-		inflateInit2(&z, -MAX_WBITS);
+		int zr = inflateInit2(&z, -MAX_WBITS);
+		if (zr != Z_OK) {
+			close(fd);
+			errno = EINVAL;
+			return -1;
+		}
 		while (zr == Z_OK) {
 			z.next_out = out;
 			z.avail_out = sizeof(out);
@@ -193,7 +209,7 @@ write_entry(const char *path, const uint8_t *data, uint64_t csize, uint64_t size
 			}
 			size_t n = sizeof(out) - z.avail_out;
 
-			if (write(fd, out, n) != (ssize_t)n) {
+			if (n > size - total || write(fd, out, n) != (ssize_t)n) {
 				zr = Z_ERRNO;
 				break;
 			}
@@ -201,7 +217,9 @@ write_entry(const char *path, const uint8_t *data, uint64_t csize, uint64_t size
 		}
 		inflateEnd(&z);
 		if (zr != Z_STREAM_END || total != size) {
-			say("ipainstall: %s: inflate %d, %llu of %llu bytes\n", path, zr, total, size);
+			if (!preview) {
+				say("ipainstall: %s: inflate %d, %llu of %llu bytes\n", path, zr, total, size);
+			}
 			ret = -1;
 		}
 	}
@@ -212,12 +230,13 @@ write_entry(const char *path, const uint8_t *data, uint64_t csize, uint64_t size
 // Every entry of the zip file IPA (an IPA, or an application's state) that MAP gives a path for, written there (nil:
 // left out; names with ".." never get there); NO when one could not be
 static BOOL
-unzip_each(NSString *ipa, NSString *(^map)(NSArray<NSString *> *parts), unsigned *files_out, uint64_t *bytes_out)
+unzip_each(NSString *ipa, NSString *(^map)(NSArray<NSString *> *parts), unsigned *files_out, uint64_t *bytes_out, BOOL preview)
 {
 	int fd = open(ipa.fileSystemRepresentation, O_RDONLY);
 	struct stat st;
 
-	if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 22) {
+	if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 22 ||
+	    (preview && (uint64_t)st.st_size > (UINT64_C(2) << 30))) {
 		say("ipainstall: %s: %s\n", ipa.UTF8String, strerror(errno));
 		if (fd >= 0) {
 			close(fd);
@@ -250,18 +269,23 @@ unzip_each(NSString *ipa, NSString *(^map)(NSArray<NSString *> *parts), unsigned
 	if ((entries == 0xffff || cd == 0xffffffff) && eocd - zip >= 20 && le32(eocd - 20) == 0x07064b50) {
 		uint64_t at = le64(eocd - 20 + 8);
 
-		if (at + 56 <= len && le32(zip + at) == 0x06064b50) {
+		if (len >= 56 && at <= len - 56 && le32(zip + at) == 0x06064b50) {
 			entries = le64(zip + at + 32);
 			cd = le64(zip + at + 48);
 		}
+	}
+	if (cd > len) {
+		munmap((void *)zip, len);
+		return NO;
 	}
 	const uint8_t *p = zip + cd;
 	unsigned files = 0;
 	uint64_t bytes = 0;
 	BOOL failed = NO;
+	NSMutableSet<NSString *> *destinations = preview ? [NSMutableSet set] : nil;
 
 	for (uint64_t i = 0; i < entries; i++) {
-		if (p + 46 > zip + len || le32(p) != 0x02014b50) {
+		if (zip + len - p < 46 || le32(p) != 0x02014b50) {
 			say("ipainstall: %s: central directory entry %llu is damaged\n", ipa.UTF8String, i);
 			failed = YES;
 			break;
@@ -270,12 +294,33 @@ unzip_each(NSString *ipa, NSString *(^map)(NSArray<NSString *> *parts), unsigned
 		uint64_t csize = le32(p + 20), size = le32(p + 24), local = le32(p + 42);
 		unsigned name_len = le16(p + 28), extra_len = le16(p + 30), comment_len = le16(p + 32);
 		mode_t mode = made_by == 3 ? le32(p + 38) >> 16 : 0;
-		NSString *name = [[NSString alloc] initWithBytes:p + 46 length:name_len encoding:NSUTF8StringEncoding];
+		size_t record = 46u + name_len + extra_len + comment_len;
 
-		// (the zip64 extra field: the sizes and the offset that did not fit, in this order)
-		for (const uint8_t *x = p + 46 + name_len; x + 4 <= p + 46 + name_len + extra_len; x += 4 + le16(x + 2)) {
+		if (record > (size_t)(zip + len - p)) {
+			failed = YES;
+			break;
+		}
+		NSString *name = memchr(p + 46, 0, name_len) == NULL ?
+		    [[NSString alloc] initWithBytes:p + 46 length:name_len encoding:NSUTF8StringEncoding] : nil;
+
+		// ZIP64 stores the sizes and local header offset that did not fit, in that order.
+		const uint8_t *extra_end = p + 46 + name_len + extra_len;
+
+		for (const uint8_t *x = p + 46 + name_len; extra_end - x >= 4;) {
+			size_t field_size = le16(x + 2);
+
+			if (field_size > (size_t)(extra_end - x - 4)) {
+				failed = YES;
+				break;
+			}
 			if (le16(x) == 1) {
 				const uint8_t *v = x + 4;
+				size_t need = 8u * ((size == UINT32_MAX) + (csize == UINT32_MAX) + (local == UINT32_MAX));
+
+				if (field_size < need) {
+					failed = YES;
+					break;
+				}
 
 				if (size == 0xffffffff) {
 					size = le64(v), v += 8;
@@ -286,12 +331,18 @@ unzip_each(NSString *ipa, NSString *(^map)(NSArray<NSString *> *parts), unsigned
 				if (local == 0xffffffff) {
 					local = le64(v);
 				}
+				break;
 			}
+			x += 4 + field_size;
 		}
-		p += 46 + name_len + extra_len + comment_len;
+		if (failed) {
+			break;
+		}
+		p += record;
 		NSArray *parts = name.pathComponents;
 
-		if (name == nil || [parts containsObject:@".."]) {
+		if (name == nil || [parts containsObject:@".."] ||
+		    (preview && [parts containsObject:@"."])) {
 			continue;
 		}
 		NSString *out = map(parts);
@@ -300,19 +351,34 @@ unzip_each(NSString *ipa, NSString *(^map)(NSArray<NSString *> *parts), unsigned
 			continue;
 		}
 		if ([name hasSuffix:@"/"]) {
-			make_parents([out stringByAppendingString:@"/"].fileSystemRepresentation);
+			if (make_parents([out stringByAppendingString:@"/"].fileSystemRepresentation, preview) != 0 && preview) {
+				failed = YES;
+				break;
+			}
 			continue;
 		}
-		if (local + 30 > len || le32(zip + local) != 0x04034b50) {
-			say("ipainstall: %s: no local header\n", name.UTF8String);
+		if (preview) {
+			if ([destinations containsObject:out]) {
+				failed = YES;
+				break;
+			}
+			[destinations addObject:out];
+		}
+		if (len < 30 || local > len - 30 || le32(zip + local) != 0x04034b50) {
+			if (!preview) {
+				say("ipainstall: %s: no local header\n", name.UTF8String);
+			}
 			failed = YES;
 			break;
 		}
-		const uint8_t *data = zip + local + 30 + le16(zip + local + 26) + le16(zip + local + 28);
+		uint64_t offset = local + 30 + le16(zip + local + 26) + le16(zip + local + 28);
 
-		if (data + csize > zip + len || make_parents(out.fileSystemRepresentation) != 0 ||
-		    write_entry(out.fileSystemRepresentation, data, csize, size, method, mode) != 0) {
-			say("ipainstall: %s: not written (%s)\n", out.UTF8String, strerror(errno));
+		if (offset > len || csize > len - offset || (preview && (files >= 100000 ||
+		    size > (UINT64_C(2) << 30) - bytes)) || make_parents(out.fileSystemRepresentation, preview) != 0 ||
+		    write_entry(out.fileSystemRepresentation, zip + offset, csize, size, method, mode, preview) != 0) {
+			if (!preview) {
+				say("ipainstall: %s: not written (%s)\n", out.UTF8String, strerror(errno));
+			}
 			failed = YES;
 			break;
 		}
@@ -327,7 +393,7 @@ unzip_each(NSString *ipa, NSString *(^map)(NSArray<NSString *> *parts), unsigned
 
 // Payload/NAME.app of the IPA into DEST/NAME.app; the application's directory, or nil
 static NSString *
-unpack(NSString *ipa, NSString *dest)
+unpack_archive(NSString *ipa, NSString *dest, BOOL preview)
 {
 	__block NSString *app = nil;
 	unsigned files = 0;
@@ -341,7 +407,7 @@ unpack(NSString *ipa, NSString *dest)
 		}
 		return [dest stringByAppendingPathComponent:
 		    [NSString pathWithComponents:[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)]]];
-	}, &files, &bytes);
+	}, &files, &bytes, preview);
 
 	if (!ok) {
 		return nil;
@@ -464,33 +530,48 @@ our_bundle_dir(NSString *bundle_id)
 // an IPA from the network (https://, or http:// from the computer: this program's Info.plist lets it) into
 // /private/var/tmp, its path or nil
 static NSString *
-download(NSString *url_string)
+download_to(NSString *url_string, NSString *path, BOOL preview)
 {
 	NSURL *url = [NSURL URLWithString:url_string];
-	NSString *path = [@"/private/var/tmp" stringByAppendingPathComponent:
-	    [NSString stringWithFormat:@"ipainstall-%@.ipa", NSUUID.UUID.UUIDString]];
 	dispatch_semaphore_t done = dispatch_semaphore_create(0);
 	__block NSError *failure = nil;
 	__block long status = 0;
 	NSDate *start = NSDate.date;
 
 	if (url == nil) {
-		say("ipainstall: %s: not a URL\n", url_string.UTF8String);
+		say("ipainstall: invalid IPA URL\n");
 		return nil;
 	}
-	say("ipainstall: downloading %s\n", url_string.UTF8String);
-	[[NSURLSession.sharedSession downloadTaskWithURL:url
+	if (preview) {
+		say("ipainstall: downloading IPA for inspection\n");
+	} else {
+		say("ipainstall: downloading %s\n", url_string.UTF8String);
+	}
+	NSURLSession *session = preview ? [NSURLSession sessionWithConfiguration:
+	    NSURLSessionConfiguration.ephemeralSessionConfiguration] : NSURLSession.sharedSession;
+	[[session downloadTaskWithURL:url
 	    completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
 		status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
 		failure = error;
 		if (location != nil && status == 200) {
-			[NSFileManager.defaultManager moveItemAtPath:location.path toPath:path error:&failure];
+			NSDictionary *meta = [NSFileManager.defaultManager attributesOfItemAtPath:location.path error:&failure];
+
+			if (!preview || (meta != nil && meta.fileSize <= (UINT64_C(2) << 30))) {
+				[NSFileManager.defaultManager moveItemAtPath:location.path toPath:path error:&failure];
+			} else {
+				status = 0;
+			}
+		} else if (failure == nil && status == 200) {
+			status = 0;
 		}
 		dispatch_semaphore_signal(done);
 	}] resume];
 	dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+	if (preview) {
+		[session finishTasksAndInvalidate];
+	}
 	if (failure != nil || status != 200) {
-		say("ipainstall: download failed: HTTP %ld %s\n", status, failure.localizedDescription.UTF8String ?: "");
+		say("ipainstall: download failed: HTTP %ld %s\n", status, preview ? "" : (failure.localizedDescription.UTF8String ?: ""));
 		return nil;
 	}
 	unsigned long long size = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL].fileSize;
@@ -499,9 +580,19 @@ download(NSString *url_string)
 	return path;
 }
 
+static NSString *
+download(NSString *url_string, BOOL preview)
+{
+	NSString *path = [@"/private/var/tmp" stringByAppendingPathComponent:
+	    [NSString stringWithFormat:@"ipainstall-%@.ipa", NSUUID.UUID.UUIDString]];
+
+	return download_to(url_string, path, preview);
+}
+
 // ---------------------------------------------------------------- signing (src/adhoc_sign.c)
 
 static NSString *boot_arg(const char *name);
+static NSDictionary *inspect_app(NSString *app);
 
 /*
  * What an application expects to find in its signature when it brings no entitlements of its own (an unsigned
@@ -537,7 +628,7 @@ made_entitlements(NSString *bundle_id, NSString *main_id)
  * left as it is: the install goes on.
  */
 static void
-sign_bundle(NSString *app)
+sign_bundle(NSString *app, BOOL inspected)
 {
 	NSFileManager *fm = NSFileManager.defaultManager;
 	NSString *sign = boot_arg("ipa_sign");
@@ -552,7 +643,8 @@ sign_bundle(NSString *app)
 	 * ~4 s of hashing in the boot's busiest minute (5 IPAs, 11-21). Without the boot-arg it is signed again here, as
 	 * before (with the same entitlements: they are its own then).
 	 */
-	if ([sign isEqualToString:@"keep"] && [fm fileExistsAtPath:[app stringByAppendingPathComponent:@".hakios-adhoc"]]) {
+	if (!inspected && [sign isEqualToString:@"keep"] &&
+	    [fm fileExistsAtPath:[app stringByAppendingPathComponent:@".hakios-adhoc"]]) {
 		say("ipainstall: signed on the computer already (.hakios-adhoc; ipa_sign=keep)\n");
 		return;
 	}
@@ -620,14 +712,82 @@ sign_bundle(NSString *app)
 	    -start.timeIntervalSinceNow, how, failed ? [NSString stringWithFormat:@", %u not", failed].UTF8String : "");
 }
 
+/* Validate the exact extracted bundle used for inspection and for a confirmed install. */
 static BOOL
-install_ipa_once(NSString *ipa)
+preview_bundle_confined(NSString *app)
 {
+	char root[PATH_MAX], target[PATH_MAX];
+	struct stat meta;
+
+	if (lstat(app.fileSystemRepresentation, &meta) != 0 || !S_ISDIR(meta.st_mode) ||
+	    realpath(app.fileSystemRepresentation, root) == NULL) {
+		return NO;
+	}
+	size_t root_length = strlen(root);
 	NSFileManager *fm = NSFileManager.defaultManager;
 
+	for (NSString *rel in [fm enumeratorAtPath:app]) {
+		NSString *path = [app stringByAppendingPathComponent:rel];
+
+		if (lstat(path.fileSystemRepresentation, &meta) != 0) {
+			return NO;
+		}
+		if (S_ISLNK(meta.st_mode) && (realpath(path.fileSystemRepresentation, target) == NULL ||
+		    strncmp(root, target, root_length) != 0 || (target[root_length] != '/' && target[root_length] != '\0'))) {
+			return NO;
+		}
+		NSString *extension = rel.stringByDeletingLastPathComponent.pathExtension;
+
+		if ([rel isEqualToString:@"Info.plist"] || ([rel.lastPathComponent isEqualToString:@"Info.plist"] &&
+		    ([extension isEqualToString:@"app"] || [extension isEqualToString:@"appex"]))) {
+			NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:path];
+			id executable = plist[@"CFBundleExecutable"];
+
+			if (executable != nil && (![executable isKindOfClass:NSString.class] || [executable length] == 0 ||
+			    [executable rangeOfString:@"/"].location != NSNotFound || [executable isEqualToString:@"."] ||
+			    [executable isEqualToString:@".."])) {
+				return NO;
+			}
+			for (NSString *key in @[ @"CFBundleIdentifier", @"CFBundleShortVersionString",
+			    @"CFBundleDisplayName", @"CFBundleName" ]) {
+				if (plist[key] != nil && ![plist[key] isKindOfClass:NSString.class]) {
+					return NO;
+				}
+			}
+		}
+	}
+	return YES;
+}
+
+static BOOL
+ram_install_directory(NSString *path)
+{
+	struct statfs fs;
+	const char *name = path.fileSystemRepresentation;
+
+	if (statfs(name, &fs) == 0) {
+		return strcmp(fs.f_fstypename, "ramfs") == 0;
+	}
+	return errno == ENOENT && [path hasPrefix:@"/private/var/"] &&
+	    ram_install_directory(path.stringByDeletingLastPathComponent);
+}
+
+static BOOL
+install_ipa_once(NSString *ipa, NSDictionary *reviewed)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	BOOL inspect = reviewed != nil || ipa_inspect_enabled();
+
+	if (inspect && (!ram_install_directory(@BUNDLES) || !ram_install_directory(@DATA))) {
+		return NO;
+	}
+
 	if ([ipa hasPrefix:@"https://"] || [ipa hasPrefix:@"http://"]) {
-		NSString *file = download(ipa);
-		BOOL ok = file != nil && install_ipa_once(file);
+		if (reviewed != nil || (inspect && !ipa_ram_path("/private/var/tmp"))) {
+			return NO;
+		}
+		NSString *file = download(ipa, inspect);
+		BOOL ok = file != nil && install_ipa_once(file, nil);
 
 		if (file != nil) {
 			[fm removeItemAtPath:file error:NULL];
@@ -637,9 +797,16 @@ install_ipa_once(NSString *ipa)
 	NSString *dir = [@BUNDLES stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
 
 	[fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
-	NSString *app = unpack(ipa, dir);
+	NSString *app = unpack_archive(ipa, dir, inspect);
 
-	if (app == nil) {
+	if (app == nil || (inspect && !preview_bundle_confined(app))) {
+		[fm removeItemAtPath:dir error:NULL];
+		return NO;
+	}
+	NSDictionary *report = reviewed ?: (inspect ? inspect_app(app) : nil);
+
+	if (inspect && (report == nil || (reviewed == nil && [report[@"Refuse"] count] != 0))) {
+		say("ipainstall: archive rejected by compatibility inspection\n");
 		[fm removeItemAtPath:dir error:NULL];
 		return NO;
 	}
@@ -647,12 +814,16 @@ install_ipa_once(NSString *ipa)
 	    [app stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleIdentifier"];
 	NSString *old = bundle_id ? our_bundle_dir(bundle_id) : nil;
 
-	sign_bundle(app);
+	if (report == nil || [report[@"NeedsSigning"] boolValue] || [boot_arg("ipa_sign") isEqualToString:@"all"]) {
+		sign_bundle(app, inspect);
+	} else {
+		say("ipainstall: bundle signature page hashes match; signatures kept\n");
+	}
 	if (!register_app(app)) {
 		[fm removeItemAtPath:dir error:NULL];
 		return NO;
 	}
-	if (old != nil && ![old isEqualToString:dir]) {
+	if (old != nil && ![old isEqualToString:dir] && (!inspect || ipa_ram_path(old.fileSystemRepresentation))) {
 		[fm removeItemAtPath:old error:NULL];
 		say("ipainstall: the earlier copy removed\n");
 	}
@@ -665,18 +836,24 @@ install_ipa_once(NSString *ipa)
  * started), then installed at the next three boots. A file that is not an IPA at all fails twice, said twice.
  */
 static BOOL
-install_ipa(NSString *ipa)
+install_ipa_checked(NSString *ipa, NSDictionary *reviewed)
 {
-	if (install_ipa_once(ipa)) {
+	if (install_ipa_once(ipa, reviewed)) {
 		return YES;
 	}
 	say("ipainstall: %s did not install: once more in 5 s\n", ipa.lastPathComponent.UTF8String);
 	sleep(5);
-	if (install_ipa_once(ipa)) {
+	if (install_ipa_once(ipa, reviewed)) {
 		say("ipainstall: %s installed at the second try\n", ipa.lastPathComponent.UTF8String);
 		return YES;
 	}
 	return NO;
+}
+
+static BOOL
+install_ipa(NSString *ipa)
+{
+	return install_ipa_checked(ipa, nil);
 }
 
 static BOOL
@@ -902,7 +1079,7 @@ restore_state(NSString *bundle_id, NSString *zip)
 		}
 		return [root stringByAppendingPathComponent:
 		    [NSString pathWithComponents:[parts subarrayWithRange:NSMakeRange(skip, parts.count - skip)]]];
-	}, &files, &bytes);
+	}, &files, &bytes, NO);
 
 	// (what a data container always has, the saved state or not: tmp/ is the application's TMPDIR)
 	for (NSString *sub in @[ @"Documents", @"Library", @"Library/Caches", @"Library/Preferences", @"tmp" ]) {
@@ -1367,25 +1544,334 @@ listen_for_computer(__unused void *arg)
 	return NULL;
 }
 
-// SPOOL/queue/ID.plist {Action: install|uninstall, Source: path or URL, BundleID} from the application, served
-// one at a time; the answer in SPOOL/results/ID.plist {Done, OK, Log} as it goes, and the list of what is
-// installed in SPOOL/installed.plist after each
+// Read-only metadata for the preview. Page hashes establish file integrity only.
+extern bool _dyld_shared_cache_contains_path(const char *path) __attribute__((weak_import));
+
+static NSString *
+text_value(id value)
+{
+	return [value isKindOfClass:NSString.class] ? value : nil;
+}
+
+static BOOL
+library_here(NSString *library, NSSet<NSString *> *bundle_paths)
+{
+	for (NSString *prefix in @[ @"@rpath/", @"@executable_path/", @"@loader_path/" ]) {
+		if (![library hasPrefix:prefix]) {
+			continue;
+		}
+		NSString *tail = [library substringFromIndex:prefix.length];
+		NSString *suffix = [@"/" stringByAppendingString:tail];
+
+		for (NSString *path in bundle_paths) {
+			if ([path isEqualToString:tail] || [path hasSuffix:suffix]) {
+				return YES;
+			}
+		}
+		return NO;
+	}
+	if (![library hasPrefix:@"/"]) {
+		return NO;
+	}
+	if (_dyld_shared_cache_contains_path != NULL && _dyld_shared_cache_contains_path(library.fileSystemRepresentation)) {
+		return YES;
+	}
+	return access(library.fileSystemRepresentation, F_OK) == 0;
+}
+
+static NSDictionary *
+inspect_app(NSString *app)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
+	NSString *exe = text_value(info[@"CFBundleExecutable"]);
+	NSString *identifier = text_value(info[@"CFBundleIdentifier"]);
+
+	if (exe.length == 0 || identifier.length == 0 || ![exe isEqualToString:exe.lastPathComponent] ||
+	    [exe isEqualToString:@"."] || [exe isEqualToString:@".."]) {
+		return nil;
+	}
+	NSArray<NSString *> *files = [[fm enumeratorAtPath:app] allObjects];
+	NSSet *bundle_paths = [NSSet setWithArray:files];
+	NSMutableArray *warnings = [NSMutableArray array], *incompatible = [NSMutableArray array];
+	NSMutableArray *dependencies = [NSMutableArray array], *missing = [NSMutableArray array];
+	NSMutableSet *libraries_seen = [NSMutableSet set];
+	struct adhoc_report *r = malloc(sizeof(*r));
+	unsigned binaries = 0, unsigned_n = 0, mismatched = 0, unchecked = 0, matched = 0, encrypted = 0;
+	NSString *archs = @"", *minos = @"";
+	int runs = 0;
+	char *xml = NULL;
+	size_t xml_len = 0;
+
+	if (r == NULL) {
+		return nil;
+	}
+	for (NSString *rel in files) {
+		NSString *path = [app stringByAppendingPathComponent:rel];
+		NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
+		BOOL is_main = [rel isEqualToString:exe];
+
+		if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular] || !adhoc_is_macho(path.fileSystemRepresentation)) {
+			continue;
+		}
+		binaries++;
+		if (adhoc_inspect(path.fileSystemRepresentation, r, is_main ? &xml : NULL, is_main ? &xml_len : NULL) != 0) {
+			if (!is_main) {
+				[warnings addObject:[NSString stringWithFormat:@"%@ has unreadable Mach-O metadata.", rel]];
+			}
+			unchecked++;
+			continue;
+		}
+		if (is_main) {
+			archs = @(r->archs);
+			minos = @(r->minos);
+			runs = r->runs;
+		}
+		if (r->runs == 0) {
+			unchecked++;
+			if (!is_main) {
+				[warnings addObject:[NSString stringWithFormat:@"%@ has no arm64 code (%s).", rel, r->archs]];
+			}
+			continue;
+		}
+		encrypted += r->encrypted != 0;
+		switch (r->signature) {
+		case 0: unsigned_n++; break;
+		case 1: matched++; break;
+		case 2: mismatched++; break;
+		default: unchecked++; break;
+		}
+		for (int i = 0; i < r->nlibs; i++) {
+			NSString *lib = [NSString stringWithUTF8String:r->libs[i]];
+			NSString *entry = lib != nil ? [NSString stringWithFormat:@"%@ (%s%@)", lib, r->libs_version[i],
+			    r->libs_weak[i] ? @", weak" : @""] : nil;
+
+			if (entry == nil || [libraries_seen containsObject:entry]) {
+				continue;
+			}
+			[libraries_seen addObject:entry];
+			[dependencies addObject:entry];
+			if (!library_here(lib, bundle_paths)) {
+				[missing addObject:entry];
+				if (!r->libs_weak[i]) {
+					[warnings addObject:[NSString stringWithFormat:@"Library unavailable or unresolved: %@", lib]];
+				}
+			}
+		}
+	}
+	free(r);
+	if (runs == 0) {
+		[incompatible addObject:archs.length ? [NSString stringWithFormat:@"The main executable has no arm64 code (%@).", archs]
+		    : @"The main executable is missing or unreadable."];
+	} else if (runs == 2) {
+		[warnings addObject:@"The main executable is arm64e only and may require pointer authentication."];
+	}
+	if (encrypted != 0) {
+		[incompatible addObject:[NSString stringWithFormat:@"%u binaries contain encrypted code.", encrypted]];
+	}
+	NSString *minimum = text_value(info[@"MinimumOSVersion"]) ?: @"";
+	if ([minos compare:minimum options:NSNumericSearch] == NSOrderedDescending) {
+		minimum = minos;
+	}
+	NSOperatingSystemVersion version = NSProcessInfo.processInfo.operatingSystemVersion;
+	NSString *system = [NSString stringWithFormat:@"%ld.%ld.%ld", (long)version.majorVersion,
+	    (long)version.minorVersion, (long)version.patchVersion];
+
+	if (minimum.length && [minimum compare:system options:NSNumericSearch] == NSOrderedDescending) {
+		[warnings addObject:[NSString stringWithFormat:@"Requires iOS %@. This device runs %@.", minimum, system]];
+	}
+	NSArray *entitlements = @[];
+
+	if (xml != NULL) {
+		id plist = [NSPropertyListSerialization propertyListWithData:[NSData dataWithBytesNoCopy:xml length:xml_len
+		    freeWhenDone:YES] options:0 format:NULL error:NULL];
+
+		if ([plist isKindOfClass:NSDictionary.class]) {
+			entitlements = [[plist allKeys] sortedArrayUsingSelector:@selector(compare:)];
+		}
+	}
+	LSApplicationProxy *current = [LSApplicationProxy applicationProxyForIdentifier:identifier];
+	BOOL needs_signing = matched == 0 || matched != binaries;
+	NSString *sign = boot_arg("ipa_sign");
+	NSString *signing_action = [sign isEqualToString:@"0"] ? @"Signing disabled" :
+	    (needs_signing || [sign isEqualToString:@"all"] ? @"Sign the bundle ad hoc" : @"Keep existing signatures");
+
+	return @{
+		@"Name": text_value(info[@"CFBundleDisplayName"]) ?: text_value(info[@"CFBundleName"]) ?: exe,
+		@"BundleID": identifier,
+		@"Version": text_value(info[@"CFBundleShortVersionString"]) ?: text_value(info[@"CFBundleVersion"]) ?: @"?",
+		@"MinimumOS": minimum.length ? minimum : @"?",
+		@"Archs": archs.length ? archs : @"?",
+		@"Binaries": @(binaries),
+		@"Signing": [NSString stringWithFormat:@"%u matching, %u changed, %u unsigned, %u unverified",
+		    matched, mismatched, unsigned_n, unchecked],
+		@"SigningAction": signing_action,
+		@"NeedsSigning": @(needs_signing),
+		@"Entitlements": entitlements,
+		@"Libraries": [dependencies sortedArrayUsingSelector:@selector(compare:)],
+		@"MissingLibraries": [missing sortedArrayUsingSelector:@selector(compare:)],
+		@"Refuse": incompatible,
+		@"Warnings": warnings,
+		@"Installed": current.shortVersionString ?: @"",
+	};
+}
+
+// A preview owns one private RAM directory, even when the archive came from a URL.
+static NSMutableDictionary<NSString *, NSDictionary *> *previews;
+
+static BOOL
+snapshot_ipa(NSString *source, NSString *archive)
+{
+	struct stat meta;
+	struct statfs fs;
+	const char *path = source.fileSystemRepresentation;
+	char resolved[PATH_MAX];
+	static const char mobile_home[] = "/private/var/mobile/";
+
+	if (path == NULL || realpath(path, resolved) == NULL ||
+	    strncmp(resolved, mobile_home, sizeof(mobile_home) - 1) != 0 ||
+	    lstat(resolved, &meta) != 0 || !S_ISREG(meta.st_mode) || meta.st_uid != MOBILE) {
+		return NO;
+	}
+	int in = open(resolved, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+
+	if (in < 0) {
+		return NO;
+	}
+	if (fstat(in, &meta) != 0 || !S_ISREG(meta.st_mode) || meta.st_uid != MOBILE ||
+	    meta.st_size <= 0 || (uint64_t)meta.st_size > (UINT64_C(2) << 30) ||
+	    fstatfs(in, &fs) != 0 || strcmp(fs.f_fstypename, "ramfs") != 0) {
+		close(in);
+		return NO;
+	}
+	int out = open(archive.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	BOOL ok = out >= 0;
+	unsigned char buffer[65536];
+	off_t left = meta.st_size;
+
+	while (ok && left > 0) {
+		size_t count = left < (off_t)sizeof(buffer) ? (size_t)left : sizeof(buffer);
+		ssize_t got = read(in, buffer, count);
+
+		if (got <= 0) {
+			ok = NO;
+			break;
+		}
+		for (ssize_t at = 0; at < got;) {
+			ssize_t wrote = write(out, buffer + at, (size_t)(got - at));
+
+			if (wrote <= 0) {
+				ok = NO;
+				break;
+			}
+			at += wrote;
+		}
+		left -= got;
+	}
+	if (out >= 0) {
+		ok = close(out) == 0 && ok;
+	}
+	close(in);
+	return ok;
+}
+
+static void
+expire_previews(void)
+{
+	for (NSString *token in previews.allKeys) {
+		NSDictionary *entry = previews[token];
+
+		if (-[entry[@"Created"] timeIntervalSinceNow] > 900.0) {
+			[NSFileManager.defaultManager removeItemAtPath:entry[@"Directory"] error:NULL];
+			[previews removeObjectForKey:token];
+		}
+	}
+}
+
+static NSDictionary *
+inspect_ipa(NSString *source)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	char dirname[] = "/private/var/tmp/hakios-inspect.XXXXXX";
+
+	if (!ipa_inspect_enabled() || previews.count >= 4 || !ipa_ram_path("/private/var/tmp") ||
+	    mkdtemp(dirname) == NULL) {
+		return nil;
+	}
+	NSString *dir = @(dirname);
+	NSString *archive = [dir stringByAppendingPathComponent:@"archive.ipa"];
+	NSString *extracted = [dir stringByAppendingPathComponent:@"preview"];
+	BOOL url = [source hasPrefix:@"https://"] || [source hasPrefix:@"http://"];
+	BOOL copied = url ? download_to(source, archive, YES) != nil : snapshot_ipa(source, archive);
+	NSMutableDictionary *report = nil;
+
+	if (copied) {
+		NSString *app = unpack_archive(archive, extracted, YES);
+
+		report = app != nil && preview_bundle_confined(app) ? [inspect_app(app) mutableCopy] : nil;
+		[fm removeItemAtPath:extracted error:NULL];
+	}
+	if (report == nil) {
+		[fm removeItemAtPath:dir error:NULL];
+		return nil;
+	}
+	NSString *token = NSUUID.UUID.UUIDString;
+
+	previews[token] = @{ @"Directory": dir, @"Archive": archive, @"Created": NSDate.date, @"Report": [report copy] };
+	report[@"Preview"] = token;
+	return report;
+}
+
+static BOOL
+finish_preview(NSString *token, BOOL install, BOOL force)
+{
+	NSDictionary *entry = token != nil ? previews[token] : nil;
+	BOOL ok = NO;
+
+	if (entry == nil) {
+		return NO;
+	}
+	[previews removeObjectForKey:token];
+	@try {
+		NSDictionary *report = entry[@"Report"];
+
+		if (!install) {
+			ok = YES;
+		} else if (ipa_inspect_enabled() && (force || [report[@"Refuse"] count] == 0)) {
+			ok = install_ipa_checked(entry[@"Archive"], report);
+		}
+	} @finally {
+		[NSFileManager.defaultManager removeItemAtPath:entry[@"Directory"] error:NULL];
+	}
+	return ok;
+}
+
+// The application posts one request at a time. Inspection adds Report to its result.
+// Preview confirmations refer to a service-owned snapshot. An acknowledgement removes the consumed result.
 static void
 serve(NSString *spool)
 {
 	NSFileManager *fm = NSFileManager.defaultManager;
+	BOOL inspect = ipa_inspect_enabled();
+
+	if (inspect) {
+		spool = @IPA_INSPECTION_SPOOL;
+	}
 	NSString *queue = [spool stringByAppendingPathComponent:@"queue"];
 	NSString *results = [spool stringByAppendingPathComponent:@"results"];
 	NSString *list = [spool stringByAppendingPathComponent:@"installed.plist"];
 
 	[fm createDirectoryAtPath:queue withIntermediateDirectories:YES attributes:nil error:NULL];
 	[fm createDirectoryAtPath:results withIntermediateDirectories:YES attributes:nil error:NULL];
-	chown(spool.fileSystemRepresentation, MOBILE, MOBILE);
+	if (!inspect) {
+		chown(spool.fileSystemRepresentation, MOBILE, MOBILE);
+	}
 	chown(queue.fileSystemRepresentation, MOBILE, MOBILE);
 	chmod(spool.fileSystemRepresentation, 0755);
 	chmod(queue.fileSystemRepresentation, 0755);
 	chmod(results.fileSystemRepresentation, 0755);
 	installed_list = list;
+	previews = [NSMutableDictionary dictionary];
 	write_plist(installed(), list);
 
 	int kq = kqueue(), fd = open(queue.fileSystemRepresentation, O_EVTONLY);
@@ -1396,6 +1882,7 @@ serve(NSString *spool)
 	say("ipainstall: serving %s (uid %d)\n", queue.UTF8String, getuid());
 	for (;;) {
 		@autoreleasepool {
+			expire_previews();
 			NSArray *names = [[fm contentsOfDirectoryAtPath:queue error:NULL]
 			    sortedArrayUsingSelector:@selector(compare:)];
 
@@ -1406,11 +1893,28 @@ serve(NSString *spool)
 				NSString *path = [queue stringByAppendingPathComponent:name];
 				NSDictionary *req = [NSDictionary dictionaryWithContentsOfFile:path];
 				NSString *result = [results stringByAppendingPathComponent:name];
-				NSString *action = req[@"Action"];
+				NSString *action = text_value(req[@"Action"]);
+				NSString *source = text_value(req[@"Source"]);
+				NSString *token = text_value(req[@"Preview"]);
 				BOOL ok = NO;
 
 				[fm removeItemAtPath:path error:NULL];
+				if (inspect && [action isEqualToString:@"ack"]) {
+					NSString *id_string = text_value(req[@"Result"]);
+					NSUUID *identifier = id_string != nil ? [[NSUUID alloc] initWithUUIDString:id_string] : nil;
+
+					if (identifier != nil) {
+						[fm removeItemAtPath:[results stringByAppendingPathComponent:
+						    [identifier.UUIDString stringByAppendingPathExtension:@"plist"]] error:NULL];
+					}
+					continue;
+				}
 				pthread_mutex_lock(&work_lock);
+				if (inspect && [action isEqualToString:@"discard"]) {
+					finish_preview(token, NO, NO);
+					pthread_mutex_unlock(&work_lock);
+					continue;
+				}
 				request_log = [NSMutableString string];
 				__block NSDate *last = NSDate.distantPast;
 				request_progress = ^{
@@ -1419,8 +1923,25 @@ serve(NSString *spool)
 						last = NSDate.date;
 					}
 				};
-				if ([action isEqualToString:@"install"] && [req[@"Source"] length] > 0) {
-					ok = install_ipa(req[@"Source"]);
+				NSDictionary *report = nil;
+
+				if (inspect && [action isEqualToString:@"inspect"] && source.length > 0) {
+					report = inspect_ipa(source);
+					ok = report != nil;
+					say("ipainstall: %s\n", ok ? "inspection report ready" : "could not inspect archive");
+				} else if (token != nil && [action isEqualToString:@"install"]) {
+					id force = req[@"Force"];
+
+					ok = finish_preview(token, YES, [force isKindOfClass:NSNumber.class] && [force boolValue]);
+					if (!ok) {
+						say("ipainstall: preview could not be installed\n");
+					}
+				} else if ([action isEqualToString:@"install"] && source.length > 0) {
+					if (inspect) {
+						say("ipainstall: inspect the archive before confirming installation\n");
+					} else {
+						ok = install_ipa(source);
+					}
 				} else if ([action isEqualToString:@"uninstall"] && [req[@"BundleID"] length] > 0) {
 					ok = uninstall(req[@"BundleID"]);
 				} else if (![action isEqualToString:@"list"]) {
@@ -1429,15 +1950,24 @@ serve(NSString *spool)
 					ok = YES;
 				}
 				request_progress = nil;
-				write_plist(installed(), list);
-				write_plist(@{ @"Done": @YES, @"OK": @(ok), @"Log": request_log }, result);
+				if (![action isEqualToString:@"inspect"]) {
+					write_plist(installed(), list);
+				}
+				NSMutableDictionary *answer = [@{ @"Done": @YES, @"OK": @(ok), @"Log": request_log } mutableCopy];
+
+				if (report != nil) {
+					answer[@"Report"] = report;
+				}
+				write_plist(answer, result);
 				request_log = nil;
 				pthread_mutex_unlock(&work_lock);
 			}
 		}
 		struct kevent event;
 
-		kevent(kq, NULL, 0, &event, 1, NULL);
+		struct timespec timeout = { .tv_sec = 60 };
+
+		kevent(kq, NULL, 0, &event, 1, previews.count != 0 ? &timeout : NULL);
 	}
 }
 

@@ -30,6 +30,9 @@
  *   bl_dim_ms=0..60000  Set the downward fade limit in milliseconds (zero uses the requested duration).
  *   bl_panel_dim=1  Enable the panel's own dimming in the brightness worker after a wake settles.
  *
+ * Auto-refresh suspension adapted from printlndarling/hakios-thyme a423d78.
+ *
+ *   panel_pause=1: Pause DPU tear check, auto-refresh and DSI during fb_sleep (default 0).
  *   panel_hz=0|60|90|120: Keep UEFI timing at 0, or request a low-power timing switch.
  *   panel_te120=40..66: the tear count at 120 Hz (default 64; 56 = Xiaomi's 7 ms transfer).
  *   mdp_clk=400|300|0  MDP MHz at panel_hz=120 (default 400 after an MMCX vote, 0 keeps the inherited setting).
@@ -163,6 +166,9 @@ wr(vm_offset_t address, uint32_t value)
 static vm_offset_t dsi, intf, dispcc;
 static uint32_t hs;                                             /* boot-arg panel_hs=1: the packet in high speed */
 static bool usable;
+static uint32_t panel_pause;
+static bool panel_paused;
+static uint32_t saved_autorefresh, saved_tear, saved_dsi_ctrl;
 static uint32_t level;
 static uint32_t start_level = 700;      /* boot-arg panel_level: what the panel is set to once the system is up */
 static int brightness = -1;
@@ -333,6 +339,15 @@ burst_ended(boolean_t *interrupts)
 	uint64_t until, now;
 	bool running = false;
 
+	/* Wake commands run with the host on and the DPU stream still paused. */
+	if (panel_paused) {
+		*interrupts = ml_set_interrupts_enabled(FALSE);
+		if ((rd(dsi + DSI_STATUS) & STATUS_BUSY) == 0) {
+			return true;
+		}
+		(void)ml_set_interrupts_enabled(*interrupts);
+		return false;
+	}
 	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &until);
 	until += mach_absolute_time();
 	/* a burst under way, with interrupts on */
@@ -1078,6 +1093,39 @@ brightness_worker(__unused thread_call_param_t a, __unused thread_call_param_t b
 	}
 }
 
+static void
+pause_scanout_locked(void)
+{
+	saved_autorefresh = rd(intf + TEAR_AUTOREFRESH_CONFIG);
+	saved_tear = rd(intf + TEAR_CHECK_EN);
+	saved_dsi_ctrl = rd(dsi + DSI_CTRL);
+	wr(intf + TEAR_AUTOREFRESH_CONFIG, 0);
+	__builtin_arm_dsb(15);
+	/* Allow the in-flight command transfer to finish at any supported rate. */
+	delay_for_interval(20, NSEC_PER_MSEC);
+	wr(intf + TEAR_CHECK_EN, 0);
+	__builtin_arm_dsb(15);
+	wr(dsi + DSI_CTRL, saved_dsi_ctrl & ~1u);
+	__builtin_arm_dsb(15);
+	panel_paused = true;
+	say("munch-panel: scan-out paused dsi=%#x tear=%#x auto=%#x\n", rd(dsi + DSI_CTRL),
+	    rd(intf + TEAR_CHECK_EN), rd(intf + TEAR_AUTOREFRESH_CONFIG));
+}
+
+static void
+restore_scanout_locked(void)
+{
+	if (!panel_paused) {
+		return;
+	}
+	wr(intf + TEAR_CHECK_EN, saved_tear);
+	wr(intf + TEAR_AUTOREFRESH_CONFIG, saved_autorefresh);
+	__builtin_arm_dsb(15);
+	panel_paused = false;
+	say("munch-panel: scan-out restored dsi=%#x tear=%#x auto=%#x\n", rd(dsi + DSI_CTRL),
+	    rd(intf + TEAR_CHECK_EN), rd(intf + TEAR_AUTOREFRESH_CONFIG));
+}
+
 /* Display off and sleep in follow the L11R delays. Keep a blanked state if only the first write completes. */
 static int
 sleep_locked(void)
@@ -1102,6 +1150,9 @@ sleep_locked(void)
 	if (error == 0) {
 		power_state = PANEL_ASLEEP;
 		delay_for_interval(120, NSEC_PER_MSEC);
+		if (panel_pause == 1) {
+			pause_scanout_locked();
+		}
 	}
 	return error;
 }
@@ -1110,6 +1161,12 @@ static int
 wake_locked(bool inherited)
 {
 	int error;
+
+	if (panel_paused) {
+		wr(dsi + DSI_CTRL, saved_dsi_ctrl);
+		__builtin_arm_dsb(15);
+		delay_for_interval(2, NSEC_PER_MSEC);
+	}
 
 	if (power_state == PANEL_ASLEEP) {
 		error = send_short_locked(0x11);
@@ -1138,6 +1195,7 @@ wake_locked(bool inherited)
 	}
 	error = send_short_locked(0x29);
 	if (error == 0) {
+		restore_scanout_locked();
 		power_state = PANEL_AWAKE;
 		if (brightness_ramp) {
 			clock_interval_to_deadline(120, NSEC_PER_MSEC, &panel_dim_ready_at);
@@ -1170,6 +1228,9 @@ panel_power(bool on, bool *awake)
 			error = EIO;
 		} else {
 			error = wake_locked(false);
+			if (error != 0) {
+				restore_scanout_locked();
+			}
 		}
 	} else if (!on && power_state != PANEL_ASLEEP) {
 		error = sleep_locked();
@@ -1279,6 +1340,7 @@ panel_init(void)
 	if (!hakios_soc_is("sm8250")) {
 		return;
 	}
+	PE_parse_boot_argn("panel_pause", &panel_pause, sizeof(panel_pause));
 	PE_parse_boot_argn("panel_hz", &panel_hz, sizeof(panel_hz));
 	PE_parse_boot_argn("panel_dcs", &panel_dcs, sizeof(panel_dcs));
 	PE_parse_boot_argn("panel", &level, sizeof(level));

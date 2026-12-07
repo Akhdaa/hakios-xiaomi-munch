@@ -1,9 +1,9 @@
 /*
- * AssistiveTouch Home fallback from xiongnemo/hakios-alioth (25b5cd1).
+ * AssistiveTouch Home fallback from xiongnemo/hakios-alioth (25b5cd1, b0b440c).
  * AXPISystemActionHelper normally emits Home events through its IOHIDUserDevice.
  * When that device is unavailable, use the same event path as rwtouch button home.
  *
- * at_home=1  Route AssistiveTouch Home to /dev/hakios-touch (default 0).
+ * at_home=1  Route AssistiveTouch Home to /dev/hakios-touch (default 1; 0 disables the fallback).
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -22,15 +22,15 @@ static dispatch_imp original_dispatch;
 static Ivar device_ivar;
 
 static bool
-boot_arg(const char *name)
+boot_arg_on(const char *name, bool otherwise)
 {
-	char args[1024] = "";
+	char args[1100] = "";
 	size_t size = sizeof(args) - 1;
 	size_t length = strlen(name);
-	bool enabled = false;
+	bool enabled = otherwise;
 
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
-		return false;
+		return otherwise;
 	}
 	for (const char *p = args; *(p += strspn(p, " \t")) != '\0';) {
 		size_t word = strcspn(p, " \t");
@@ -105,7 +105,7 @@ __attribute__((constructor))
 static void
 at_init(void)
 {
-	if (!boot_arg("at_home")) {
+	if (!boot_arg_on("at_home", true)) {
 		return;
 	}
 	if (!install()) {

@@ -53,6 +53,8 @@ wifi     iokit/Kernel/hakios.wlan.cpp
 modem    bsd/dev/hakios.mpss.c
 modem    bsd/dev/hakios.cell.c
 modem    bsd/dev/hakios.qmi.c
+modem    bsd/dev/hakios.uim_status.h
+modem    bsd/dev/hakios.wds_binding.h
 modem    bsd/dev/hakios.nas.c
 modem    bsd/dev/hakios.ipa.c
 
@@ -61,6 +63,7 @@ net      bsd/dev/hakios.virtio_net.c
 
 core     bsd/dev/hakios.version.c
 core     bsd/dev/hakios.platform.c
+core     bsd/dev/hakios.ipcc.c
 core     bsd/dev/hakios.stubs.c
 core     iokit/Kernel/hakios.stubs.cpp
 core    bsd/dev/hakios.socinfo.c
@@ -70,7 +73,29 @@ power   bsd/dev/hakios.battguard.c
 bluetooth bsd/dev/hakios.bt.c
 
 usb      bsd/dev/hakios.usb.c
+usb      bsd/dev/hakios.otg.c
 usb      bsd/dev/hakios.dwc3.c
 usb      bsd/dev/hakios.dwc3.h
 usb      bsd/dev/hakios.dwc3regs.h
 usb      iokit/Kernel/hakios.usbmux.cpp
+usb      bsd/dev/hakios.lp.generic_hub.c
+usb      bsd/dev/hakios.lp.generic_hub.h
+usb      bsd/dev/hakios.lp.h
+usb      bsd/dev/hakios.lp.names.h
+usb      bsd/dev/hakios.lp.usb.c
+usb      bsd/dev/hakios.lp.usb.h
+usb      bsd/dev/hakios.lp.usbhub.c
+usb      bsd/dev/hakios.lp.xhci.c
+usb      bsd/dev/hakios.lp.xhci_commands.c
+usb      bsd/dev/hakios.lp.xhci_devconf.c
+usb      bsd/dev/hakios.lp.xhci_events.c
+usb      bsd/dev/hakios.lp.xhci_private.h
+usb      bsd/dev/hakios.lp.xhci_rh.c
+usb      bsd/dev/hakios.usbhid.c
+usb      bsd/dev/hakios.usbhost.c
+usb      bsd/dev/hakios.usbmsc.c
+usb      bsd/dev/hakios.usbmsc.h
+storage  bsd/dev/hakios.fs.c
+storage  bsd/dev/hakios.exfat.c
+storage  bsd/dev/hakios.exfat.h
+storage  bsd/dev/hakios.exfat_core.c

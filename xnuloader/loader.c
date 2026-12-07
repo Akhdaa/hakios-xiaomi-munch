@@ -1,6 +1,12 @@
+/* Software keybag DT and entropy from JopangJovan/hackios-xnu-kernel-umi 0afc2bf and 2efb96f. */
+/* Mav17 baseband device-tree properties from printlndarling/hakios-thyme f5561db. */
+/* Protected RAM handoff adapted from printlndarling/hakios-thyme dc1cc4e and f9f560b. */
+/* Capture slot handoff adapted from xiongnemo/hakios-alioth b7f7206. */
 /*
+ * USB host DMA handoff adapted from xiongnemo/hakios-alioth d7a86ed, 4d09acb and ff55025.
  * XNU loader: a UEFI application that plays the role of iBoot for an
  * open-source arm64 XNU kernel on non-Apple hardware.
+ * Boot log privacy for the Settings packaging port from xiongnemo/hakios-alioth c0bdf94.
  *
  *   - finds the "XNUP" payload in RAM (placed there by the boot shim on the
  *     phone, by `-device loader` under QEMU) and the Mach-O kernel inside it
@@ -8,9 +14,12 @@
  *   - copies the Mach-O segments there, builds an Apple-format device tree
  *     and a boot_args structure behind the kernel
  *   - exits boot services, turns the MMU off and jumps to the kernel entry
+ *
+ * Windows AMDS profile adapted from printlndarling/hakios-thyme 464ea40.
  */
 #include "efi.h"
 #include "filemap.h"
+#include "passcode_rng.h"
 #include "identity.h"         /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py) */
 
 /* ------------------------------------------------------------------------ */
@@ -515,9 +524,13 @@ dt_prop_padded(struct dt_writer *w, const char *name, const char *value, uint32_
 static int gamut_p3;    /* boot-arg gamut=p3 (a test): the iPhone's own "P3" left in place */
 
 static void
-dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data)
+dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count,
+    const unsigned char *data, const char *overridden)
 {
 	for (uint32_t i = 0; i < count; i++) {
+		if (overridden && str_eq(props[i].name, overridden)) {
+			continue;
+		}
 		if (str_eq(props[i].name, "artwork-display-gamut") && !gamut_p3) {
 			dt_prop(w, props[i].name, "sRGB", 5);
 			continue;
@@ -932,6 +945,7 @@ struct kernel_live {
 	uint64_t stop;                  /* ours to write: the host wants the run to end ("oem stop") */
 	uint64_t magic2;                /* "XNULIVE2": the kernel is new enough to have what follows */
 	uint64_t sound;                 /* (a virtual address too) the same for a recording of the sound */
+	uint64_t magic3;                /* "XNULIVE3": accepts an untimed APSS watchdog lease */
 };
 
 /*
@@ -998,6 +1012,7 @@ static uint64_t recording_len;
 /* ... and the recording of the sound ("oem sound"). */
 static const char *sound_data;
 static uint64_t sound_len;
+#define KERNEL_LIVE_MAGIC3      0x334556494c554e58ULL
 #define KERNEL_LIVE_MAGIC2      0x324556494c554e58ULL
 #define KERNEL_LIVE_MAGIC       0x214556494c554e58ULL
 #define OTHER_CPU_NOT_STARTED   1000    /* run_on_other_cpu(): the firmware said yes but the core never arrived */
@@ -2642,6 +2657,55 @@ wdt_arm(void)
 }
 
 /* ------------------------------------------------------------------------ */
+#define APSS_WDT_PA    0x17c10000ULL
+#define APSS_WDT_RST   (0x04 / sizeof(uint32_t))
+#define APSS_WDT_CTL   (0x08 / sizeof(uint32_t))
+#define APSS_WDT_BARK  (0x10 / sizeof(uint32_t))
+#define APSS_WDT_BITE  (0x14 / sizeof(uint32_t))
+
+static volatile uint32_t *const apss_wdt = (volatile uint32_t *)(uintptr_t)APSS_WDT_PA;
+
+static int
+apss_wdt_ready(void)
+{
+	if (PLAT != &platform_munch || (READ_SYSREG(CurrentEL) >> 2) != 1) {
+		return 0;
+	}
+
+	uint64_t saved_par = READ_SYSREG(PAR_EL1), read_par, write_par;
+	__asm__ volatile ("at s1e1r, %2\nisb\nmrs %0, par_el1\n"
+	    "at s1e1w, %2\nisb\nmrs %1, par_el1\nmsr par_el1, %3\nisb"
+	    : "=&r"(read_par), "=&r"(write_par) : "r"(APSS_WDT_PA), "r"(saved_par) : "memory");
+
+	/* Require an identity Device mapping with both permissions. */
+	const uint64_t pa_mask = 0x0000fffffffff000ULL;
+	if ((read_par & 1) || (write_par & 1) || (read_par >> 56) > 0xf || (write_par >> 56) > 0xf ||
+	    (read_par & pa_mask) != APSS_WDT_PA || (write_par & pa_mask) != APSS_WDT_PA) {
+		return 0;
+	}
+	/* Leave firmware's watchdog alone if it is active or has a different timeout. */
+	return apss_wdt[APSS_WDT_CTL] == 0 &&
+	       apss_wdt[APSS_WDT_BARK] == (16u * 32768u - 1) && apss_wdt[APSS_WDT_BITE] == (32u * 32768u - 1);
+}
+
+static int
+apss_wdt_start(void)
+{
+	if (!apss_wdt_ready()) {
+		return 0;
+	}
+	apss_wdt[APSS_WDT_RST] = 1;
+	apss_wdt[APSS_WDT_CTL] = 1;
+	__asm__ volatile ("dsb sy" : : : "memory");
+	return (apss_wdt[APSS_WDT_CTL] & 1u) != 0;
+}
+
+/*
+ * cpu0_ram=1 leaves this watchdog armed across the return. The loader stops
+ * petting it after one final reset of its counter to give USB time for logs.
+ */
+static int apss_return_armed;
+
 /* UEFI exception hook: put the fault into the log instead of on the screen  */
 
 extern char __ImageBase;
@@ -2969,6 +3033,69 @@ choose_window(const struct payload_info *pi)
  */
 static int starts_with(const char *s, const char *prefix);
 
+/*
+ * Only an untimed, protected eight-core Munch RAM profile can lease APSS.
+ * Reject duplicate protection options and storage arguments before routing
+ * any command to UFS. Values are words in the loader's payload command line.
+ */
+static int
+protected_ram_args(const char *c, int *requested)
+{
+	static const char *const required[] = {
+		"cpu0_ram=1", "bootcpu=0", "cpus=8", "battery=1", "cpufreq=1",
+		"thermal=1", "thermal_stop=60", "thermal_battery_stop=40", "thermal_rise_stop=1",
+	};
+	const unsigned nrequired = sizeof(required) / sizeof(required[0]);
+	unsigned seen = 0;
+	int valid = 1;
+
+	*requested = 0;
+	while (*c) {
+		while (*c == ' ' || *c == '\t') {
+			valid &= *c == ' ';
+			c++;
+		}
+		if (*c == 0) {
+			break;
+		}
+		const char *end = c;
+		while (*end && *end != ' ' && *end != '\t') {
+			valid &= (unsigned char)*end >= 0x21 && *end != '"' && *end != '\'';
+			end++;
+		}
+		size_t len = (size_t)(end - c);
+		if (starts_with(c, "ufs") || starts_with(c, "var_store") ||
+		    starts_with(c, "var_hfs") || starts_with(c, "root_apfs") ||
+		    starts_with(c, "cpumask") || starts_with(c, "loader_return_after") ||
+		    starts_with(c, "usbfree") || starts_with(c, "thermal_poll") ||
+		    (starts_with(c, "usb=") && !(len == 5 && (c[4] == '0' || c[4] == '1'))) ||
+		    (starts_with(c, "rd=") && !(len == 6 && starts_with(c, "rd=md0")))) {
+			valid = 0;
+		}
+		if (len == sizeof("cpu0_ram=1") - 1 && starts_with(c, "cpu0_ram=1")) {
+			*requested = 1;
+		}
+		for (unsigned i = 0; i < nrequired; i++) {
+			const char *value = required[i];
+			size_t key = 0;
+
+			while (value[key++] != '=') {}
+			if (len < key || memcmp(c, value, key) != 0) {
+				continue;
+			}
+			int match = len == str_len(value) && memcmp(c, value, len) == 0;
+			if (i == nrequired - 1 && len == str_len(value) && c[len - 1] == '2') {
+				match = 1;
+			}
+			valid &= match && !(seen & (1u << i));
+			seen |= 1u << i;
+			break;
+		}
+		c = end;
+	}
+	return valid && seen == (1u << nrequired) - 1u;
+}
+
 #define SCAN_SLOTS_LIMIT 0xc0000000ULL
 #define SCAN_SLOT_BYTES  0xc80000ULL
 #define SCAN_SLOT_ALIGN  0x10000ULL
@@ -3026,14 +3153,93 @@ scan_slots_take(void)
 	print("fb_slots: no room for extra slots below c0000000, %d MiB free\n", spare >> 20);
 }
 
+#define OTG_POOL_BYTES 0x200000ULL
+#define OTG_POOL_ALIGN 0x10000ULL
+#define OTG_POOL_LIMIT 0xc0000000ULL
+
+/* One pool for this EFI session. Preserve the conventional memory reserve used by the scan-out slots. */
+static uint64_t otg_pool_pa;
+
+static uint64_t
+otg_pool_take(uint64_t requested)
+{
+	static uint8_t map_buf[65536];
+	uint64_t map_size = sizeof(map_buf), map_key, desc_size, spare = 0;
+	uint64_t bytes = requested != 0 ? OTG_POOL_BYTES : OTG_POOL_BYTES + OTG_POOL_ALIGN;
+	uint64_t at = requested != 0 ? requested : OTG_POOL_LIMIT - 1;
+	uint32_t desc_ver;
+
+	if (requested >= OTG_POOL_LIMIT || (requested & (OTG_POOL_ALIGN - 1)) != 0) {
+		return 0;
+	}
+	if (otg_pool_pa != 0) {
+		return requested == 0 || requested == otg_pool_pa ? otg_pool_pa : 0;
+	}
+	if (EFI_ERROR(BS->get_memory_map(&map_size, map_buf, &map_key, &desc_size, &desc_ver)) ||
+	    desc_size < sizeof(efi_memory_descriptor)) {
+		return 0;
+	}
+	for (uint64_t off = 0; off + desc_size <= map_size; off += desc_size) {
+		const efi_memory_descriptor *d = (const efi_memory_descriptor *)(map_buf + off);
+		uint64_t lo = d->phys_start, hi = lo + (d->pages << 12);
+
+		if (d->type == EfiConventionalMemory && lo < OTG_POOL_LIMIT && hi > lo) {
+			spare += (hi < OTG_POOL_LIMIT ? hi : OTG_POOL_LIMIT) - lo;
+		}
+	}
+	if (spare < bytes + (48ULL << 20) ||
+	    EFI_ERROR(BS->allocate_pages(requested != 0 ? AllocateAddress : AllocateMaxAddress, EfiLoaderData, bytes >> 12, &at))) {
+		return 0;
+	}
+	uint64_t end = at + bytes;
+
+	if (at == 0 || end > OTG_POOL_LIMIT || (at < win_base + win_size && end > win_base) ||
+	    (at < 0x9e400000ULL && end > 0x9c000000ULL)) {
+		BS->free_pages(at, bytes >> 12);
+		return 0;
+	}
+	otg_pool_pa = (at + OTG_POOL_ALIGN - 1) & ~(OTG_POOL_ALIGN - 1);
+	flush_dcache(otg_pool_pa, otg_pool_pa + OTG_POOL_BYTES);
+	print("usb host: 2 MiB for DMA at %x (%d MiB conventional RAM below c0000000 left)\n",
+	    otg_pool_pa, (spare - bytes) >> 20);
+	return otg_pool_pa;
+}
+
+/* Return UINT64_MAX for a malformed explicit address, so it cannot request an automatic allocation. */
+static uint64_t
+otg_pool_arg(const char *value)
+{
+	unsigned base = 10;
+	uint64_t addr = 0;
+
+	if (value[0] == '0' && value[1] == 'x') {
+		base = 16;
+		value += 2;
+	}
+	for (; *value != 0 && *value != ' ' && *value != '\t'; value++) {
+		unsigned d = *value >= '0' && *value <= '9' ? *value - '0' :
+		    *value >= 'a' && *value <= 'f' ? *value - 'a' + 10 :
+		    *value >= 'A' && *value <= 'F' ? *value - 'A' + 10 : 16;
+		if (d >= base || addr >= OTG_POOL_LIMIT) {
+			return UINT64_MAX;
+		}
+		addr = addr * base + d;
+	}
+	return addr != 0 ? addr : UINT64_MAX;
+}
+
 static int
-run_kernel(int have_checkpoint, uint64_t checkpoint)
+run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 {
 	static uint8_t map_buf[65536];
 	uint64_t map_size, map_key, desc_size;
 	uint32_t desc_ver;
 	struct payload_info pi;
 
+	if (apss_return_armed) {
+		print("CPU0 RAM boot: recovery watchdog is active, reboot before running again\n");
+		return 0;
+	}
 	if (!parse_payload(&pi, 1) || pi.kernel == NULL) {
 		print("no kernel in payload\n");
 		return 0;
@@ -3205,6 +3411,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int camera_requested = 0;
 	/* "baseband=1" there too: the phone has a modem Darwin is to know of (a "baseband" node, below) */
 	int baseband_requested = 0;
+	int modem_impl = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -3219,17 +3426,55 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_probe_requested = 0;
 	block_enabled = 0;
 	storage_map = NULL;
+	/* xiongnemo/hakios-alioth b7f7206: hand off only EFI-owned capture slots. */
 	int direct_requested = 0, two_slots = 0, own_slots = 0, back_requested = -1;
+	int screen_requested = -1, scan_slot_handoff = 0;
 	/* USB handoff from xiongnemo/hakios-alioth, using Silicium's UEFI protocol. */
-	int usb_mode = -1, usb_storage_args = 0;
+	int usb_mode = -1, usb_amds = -1, usb_storage_args = 0;
+	int passcode_requested = 0, passcode_storage_args = 0, passcode_args = 0;
+	int otg_mode = -1, usb_host = -1, usbmsc = 0;
+	const char *pool_arg = NULL;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (PLAT == &platform_munch && (c == pi.cmdline || c[-1] == ' ' || c[-1] == '\t')) {
+			if (!modem_impl && starts_with(c, "munch_modem_impl=")) {
+				const char *value = c + sizeof("munch_modem_impl=") - 1;
+				modem_impl = value[0] == '2' && (value[1] == 0 || value[1] == ' ' || value[1] == '\t') ? 2 : 1;
+			}
 			if (usb_mode < 0 && starts_with(c, "usb=")) {
 				usb_mode = c[4] >= '1' && c[4] <= '3' &&
 				    (c[5] == 0 || c[5] == ' ' || c[5] == '\t') ? c[4] - '0' : 0;
 			}
+			passcode_args += starts_with(c, "munch_passcode=");
+			passcode_requested |= starts_with(c, "munch_passcode=1") &&
+			    (c[16] == 0 || c[16] == ' ' || c[16] == '\t');
+			passcode_storage_args |= starts_with(c, "root_apfs=") || starts_with(c, "var_hfs=") ||
+			    starts_with(c, "ufs=") || starts_with(c, "ufs_write=") || starts_with(c, "ufs_native=") ||
+			    starts_with(c, "ufs_probe=") ||
+			    (starts_with(c, "var_store=") && !(starts_with(c, "var_store=0") &&
+			    (c[11] == 0 || c[11] == ' ' || c[11] == '\t'))) ||
+			    (starts_with(c, "rd=") && !(starts_with(c, "rd=md0") &&
+			    (c[6] == 0 || c[6] == ' ' || c[6] == '\t')));
+			if (usb_amds < 0 && starts_with(c, "usb_gadget=")) {
+				usb_amds = c[11] == '3' && (c[12] == 0 || c[12] == ' ' || c[12] == '\t');
+			}
+			if (otg_mode < 0 && starts_with(c, "otg=")) {
+				uint64_t value = otg_pool_arg(c + 4);
+				otg_mode = value == UINT64_MAX ? 0 : value >= 3 ? 3 : (int)value;
+			}
+			if (usb_host < 0 && starts_with(c, "usb_host=")) {
+				usb_host = !(c[9] == '0' && (c[10] == 0 || c[10] == ' ' || c[10] == '\t'));
+			}
+			if (starts_with(c, "usbmsc=")) {
+				usbmsc |= otg_pool_arg(c + sizeof("usbmsc=") - 1) == 1;
+			}
+			if (pool_arg == NULL && starts_with(c, "otg_pool_pa=")) {
+				pool_arg = c + sizeof("otg_pool_pa=") - 1;
+			}
 			usb_storage_args |= starts_with(c, "ufs_write=") || starts_with(c, "root_apfs=") ||
 			    starts_with(c, "var_hfs=") || starts_with(c, "var_store=") ||
+			    (starts_with(c, "ufs=") && c[4] >= '1' && c[4] <= '2' &&
+			    (c[5] == 0 || c[5] == ' ' || c[5] == '\t')) ||
+			    (starts_with(c, "ufs_native=") && c[11] >= '1' && c[11] <= '9') ||
 			    (starts_with(c, "rd=") && !(starts_with(c, "rd=md0") &&
 			    (c[6] == 0 || c[6] == ' ' || c[6] == '\t')));
 			if (starts_with(c, "fb_slots_pa=") || starts_with(c, "fb_slots_more=")) {
@@ -3237,6 +3482,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			}
 			if (back_requested < 0 && starts_with(c, "fb_back=")) {
 				back_requested = c[8] == '1' && (c[9] == 0 || c[9] == ' ' || c[9] == '\t');
+			}
+			if (screen_requested < 0 && starts_with(c, "screen_capture=")) {
+				screen_requested = c[15] == '1' && (c[16] == 0 || c[16] == ' ' || c[16] == '\t');
 			}
 			direct_requested |= starts_with(c, "fb_direct=1") &&
 			    (c[11] == 0 || c[11] == ' ' || c[11] == '\t');
@@ -3265,8 +3513,31 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
 		    c[11] <= '9';
 	}
-	int lend_usb = usb_mode >= 2 && checkpoint != CHECKPOINT_SELFTEST;
-	if (usb_mode > 0 && (usb_storage_args || hc_requested || ufs_requested || pi.filemap != NULL || (lend_usb && rd_size == 0))) {
+	if (passcode_requested && passcode_args != 1) {
+		print("passcode: use one munch_passcode argument\n");
+		return 0;
+	}
+	if (passcode_requested && (passcode_storage_args || pi.filemap != NULL || rd1_size == 0 || rd_size == 0)) {
+		print("passcode: requires RAM root and data with UFS writes unavailable\n");
+		return 0;
+	}
+	int cpu0_ram = 0;
+	const int safe_ram_profile = protected_ram_args(pi.cmdline, &cpu0_ram);
+	/* Automatic OTG reads the explicit usb= mode. AMDS also works on its own. */
+	const int auto_otg = otg_mode < 0 && usb_mode >= 2 && usb_host != 0;
+	if (usb_amds == 1) {
+		usb_mode = 3;
+	}
+	const int usb_requested = usb_mode > 0 || otg_mode > 0 || usbmsc;
+	int lend_usb = (usb_mode >= 2 || otg_mode >= 3) && checkpoint != CHECKPOINT_SELFTEST;
+	int want_otg_pool = lend_usb && (otg_mode >= 3 || auto_otg);
+	if (cpu0_ram && (!safe_ram_profile || PLAT != &platform_munch || this_mpidr != 0 || kernel_mpidr != 0 ||
+	    !from_usb || checkpoint != 0 || lend_usb || rd_size == 0 || pi.filemap != NULL || !apss_wdt_ready())) {
+		print("CPU0 RAM boot: requires a USB run on Munch CPU0 with eight cores, RAM images and APSS watchdog\n");
+		return 0;
+	}
+	if (usb_requested &&
+	    (usb_storage_args || hc_requested || ufs_requested || pi.filemap != NULL || (lend_usb && rd_size == 0))) {
 		print("usb: these modes require a RAM disk without UFS or persistent data boot arguments\n");
 		return 0;
 	}
@@ -3310,13 +3581,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 	}
 
+	if (cpu0_ram && (kernel_live == NULL || kern_hi - (uint64_t)(uintptr_t)kernel_live < sizeof(*kernel_live) ||
+	    kernel_live->magic3 != KERNEL_LIVE_MAGIC3)) {
+		print("CPU0 RAM boot: kernel does not support the APSS watchdog lease\n");
+		return 0;
+	}
 	/* Give the kernel the address of our return stub and the checkpoint to stop at. */
+	int return_slot_found = 0;
 	for (uint64_t *q = (uint64_t *)kern_lo; q < (uint64_t *)kern_hi; q++) {
 		if (*q == 0x545352444C554E58ULL /* "XNULDRST" */) {
 			q[1] = kernel_mpidr != this_mpidr ? (uint64_t)(uintptr_t)&other_cpu_return_stub :
 			    (uint64_t)(uintptr_t)&loader_return_stub;
 			q[2] = checkpoint;
 			q[3] = slide;
+			return_slot_found = 1;
 			print("return slot patched at %x, checkpoint %d\n", (uint64_t)(uintptr_t)q, checkpoint);
 			break;
 		}
@@ -3378,7 +3656,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (lend_usb) {
 		static const char handoff[] = "usbfree=1 ";
 
-		memcpy(ba->commandLine + n, handoff, sizeof(handoff) - 1);
+		memcpy(kernel_line + n, handoff, sizeof(handoff) - 1);
 		n += sizeof(handoff) - 1;
 	}
 	/* the root is the first RAM disk unless the payload says otherwise */
@@ -3448,9 +3726,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			    (uint64_t)(KERNEL_LINE_LENGTH - 1));
 		}
 	}
+	if (cpu0_ram && !return_slot_found) {
+		print("CPU0 RAM boot: no return stub\n");
+		return 0;
+	}
 	/* A composition buffer takes priority over extra CoreAnimation slots. Its handoff lives in /chosen. */
 	if (back_requested == 1) {
 		scan_slots_take();
+		scan_slot_handoff = scan_slots_n != 0;
 	} else if (own_slots) {
 		print("fb_slots: the payload names its own slots: the loader reserves none\n");
 	} else if (PLAT == &platform_munch && direct_requested && !two_slots) {
@@ -3461,6 +3744,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		if (n + sizeof(args) - 1 + str_len(pi.cmdline) < sizeof(kernel_line)) {
 			scan_slots_take();
 			if (scan_slots_n != 0) {
+				scan_slot_handoff = 1;
 				memcpy(kernel_line + n, args, sizeof(args) - 1);
 				kernel_line[n + sizeof("fb_slots_more=") - 1] = '0' + scan_slots_n;
 				uint32_t first = n + sizeof("fb_slots_more=0 fb_slots_pa=0x") - 1;
@@ -3473,9 +3757,39 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			print("fb_slots: kernel command line has no room for the slot handoff\n");
 		}
 	}
+	uint64_t run_otg_pool = 0;
+
+	if (want_otg_pool) {
+		static const char prefix[] = "otg_pool_pa=0x";
+		static const char hex[] = "0123456789abcdef";
+		const unsigned arg_bytes = sizeof(prefix) - 1 + 8 + 1;
+
+		if (pool_arg != NULL || n + arg_bytes + str_len(pi.cmdline) < sizeof(kernel_line)) {
+			run_otg_pool = otg_pool_take(pool_arg != NULL ? otg_pool_arg(pool_arg) : 0);
+			if (run_otg_pool != 0 && pool_arg == NULL) {
+				memcpy(kernel_line + n, prefix, sizeof(prefix) - 1);
+				n += sizeof(prefix) - 1;
+				for (int shift = 28; shift >= 0; shift -= 4) {
+					kernel_line[n++] = hex[(run_otg_pool >> shift) & 15u];
+				}
+				kernel_line[n++] = ' ';
+			}
+		}
+		if (run_otg_pool == 0) {
+			print("usb host: no reserved DMA pool; XNU may allocate its own below 4 GiB\n");
+		}
+	}
 	const char *rest = pi.cmdline;
 	for (; *rest && n < sizeof(kernel_line) - 1; rest++) {
 		kernel_line[n++] = *rest;
+	}
+	if (*rest != 0 && passcode_requested) {
+		print("passcode: boot arguments would be truncated\n");
+		return 0;
+	}
+	if (*rest != 0 && cpu0_ram) {
+		print("CPU0 RAM boot: the protected kernel arguments would be truncated\n");
+		return 0;
 	}
 	if (*rest != 0 && lend_usb) {
 		print("usb: boot arguments would be truncated; the controller is still with the loader\n");
@@ -3510,8 +3824,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint64_t reg2[2];
 	uint8_t seed[64];
 
-	for (unsigned i = 0; i < sizeof(seed); i++) {
-		seed[i] = (uint8_t)(READ_SYSREG(CNTVCT_EL0) >> (i & 7)) ^ (uint8_t)(i * 37);
+	if (passcode_requested) {
+		efi_status entropy = passcode_rng_seed(BS, seed);
+		if (EFI_ERROR(entropy)) {
+			print("passcode: EFI raw RNG unavailable or failed (%x)\n", (uint64_t)entropy);
+			return 0;
+		}
+	} else {
+		for (unsigned i = 0; i < sizeof(seed); i++) {
+			seed[i] = (uint8_t)(READ_SYSREG(CNTVCT_EL0) >> (i & 7)) ^ (uint8_t)(i * 37);
+		}
 	}
 
 	dt_begin(&w, "device-tree");
@@ -3520,7 +3842,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * its device up by these, and its files -- the dyld shared cache to begin with -- are
 	 * those of that phone. XNU itself does not care; the hardware is described further down.
 	 */
-	dt_identity(&w, identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data);
+	dt_identity(&w, identity_root, sizeof(identity_root) / sizeof(identity_root[0]), identity_root_data, NULL);
 	dt_prop_str(&w, "platform-name", "t8015");
 	/* what iBoot takes from the factory configuration of a real phone; fixed size fields */
 	/* made up, not a phone's own; MobileGestalt derives the UDID from it */
@@ -3538,13 +3860,25 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 		dt_prop(&w, "hakios-fb-slots", slots, sizeof(slots));
 	}
+	if (plat == &platform_munch && screen_requested == 1 && scan_slot_handoff) {
+		uint64_t slots[2] = { scan_slots_pa, scan_slots_n };
+
+		dt_prop(&w, "hakios-screen-slots", slots, sizeof(slots));
+	}
 	if (kept != n) {
 		dt_prop_str(&w, "hakios-boot-args", kernel_line);
 	}
 	if (lend_usb) {
 		dt_prop_u32(&w, "hakios-usb-lent", 1);
+		if (run_otg_pool != 0) {
+			dt_prop_u64(&w, "hakios-otg-pool", run_otg_pool);
+		}
+	}
+	if (cpu0_ram) {
+		dt_prop_u32(&w, "hakios-apss-wdt-loader", 2);
 	}
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
+	if (passcode_requested) passcode_rng_wipe(seed, sizeof(seed));
 	dt_prop_u64(&w, "dram-base", phys_base);
 	dt_prop_u64(&w, "dram-size", win_size);
 	dt_prop_u32(&w, "debug-enabled", 1);
@@ -3621,11 +3955,19 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 */
 	dt_begin(&w, "defaults");
 	dt_prop_u32(&w, "kern.vm_compressor", 2);
+	if (passcode_requested) {
+		dt_prop_u32(&w, "no-effaceable-storage", 1);
+		print("passcode: software keybag, RAM session only\n");
+	}
 	dt_end(&w);
 
 	/* the product: screen class, artwork scale, name ... as on the real phone */
 	dt_begin(&w, "product");
-	dt_identity(&w, identity_product, sizeof(identity_product) / sizeof(identity_product[0]), identity_product_data);
+	dt_identity(&w, identity_product, sizeof(identity_product) / sizeof(identity_product[0]), identity_product_data,
+	    baseband_requested && modem_impl == 2 ? "baseband-chipset" : NULL);
+	if (baseband_requested && modem_impl == 2) {
+		dt_prop_str(&w, "baseband-chipset", "mav17");
+	}
 	/*
 	 * and its haptics: "closed-loop" (MobileGestalt's DeviceSupportsClosedLoopHaptics) makes Darwin play
 	 * its vibrations and feedbacks as waveforms on the "Actuator" audio device (the audio plug-in
@@ -3633,7 +3975,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * that the iPhone X does not have, and nothing vibrates.
 	 */
 	dt_begin(&w, "haptics");
-	dt_identity(&w, identity_haptics, sizeof(identity_haptics) / sizeof(identity_haptics[0]), identity_haptics_data);
+	dt_identity(&w, identity_haptics, sizeof(identity_haptics) / sizeof(identity_haptics[0]), identity_haptics_data, NULL);
 	dt_end(&w);
 	/*
 	 * and of its camera what is here: with torch=N the flash (MobileGestalt's camera-flash; without
@@ -3698,6 +4040,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 
 	dt_begin(&w, "cpus");
+	if (cpu0_ram && cpu_count != 8) {
+		print("CPU0 RAM boot: only %d cores are available\n", (uint64_t)cpu_count);
+		return 0;
+	}
 	for (int i = 0; i < cpu_count; i++) {
 		char name[5] = { 'c', 'p', 'u', (char)('0' + i), 0 };
 
@@ -3756,7 +4102,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * Cellular pane). As the OnePlus 8 Pro port does (hackios-op8pro, xnuloader/loader.c): under arm-io and at the root,
 	 * since which place iOS matches is not known.
 	 */
-	if (baseband_requested) {
+	if (baseband_requested && modem_impl != 2) {
 		dt_begin(&w, "baseband");
 		dt_prop_str(&w, "device_type", "baseband");
 		dt_prop_str(&w, "compatible", "baseband,sdx55");
@@ -3767,7 +4113,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (baseband_requested) {
 		dt_begin(&w, "baseband");
 		dt_prop_str(&w, "device_type", "baseband");
-		dt_prop_str(&w, "compatible", "baseband,sdx55");
+		if (modem_impl == 2) {
+			static const uint32_t config[] = { 250, 500, 18500, 1000, 100, 100, 131, 37, 20, 100 };
+			dt_prop_str(&w, "compatible", "baseband,n41");
+			dt_prop_u32(&w, "class", 3);
+			dt_prop(&w, "config", config, sizeof(config));
+		} else {
+			dt_prop_str(&w, "compatible", "baseband,sdx55");
+		}
 		dt_end(&w);
 	}
 	dt_end(&w);
@@ -3781,13 +4134,37 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	ba->deviceTreeP = dt_pa - slide;
 	ba->deviceTreeLength = dt_len;
 	print("device tree %x len %x, boot_args %x, top %x\n", dt_pa, (uint64_t)dt_len, ba_pa, top);
-	print("cmdline: %s\n", ba->commandLine);
+	if (!cpu0_ram) {
+		/* The arguments were copied into boot_args and the device tree before redacting this log copy. */
+		kernel_line[kept] = '\0';
+		for (char *arg = kernel_line; *arg != '\0';) {
+			char *end = arg;
+	
+			while (*end != '\0' && *end != ' ' && *end != '\t') {
+				end++;
+			}
+			if (starts_with(arg, "wifi_mac=")) {
+				for (char *value = arg + sizeof("wifi_mac=") - 1; value < end; value++) {
+					*value = 'x';
+				}
+			}
+			arg = *end == '\0' ? end : end + 1;
+		}
+		print("cmdline: %s\n", kernel_line);
+	}
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
 	}
 	/* Enter XNU only once firmware has given up USB. All validation is complete. */
 	if (lend_usb && !usb_lend()) {
 		return 0;
+	}
+	if (cpu0_ram) {
+		if (!apss_wdt_start()) {
+			print("CPU0 RAM boot: APSS watchdog did not arm\n");
+			return 0;
+		}
+		print("CPU0 RAM boot: APSS watchdog armed, bark 16 s, bite 32 s\n");
 	}
 	print("jumping to %x\n", entry_va + slide);
 	flush_log();
@@ -3838,7 +4215,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				print("THE KERNEL HUNG on core %x: no sign of life for %d seconds; its log follows\n", kernel_mpidr,
 				    (uint64_t)SILENCE_SECONDS);
 				set_result("hung", loader_ctx[CTX_LOG_LEN], 0);
-				if (usb_mode > 0) {
+				if (usb_requested) {
 					usb_run_klog = (const char *)loader_ctx[CTX_LOG_PA];
 					usb_run_klog_len = loader_ctx[CTX_LOG_LEN];
 				}
@@ -3873,6 +4250,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 
 	/* --- the kernel came back ------------------------------------------- */
+	if (cpu0_ram) {
+		apss_wdt[APSS_WDT_RST] = 1;
+		__asm__ volatile ("dsb sy" : : : "memory");
+		apss_return_armed = 1;
+		print("CPU0 RAM boot: APSS recovery bite remains armed through USB return\n");
+	}
 	screen_quiet = screen_quiet_before_run;
 	wdt_set_ms(WDT_BITE_MS);
 	usb_take_back();
@@ -3942,11 +4325,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			set_result("returned", klog_len, 0);
 		}
 	}
-	if (usb_mode > 0) {
+	if (cpu0_ram || usb_requested) {
 		usb_run_klog = klog;
 		usb_run_klog_len = klog_len;
 	}
-	write_logs(klog, klog_len);
+	if (cpu0_ram) {
+		compose_logs(klog, klog_len);
+	} else {
+		write_logs(klog, klog_len);
+	}
+	if (checkpoint != CHECKPOINT_SELFTEST && (reason == 3 || reason == 4)) {
+		/*
+		 * iOS shutdown (3) or restart (4), from the kernel's PE_halt_restart hook (osfmk/arm64/loader_return.c).
+		 * Shutdown: UEFI EfiResetShutdown, every PMIC off as with Android's power-off, so the X55 starts cold
+		 * next time. The log of that run stays in RAM only (the live log was taken over USB while it ran).
+		 */
+		print(reason == 3 ? "iOS shutdown: powering the phone off\n" : "iOS restart: resetting the phone\n");
+		ST->rt->reset_system(reason == 3 ? 2 /* EfiResetShutdown */ : 0 /* EfiResetCold */, 0, 0, NULL);
+	}
 	return 1;
 }
 
@@ -3960,6 +4356,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 /*   fastboot get_staged log.txt   fetch loader + kernel log                */
 /*   fastboot oem hang             stop petting the watchdog (test)         */
 /*   fastboot reboot               cold reset                               */
+/*   fastboot oem poweroff         the phone off (EfiResetShutdown)        */
 
 #define USB_EP_OUT   0x01
 #define USB_EP_IN    0x81
@@ -4398,7 +4795,7 @@ fb_command(char *cmd)
 			usb_run_klog = NULL;
 			usb_run_klog_len = 0;
 			print("== XNULOADER run (usb) ==\n");
-			if (!run_kernel(have_cp, cp)) {
+			if (!run_kernel(have_cp, cp, 1)) {
 				set_result("not-started", 0, 0);
 				compose_logs(NULL, 0);
 			}
@@ -4430,6 +4827,11 @@ fb_command(char *cmd)
 				__asm__ volatile("dsb sy" ::: "memory");
 			}
 			ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+		} else if (starts_with(cmd, "oem poweroff") || starts_with(cmd, "poweroff")) {
+			/* the phone off (UEFI EfiResetShutdown): every PMIC off, so the X55 starts cold on the next boot */
+			fb_reply("OKAY", "");
+			BS->stall(200000);
+			ST->rt->reset_system(2 /* EfiResetShutdown */, 0, 0, NULL);
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
 			fb_reply("OKAY", "");
 			BS->stall(200000);
@@ -4817,7 +5219,7 @@ efi_main(efi_handle image, efi_system_table *st)
 
 	/* One-shot mode: run the kernel that came with the image, then reset. */
 	if (have_payload) {
-		run_kernel(0, 0);
+		run_kernel(0, 0, 0);
 	}
 	reboot();
 	return 0;

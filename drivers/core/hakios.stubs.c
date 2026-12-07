@@ -60,9 +60,17 @@ void hakios_virtio_blk_init(void) {}
 bool hakios_virtio_blk_dev(__unused dev_t dev) { return false; }
 #endif
 
+/* Haptic fault diagnostics interface from xiongnemo/hakios-alioth e420646. */
 #ifndef HAKIOS_BATTERY
 void hakios_battery_init(void) {}
 int hakios_battery_temperature(void) { return -273; }      /* "not known", as the driver says before its first reading */
+void
+hakios_battery_now(int *mv, int *ma, int *celsius, int *action, int *soc)
+{
+	*mv = *action = *soc = -1;
+	*ma = 0;
+	*celsius = -273;
+}
 bool hakios_battery_fresh_temperature(__unused int *tenths) { return false; }
 void hakios_battery_report(__unused const struct hakios_battery_state *state) {}
 #endif

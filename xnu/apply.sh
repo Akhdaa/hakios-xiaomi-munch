@@ -30,6 +30,8 @@ git apply --whitespace=nowarn "$HERE/hakios.patch"
 cp -a "$HERE/files/." .
 # HFS Plus (the data volume): Apple's release, fetched like XNU, and this port's changes over it
 "$HERE/hfs/hfs.sh" put "$DIR"
+# xiongnemo/hakios-alioth 6fd3064: import the Apple USB disk file systems from local releases.
+"$HERE/usbfs/usbfs.sh" put "$DIR"
 # the drivers are kept by subsystem (drivers/<subsystem>/), not at their place in Apple's tree: drivers/map says where
 # each one goes, one line per file: "<subsystem> <path in the tree>"
 NDRIVERS=0
@@ -47,6 +49,6 @@ python3 "$HERE/../tools/hakios-config.py" external-files | while IFS="$(printf '
 done
 # which of them are built is the configuration's (drivers/*/conf, CONFIG_HAKIOS_*): put into the tree as XNU reads it.
 # What that writes is made again for every build, so it is kept out of the work that xnu/export.sh saves.
-printf '%s\n' config/MASTER.hakios bsd/dev/hakios.drivers.h >> .git/info/exclude
+printf '%s\n' config/MASTER.hakios config/MASTER.usbfs bsd/dev/hakios.drivers.h >> .git/info/exclude
 python3 "$HERE/../tools/hakios-config.py" kernel --tree "$DIR"
 echo "apply.sh: $DIR: $TAG + $(grep -c '^diff --git' "$HERE/hakios.patch") changed and $(find "$HERE/files" -type f | wc -l) new files + $NDRIVERS drivers"

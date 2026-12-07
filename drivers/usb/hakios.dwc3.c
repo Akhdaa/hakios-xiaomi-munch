@@ -5,6 +5,7 @@
  * Derived from Asahi Linux m1n1 v1.4.17 usb_dwc3.c. See docs/licenses/m1n1.txt.
  * DART, allocation, Apple platform and the second CDC port removed.
  */
+/* AMDS control profile adapted from printlndarling/hakios-thyme 464ea40. */
 #include "hakios.dwc3.h"
 #include "hakios.dwc3regs.h"
 
@@ -45,7 +46,7 @@ struct dwc3 {
     uint32_t events_dropped;    /* hakios: events left in a ring at a stop and acknowledged unread (wait_halted) */
     uint64_t dropped;
     uint8_t device_descriptor[18], manufacturer[130], product[130], serial[130];
-    uint8_t mux;                /* hakios: the iPhone's usbmux interface, packets (see dwc3_identity) */
+    uint8_t mux, amds;          /* hakios: the iPhone's usbmux interface, packets (see dwc3_identity) */
     /* hakios: fastboot (DWC3_FASTBOOT): the caller's bulk transfers, [0] out, [1] in -- asked, moved, over, running */
     uint8_t fastboot, bulk_over[2], bulk_running[2];
     uint32_t bulk_asked[2], bulk_moved[2];
@@ -403,6 +404,12 @@ static int setup_request(struct dwc3 *d)
         d->control_reply[0] = 0; reply = d->control_reply; n = 1; ok = 1;
     } else if (s[0] == 1 && s[1] == 11 && value == 0 && index < 2 && length == 0) {
         ok = 1;
+    } else if (d->amds && s[0] == 0xc0 && s[1] == 0x52 && length != 0) {
+        /* Apple host mux mode. */
+        d->control_reply[0] = 1; reply = d->control_reply; n = 1; ok = 1;
+    } else if (d->amds && s[0] == 0x40 && s[1] == 0x40 && length == 0) {
+        /* Acknowledge Apple's current request without changing the PMIC. */
+        ok = 1;
     } else if (s[0] == 0x21 && s[1] == 0x22 && index == 0 && length == 0 && value <= 3) {
         d->dtr = (uint8_t)(value & 1);
         trace(d, DWC3_TRACE_READY, d->configured, d->dtr); ok = 1;
@@ -693,6 +700,7 @@ int dwc3_init(void *context, size_t context_bytes,
     } else if (identity->mux) {
         /* hakios: class per interface (not the CDC device class), the device's release, four configurations */
         d->mux = 1;
+        d->amds = identity->mux == DWC3_AMDS;
         d->device_descriptor[4] = 0;
         d->device_descriptor[12] = (uint8_t)identity->bcd_device;
         d->device_descriptor[13] = (uint8_t)(identity->bcd_device >> 8);

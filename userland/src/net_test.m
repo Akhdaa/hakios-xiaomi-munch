@@ -1,4 +1,7 @@
 /*
+ * The X55 en1 path follows JopangJovan/hackios-xnu-kernel-umi (MIT) and
+ * dekefake/hackios-op8pro (APSL 2.0).
+ *
  * net_test: bring the network interface up the way Darwin itself would, and see whether Darwin can
  * use it. Each step is one layer of what a stock application needs:
  *
@@ -63,6 +66,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include "gnss_bootargs.h"
+#include "../../xnu/files/bsd/sys/hakios.munch_data.h"
 
 /* not in the Darwin SDK's headers, in the libraries all the same */
 extern mach_port_t bootstrap_port;
@@ -72,6 +76,9 @@ extern SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef allocator, CFString
 extern CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef pattern);
 extern CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef key);
 extern Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns);
+typedef const struct __SCNetworkInterface *SCNetworkInterfaceRef;
+extern SCNetworkInterfaceRef _SCNetworkInterfaceCreateWithBSDName(CFAllocatorRef allocator, CFStringRef name, uint32_t flags);
+extern Boolean SCNetworkInterfaceSetPrimaryRank(SCNetworkInterfaceRef interface, int rank);
 extern CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef allocator, SCDynamicStoreRef store, CFIndex order);
 
 static double
@@ -119,14 +126,20 @@ show(const char *only, bool quiet)
 			struct sockaddr_in *in = (struct sockaddr_in *)a->ifa_addr, *mask = (struct sockaddr_in *)a->ifa_netmask;
 
 			has_ipv4 = true;
-			if (!quiet) {
+			if (!quiet && strcmp(a->ifa_name, "en1") == 0) {
+				puts("net_test: en1 IPv4 address present");
+			} else if (!quiet) {
 				printf("net_test: %s: inet %s", a->ifa_name, inet_ntop(AF_INET, &in->sin_addr, text, sizeof(text)));
 				printf(" netmask %s\n", mask ? inet_ntop(AF_INET, &mask->sin_addr, text, sizeof(text)) : "?");
 			}
 		} else if (a->ifa_addr->sa_family == AF_INET6 && !quiet) {
 			struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)a->ifa_addr;
 
-			printf("net_test: %s: inet6 %s\n", a->ifa_name, inet_ntop(AF_INET6, &in6->sin6_addr, text, sizeof(text)));
+			if (strcmp(a->ifa_name, "en1") == 0) {
+				puts("net_test: en1 IPv6 address present");
+			} else {
+				printf("net_test: %s: inet6 %s\n", a->ifa_name, inet_ntop(AF_INET6, &in6->sin6_addr, text, sizeof(text)));
+			}
 		}
 	}
 	freeifaddrs(list);
@@ -150,13 +163,9 @@ store(const char *pattern)
 	printf("net_test: store: %lu keys match %s\n", (unsigned long)keys.count, wanted.UTF8String);
 	for (NSString *key in [keys sortedArrayUsingSelector:@selector(compare:)]) {
 		id value = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)key));
-		NSString *text = [[[value description] componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
-		    componentsJoinedByString:@" "];
+		NSUInteger count = [value isKindOfClass:NSDictionary.class] ? [(NSDictionary *)value count] : 0;
 
-		while ([text containsString:@"  "]) {
-			text = [text stringByReplacingOccurrencesOfString:@"  " withString:@" "];
-		}
-		printf("net_test:   %s = %s\n", key.UTF8String, text.length > 400 ? [text substringToIndex:400].UTF8String : text.UTF8String);
+		printf("net_test:   %s %s, %lu keys\n", key.UTF8String, value ? "present" : "absent", (unsigned long)count);
 	}
 	CFRelease(session);
 }
@@ -255,23 +264,22 @@ resolve(const char *name, char *first, size_t size)
 	struct addrinfo hints = { .ai_socktype = SOCK_STREAM }, *list = NULL, *a;
 	double start = seconds();
 	int error = getaddrinfo(name, NULL, &hints, &list);
-	char text[64];
+	unsigned count = 0;
 
 	if (error != 0) {
-		printf("net_test: resolve %s: %s (after %.2f s)\n", name, gai_strerror(error), seconds() - start);
+		printf("net_test: DNS resolve status %d after %.2f s\n", error, seconds() - start);
 		return false;
 	}
-	printf("net_test: resolve %s, %.2f s:", name, seconds() - start);
 	for (a = list; a != NULL; a = a->ai_next) {
 		void *address = a->ai_family == AF_INET ? (void *)&((struct sockaddr_in *)a->ai_addr)->sin_addr :
 		    (void *)&((struct sockaddr_in6 *)a->ai_addr)->sin6_addr;
 
-		printf(" %s", inet_ntop(a->ai_family, address, text, sizeof(text)));
+		count++;
 		if (a->ai_family == AF_INET && first != NULL && first[0] == 0) {
-			strlcpy(first, text, size);
+			(void)inet_ntop(AF_INET, address, first, size);
 		}
 	}
-	printf("\n");
+	printf("net_test: DNS answers %u after %.2f s\n", count, seconds() - start);
 	freeaddrinfo(list);
 	return true;
 }
@@ -439,24 +447,92 @@ wifi(void)
 	set_service("en0", false);
 }
 
-/* dekefake/hackios-op8pro befec8d: install a transient configd DHCP service on en1. */
+static unsigned
+cellular_network_state(SCDynamicStoreRef store, bool ipv6)
+{
+	NSString *family = ipv6 ? @"IPv6" : @"IPv4";
+	NSString *global = [@"State:/Network/Global/" stringByAppendingString:family];
+	id active = CFBridgingRelease(SCDynamicStoreCopyValue(store, (__bridge CFStringRef)global));
+	NSString *primary = [active isKindOfClass:NSDictionary.class] ? active[@"PrimaryInterface"] : nil;
+	unsigned flags = [primary isEqual:@"en0"] ? 1 : [primary isEqual:@"en1"] ? 2 : 0;
+	NSString *pattern = [@"State:/Network/Service/[^/]+/" stringByAppendingString:family];
+	NSArray<NSString *> *keys = CFBridgingRelease(SCDynamicStoreCopyKeyList(store, (__bridge CFStringRef)pattern));
+	for (NSString *key in keys) {
+		id service = CFBridgingRelease(SCDynamicStoreCopyValue(store, (__bridge CFStringRef)key));
+		if (![service isKindOfClass:NSDictionary.class] || ![service[@"InterfaceName"] isEqual:@"en1"]) continue;
+		id addresses = service[@"Addresses"];
+		id router = service[@"Router"];
+		NSString *dnsKey = [[key stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"DNS"];
+		id dns = CFBridgingRelease(SCDynamicStoreCopyValue(store, (__bridge CFStringRef)dnsKey));
+		id servers = [dns isKindOfClass:NSDictionary.class] ? dns[@"ServerAddresses"] : nil;
+		flags |= [addresses isKindOfClass:NSArray.class] && [addresses count] ? 4u : 0u;
+		flags |= [router isKindOfClass:NSString.class] && [router length] ? 8u : 0u;
+		flags |= [servers isKindOfClass:NSArray.class] && [servers count] ? 16u : 0u;
+	}
+	return flags;
+}
+
+/* Keep the transient service and en1's rank assertion alive for the RAM run. */
 static void
 cellular(void)
 {
+	enum { rank_last = 2 };
 	char args[4096] = "";
 	size_t size = sizeof(args) - 1;
 
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
-	    boot_arg_number(args, "munch_modem=") < 7 || boot_arg_number(args, "munch_modem_data=") == 0) {
+	    boot_arg_number(args, "munch_modem=") < 7 || boot_arg_number(args, "munch_modem_sim=") != 1 ||
+	    boot_arg_number(args, "munch_modem_data=") != 1 || !gnss_ram_var(args)) {
 		return;
 	}
-	bool ipv6 = boot_arg_number(args, "munch_modem_ipv6=") != 0;
-	double until = seconds() + 3600;
+	bool ipv6 = boot_arg_number(args, "munch_modem_ipv6=") == 1;
+	SCNetworkInterfaceRef interface = NULL;
+	bool configured = false;
+	SCDynamicStoreRef store = NULL;
+	int previous = MUNCH_DATA_UNAVAILABLE;
+	unsigned reported = UINT_MAX;
+	unsigned rank_waits = 0;
 
-	for (; seconds() < until; sleep(1)) {
-		if (if_nametoindex("en1") != 0 && set_service("en1", ipv6)) {
-			return;
+	for (;; sleep(2)) {
+		@autoreleasepool {
+			int state = MUNCH_DATA_UNAVAILABLE;
+			size = sizeof(state);
+			if (sysctlbyname(MUNCH_DATA_STATUS, &state, &size, NULL, 0) != 0) {
+				break;
+			}
+			if (state == MUNCH_DATA_UNAVAILABLE && previous != MUNCH_DATA_UNAVAILABLE) {
+				break;
+			}
+			previous = state;
+			if (!configured && state == MUNCH_DATA_ON && if_nametoindex("en1") != 0) {
+				if (interface == NULL) {
+					interface = _SCNetworkInterfaceCreateWithBSDName(kCFAllocatorDefault, CFSTR("en1"), 0);
+				}
+				if (interface != NULL && SCNetworkInterfaceSetPrimaryRank(interface, rank_last)) {
+					configured = set_service("en1", ipv6);
+					if (configured) {
+						puts("net_test: en1 service configured with fallback rank");
+					}
+				} else if (rank_waits++ % 15u == 0) {
+					puts("net_test: en1 fallback rank unavailable, retrying");
+				}
+			}
+			if (configured) {
+				if (store == NULL) store = SCDynamicStoreCreate(NULL, CFSTR("Munch cellular"), NULL, NULL);
+				if (store == NULL) continue;
+				unsigned flags = cellular_network_state(store, ipv6);
+				if (flags != reported) {
+					reported = flags;
+					printf("net_test: en1 address %s, router %s, DNS %s, primary %s\n",
+					    flags & 4 ? "present" : "absent", flags & 8 ? "present" : "absent",
+					    flags & 16 ? "present" : "absent", flags & 1 ? "Wi-Fi" : flags & 2 ? "cellular" : "other");
+				}
+			}
 		}
+	}
+	if (store != NULL) CFRelease(store);
+	if (interface != NULL) {
+		CFRelease(interface);
 	}
 }
 

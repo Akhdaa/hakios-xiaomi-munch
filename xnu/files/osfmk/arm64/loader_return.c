@@ -1,3 +1,6 @@
+/* APSS watchdog lease adapted from printlndarling/hakios-thyme dc1cc4e. */
+/* OTG quiesce from xiongnemo/hakios-alioth 086d6e3. */
+/* Threaded X55 shutdown follows JopangJovan/hackios-xnu-kernel-umi 4b09a24 (APSL 2.0). */
 /*
  * Return-to-loader debug channel.
  *
@@ -11,6 +14,7 @@
  *
  * Only valid while the kernel does not drive hardware that UEFI also uses.
  */
+/* Orderly manual return adapted from xiongnemo/hakios-alioth 4733a1d. */
 #include <mach/mach_types.h>
 #include <machine/atomic.h>
 #include <kern/cpu_number.h>
@@ -54,6 +58,8 @@ extern void gic_v3_irq_cpu_shutdown(void);
 
 void loader_log_putc(char c);
 void loader_return(void);
+static uint64_t loader_return_reason;   /* the loader's reason: 0 end of run, 3 power off, 4 restart */
+void loader_return_manual(void);
 extern void hakios_adreno_quiesce(void);
 extern void hakios_adreno_stop(void);
 extern void hakios_adreno_minute(void);
@@ -69,6 +75,7 @@ extern void hakios_ddr_quiesce(void);
 extern void hakios_haptic_quiesce(void);
 extern void hakios_torch_quiesce(void);
 extern void hakios_camera_quiesce(void);
+extern void hakios_munch_x55_stop(void) __attribute__((weak));
 extern void hakios_munch_modem_quiesce(void) __attribute__((weak));    /* devices/munch/drivers/modem */
 extern void hakios_slpi_quiesce(void) __attribute__((weak));   /* devices/munch/drivers/sensors (the sensor DSP) */
 extern void hakios_slpi_stop(void) __attribute__((weak));
@@ -78,6 +85,7 @@ extern void hakios_munch_display_trace(const char *where) __attribute__((weak));
 extern void hakios_mic_quiesce(void);
 extern void hakios_ufs_quiesce(void);
 extern void hakios_usb_quiesce(void);
+extern void hakios_otg_quiesce(void);
 extern void hakios_var_save_on_return(void);   /* drivers/storage/hakios.ufs.c: the data volume into the flash */
 void loader_checkpoint(uint64_t n);
 
@@ -262,6 +270,7 @@ struct loader_live {
 	volatile uint64_t stop;         /* the loader's to write: the host has asked for the run to end */
 	uint64_t magic2;                /* "XNULIVE2": what follows is there (a loader may meet an older kernel) */
 	const uint64_t *sound;          /* loader_sound: the same for a recording of the sound */
+	uint64_t magic3;                /* "XNULIVE3": untimed APSS watchdog lease */
 };
 
 /*
@@ -277,6 +286,7 @@ struct loader_live loader_live = {
 	.log_wrapped = &loader_log_wrapped, .log_head = LOADER_LOG_HEAD, .log_ring = LOADER_LOG_RING,
 	.recording = loader_recording,
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
+	.magic3 = 0x334556494c554e58ULL,
 };
 
 /* Valid from the first instruction of C code: does not depend on gVirtBase/gPhysBase being set up. */
@@ -452,6 +462,7 @@ loader_return(void)
 	if (PE_parse_boot_argn("loader_quiesce_irqoff", &mask_irqs, sizeof(mask_irqs)) && mask_irqs == 1) {
 		(void) ml_set_interrupts_enabled(FALSE);
 	}
+	hakios_otg_quiesce();          /* halt host DMA before the gadget and firmware get the controller */
 	hakios_usb_quiesce();          /* stop USB DMA before handing the controller back */
 	RETURN_TRACE("usb_quiesce");
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
@@ -506,7 +517,7 @@ loader_return(void)
 			loader_log_putc(*c);
 		}
 	}
-	loader_jump(0, 0);
+	loader_jump(loader_return_reason, 0);
 }
 
 /* Bring-up aid: stop here if the loader asked for checkpoint n. */
@@ -595,12 +606,100 @@ loader_return_move_to_boot_cpu(void)
 	}
 }
 
+static bool return_worker_entered;
+
+/* Timer, host and manual exits can all fire while the thread waits for a DSP. */
+static bool
+loader_return_claim_worker(void)
+{
+	return !__atomic_exchange_n(&return_worker_entered, true, __ATOMIC_ACQ_REL);
+}
+
+static void
+loader_return_stop_devices(bool stop_mpss)
+{
+	hakios_adreno_stop();
+	RETURN_TRACE("adreno_stop");
+	if (hakios_munch_bt_stop != NULL) {
+		hakios_munch_bt_stop();
+		RETURN_TRACE("bt_stop");
+	}
+	hakios_wifi_stop();
+	RETURN_TRACE("wifi_stop");
+	if (hakios_munch_x55_stop != NULL) {
+		hakios_munch_x55_stop();
+		RETURN_TRACE("x55_stop");
+	}
+	hakios_adsp_stop();
+	RETURN_TRACE("adsp_stop");
+	if (hakios_slpi_stop != NULL) {
+		hakios_slpi_stop();
+		RETURN_TRACE("slpi_stop");
+	}
+	if (stop_mpss) {
+		hakios_mpss_stop();
+		RETURN_TRACE("mpss_stop");
+	}
+}
+
+void
+loader_return_manual(void)
+{
+	if (!loader_return_claim_worker()) {
+		return;
+	}
+	RETURN_TRACE("begin");
+	loader_return_move_to_boot_cpu();
+	loader_return_wake_panel();
+	RETURN_TRACE("wake_panel");
+	loader_return_stop_devices(true);
+	loader_return();
+}
+
+/*
+ * iOS shutdown and restart (PEHaltRestart -> IOPlatformExpert::haltRestart -> PE_halt_restart, NULL until now, so
+ * "slide to power off" only hung). The run ends as a manual return; the loader then powers the phone off (reason 3:
+ * UEFI EfiResetShutdown, the PMICs off as with Android's power-off: a cold X55 on the next boot) or restarts it
+ * (reason 4). Boot-arg halt_to_loader=0 leaves PE_halt_restart unset.
+ */
+extern int (*PE_halt_restart)(unsigned int type);
+
+static int
+hakios_halt_restart(unsigned int type)
+{
+	if (type != 0 /* kPEHaltCPU */ && type != 1 /* kPERestartCPU */) {
+		return -1;
+	}
+	loader_return_reason = type == 0 ? 3 : 4;
+	printf("\n--- iOS %s: back to the loader, which %s the phone ---\n", type == 0 ? "shutdown" : "restart",
+	    type == 0 ? "powers off" : "restarts");
+	loader_return_manual();
+	loader_return_reason = 0;
+	return -1;
+}
+
+__startup_func
+static void
+hakios_halt_restart_init(void)
+{
+	uint32_t on = 1;
+
+	PE_parse_boot_argn("halt_to_loader", &on, sizeof(on));
+	if (on && PE_halt_restart == NULL) {
+		PE_halt_restart = hakios_halt_restart;
+	}
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, hakios_halt_restart_init);
+
 static void
 loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	static const char banner[] = "\n--- loader_return_after expired ---\n";
 	uint32_t cpu = 0, as_panic = 0;
 
+	if (!loader_return_claim_worker()) {
+		return;
+	}
 	for (const char *c = banner; *c; c++) {
 		loader_log_putc(*c);
 	}
@@ -614,22 +713,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		RETURN_TRACE("wake_panel");
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		RETURN_TRACE("var_save");
-		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
-		RETURN_TRACE("adreno_stop");
-		if (hakios_munch_bt_stop != NULL) {
-			hakios_munch_bt_stop();
-			RETURN_TRACE("bt_stop");
-		}
-		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
-		RETURN_TRACE("wifi_stop");
-		hakios_adsp_stop();            /* and the audio DSP */
-		RETURN_TRACE("adsp_stop");
-		if (hakios_slpi_stop != NULL) {
-			hakios_slpi_stop();     /* and the sensor DSP */
-			RETURN_TRACE("slpi_stop");
-		}
-		hakios_mpss_stop();            /* and the modem */
-		RETURN_TRACE("mpss_stop");
+		loader_return_stop_devices(true);
 	}
 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
@@ -668,6 +752,9 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 	uint64_t deadline;
 
 	if (loader_live.stop) {
+		if (!loader_return_claim_worker()) {
+			return;
+		}
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
@@ -678,20 +765,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		RETURN_TRACE("wake_panel");
 		hakios_var_save_on_return();
 		RETURN_TRACE("var_save");
-		hakios_adreno_stop();
-		RETURN_TRACE("adreno_stop");
-		if (hakios_munch_bt_stop != NULL) {
-			hakios_munch_bt_stop();
-			RETURN_TRACE("bt_stop");
-		}
-		hakios_wifi_stop();
-		RETURN_TRACE("wifi_stop");
-		hakios_adsp_stop();
-		RETURN_TRACE("adsp_stop");
-		if (hakios_slpi_stop != NULL) {
-			hakios_slpi_stop();
-			RETURN_TRACE("slpi_stop");
-		}
+		loader_return_stop_devices(false);
 		loader_return();
 	}
 	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
@@ -718,6 +792,41 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
 
 static thread_call_t hv_wdt_call;
 static uint32_t hv_wdt_enabled;
+
+#define APSS_WDT_PA     0x17c10000UL
+#define APSS_WDT_RST    (0x04 / sizeof(uint32_t))
+#define APSS_WDT_CTL    (0x08 / sizeof(uint32_t))
+#define APSS_WDT_BARK   (0x10 / sizeof(uint32_t))
+#define APSS_WDT_BITE   (0x14 / sizeof(uint32_t))
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+static volatile uint32_t *apss_wdt;
+
+/* cpu0_ram=1  Inherit the loader's untimed Munch APSS watchdog lease (default 0). */
+static void
+apss_wdt_inherit(void)
+{
+	DTEntry chosen;
+	const void *prop;
+	unsigned size;
+	uint32_t mode = 0;
+
+	if (!PE_parse_boot_argn("cpu0_ram", &mode, sizeof(mode)) || mode != 1 ||
+	    SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "hakios-apss-wdt-loader", &prop, &size) != kSuccess ||
+	    size != sizeof(uint32_t) || *(const uint32_t *)prop != 2) {
+		return;
+	}
+	volatile uint32_t *regs = (volatile uint32_t *)ml_io_map(APSS_WDT_PA, 0x1000);
+
+	if (regs == NULL || regs[APSS_WDT_CTL] != 1 || regs[APSS_WDT_BARK] != 16u * 32768u - 1 ||
+	    regs[APSS_WDT_BITE] != 32u * 32768u - 1) {
+		printf("APSS watchdog: inherited lease could not be verified\n");
+		return;
+	}
+	apss_wdt = regs;
+	printf("APSS watchdog: inherited untimed CPU0 lease, bark 16 s, bite 32 s\n");
+}
 
 #define MEMORY_REPORT_BEATS     6               /* a line about memory every so many heartbeats */
 
@@ -755,8 +864,10 @@ hakios_memory_line(char *buf, size_t len)
 #undef MB
 }
 
-/* Large kernel data allocation range metrics adapted from xiongnemo/hakios-alioth. */
-static void
+/* Large kernel data allocation range metrics adapted from xiongnemo/hakios-alioth 1102b85. */
+void hakios_data_range(uint32_t *size_mb, uint32_t *used_mb, uint32_t *hole_mb);
+
+void
 hakios_data_range(uint32_t *size_mb, uint32_t *used_mb, uint32_t *hole_mb)
 {
 	const struct mach_vm_range r = kmem_large_ranges[KMEM_RANGE_ID_DATA];
@@ -819,6 +930,10 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
 		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
 	}
+	if (apss_wdt != NULL) {
+		apss_wdt[APSS_WDT_RST] = 1;
+		__asm__ volatile ("dsb sy" : : : "memory");
+	}
 	if (++loader_live.heartbeat % MEMORY_REPORT_BEATS == 0) {
 		memory_report();
 	}
@@ -831,6 +946,7 @@ __startup_func
 static void
 hv_wdt_pet_init(void)
 {
+	apss_wdt_inherit();
 	PE_parse_boot_argn("hv_wdt_pet", &hv_wdt_enabled, sizeof(hv_wdt_enabled));
 	hv_wdt_call = thread_call_allocate(hv_wdt_pet, NULL);
 	hv_wdt_pet(NULL, NULL);

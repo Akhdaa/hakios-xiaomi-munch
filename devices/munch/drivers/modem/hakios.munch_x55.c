@@ -1,5 +1,7 @@
 /*
+ * Alternate transport integration: printlndarling/hakios-thyme f5561db.
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_mdm.c), APSL 2.0.
+ * Ported from xiongnemo/hakios-alioth acdb175 (devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_mdm.c), APSL 2.0.
  *
  * The adapted MHI code is licensed under the Apple Public Source License 2.0 (LICENSE.APSL).
  *
@@ -14,37 +16,77 @@
  * The glue to this phone -- its BAR, its SMMU context through hakios.wifi.c's radio space, the image files of
  * /fw/sdx55m -- is this port's.
  *
+ * JopangJovan/hackios-xnu-kernel-umi 924a0a0 (MIT): native CommCenter
+ * publication after DMS ONLINE and withdrawal at mission teardown.
+ * munch_commcenter=1  Publish the 20F66 native CommCenter bridge on the RAM SIM profile.
  * munch_modem_ipv6=1  Select an IPv6 PDN on IP_HW0 when modem data is enabled.
- * munch_modem_sms=1  Enable WMS for the Messages bridge once the modem is online.
- * munch_modem_voice=1  Enable circuit-switched call control for CallKit.
+ * munch_modem_sms=1  Enable WMS for the Messages bridge on the RAM SIM/data profile.
+ * munch_modem_voice=1  Enable CS and IMS call control for CallKit on the RAM SMS profile.
  * munch_modem_voice_audio=1  Add the ADSP satellite and loudspeaker path to call control.
  *
- * What the X55 is given: the files of the phone's firmware partition (fw-modem/sdx55m, devices/munch/pull-firmware.sh),
- * read from the system image in RAM. Its EFS image IDs (16, 17, 20) are served from synthetic zeroes. Nothing of
- * the phone's flash is touched.
+ * printlndarling/hakios-thyme (MIT device layer): per-subscription NAS clients
+ * and explicit subscription binding after a WDS mux bind (a630d83).
+ * Its qcrild capture also identifies the DSD instance and wire binding.
+ * Thyme NAS Serving System notes identify the roaming indicator (0x10).
+ * Thyme e5506d1 measures each bound NAS client. OnePlus 8 Pro's
+ * instantnoodle_modem.c also probes NAS Get Signal Strength (0x20).
+ * The Munch standby NAS observation supplies the coarse RSSI fallback.
+ * JopangJovan/hackios-xnu-kernel-umi: QMAPv5, packet service gating and a
+ * run-long bearer controlled through a separate data request (APSL 2.0).
+ * JopangJovan/hackios-xnu-kernel-umi (APSL 2.0): paired EFS snapshots from the
+ * RAM system image and an in-place MHI handoff. dekefake/hackios-op8pro
+ * (APSL 2.0): service the periodic EFS exchange and discard writes.
+ * Sahara continuation follows the image-transfer loops of both ports.
+ * DMS Get Software Version follows dekefake/hackios-op8pro's SDX55 notes.
  */
 #include <sys/hakios.idle.h>
+#include <sys/hakios.munch_commcenter.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <net/if.h>
+#include <net/kpi_interface.h>
+#include <net/if_var_private.h>
 #include <machine/machine_routines.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 #include <stdarg.h>
 
+#include <sys/hakios.munch_modem_clients.h>
+
+extern void hakios_munch_modem_progress(const char *format, ...) __printflike(1, 2);
+extern void hakios_munch_modem_watch_stage(const char *stage);
+extern void hakios_munch_modem_heartbeat(uint64_t events);
 extern bool hakios_munch_modem_bar_live(vm_offset_t mapping, uint32_t offset);
 extern void hakios_munch_modem_bhi_fingerprint(const char *label, const uint8_t *image, size_t size);
 extern void hakios_munch_modem_bhi_before(void);
 extern void hakios_munch_modem_bhi_after(uint64_t address, vm_offset_t va, uint64_t physical, size_t size, bool diagnostics);
 extern void hakios_munch_modem_boot_status(const char *step, bool ok);
 extern int hakios_munch_modem_inputs(void);
+extern int hakios_munch_modem_sample_inputs(void);
+extern bool hakios_munch_modem_irq_ready(void);
+extern void hakios_munch_modem_irq_stop(void);
+extern uint32_t hakios_munch_modem_irq_count(void);
+extern bool hakios_munch_modem_irq_wait(uint32_t seen, uint32_t wait_ms);
 static bool manifest_enabled;
+static bool sahara_dump_enabled;
+static bool x55_done_cycle_enabled;
+static bool x55_mission_wait_enabled;
+static bool x55_mission_cycle_enabled;
+static bool x55_mission_l0;
+static uint32_t x55_sahara_echo_mode;
+static bool x55_sim_profile;
+#ifndef HAKIOS_MODEM
+static bool x55_cellular_running, x55_stop_requested;
+#endif
 extern uint64_t kvtophys(vm_offset_t va);
 extern kern_return_t thread_terminate(thread_t thread);
 
@@ -160,6 +202,7 @@ struct hk_mhi {
 
 	bool allocated, powered, mission, failed;
 	bool mission_told;		/* the device's own event says its mission has begun (the register says it earlier) */
+	bool amss_event;
 	unsigned rung_again;		/* doorbells rung again for a command not completed */
 	volatile uint32_t ee, state;	/* as the device last said */
 	volatile uint32_t sfr_status;	/* the completion code of the last MHI_CMD_SFR_CFG; 0: none yet */
@@ -190,7 +233,6 @@ struct hk_mhi {
 /* Memory for everything, once (it is kept for the next power-up). 0, or an errno. */
 int	hk_mhi_init(struct hk_mhi *host, const struct hk_mhi_ops *ops, void *context, const struct hk_mhi_config *config);
 /* The device booted into its mission (the channels for it started): 0, or an errno. */
-int	hk_mhi_power_up(struct hk_mhi *host);
 /* With no_bhie: the device is in its mission (EE AMSS) after its SBL: the channels for it started. 0, or an errno. */
 int	hk_mhi_start_mission(struct hk_mhi *host);
 /* A buffer for the device's failure reason string (MHI_CMD_SFR_CFG). 0, or an errno. */
@@ -552,7 +594,7 @@ device_state(struct hk_mhi *h)
 static uint32_t
 device_ee(struct hk_mhi *h)
 {
-	return (h->bhi != 0 ? rd(h, h->bhi + MHI_BHI_EXECENV) : ~0u);
+	return (h->bhi != 0 && h->bhi != UINT32_MAX ? rd(h, h->bhi + MHI_BHI_EXECENV) : UINT32_MAX);
 }
 
 static void
@@ -630,7 +672,7 @@ state_changed(struct hk_mhi *h, uint32_t state)
  * elements given back. Datagrams are handed on without the lock (an ops->receive() that is under
  * way leaves the ring to its caller, who looks again).
  */
-static void
+static bool
 service_ring(struct hk_mhi *h, unsigned e, unsigned budget)
 {
 	struct hk_mhi_ring *r = &h->events[e];
@@ -640,7 +682,7 @@ service_ring(struct hk_mhi *h, unsigned e, unsigned budget)
 
 	if (h->event_busy[e]) {
 		h->event_again[e] = true;
-		return;
+		return false;
 	}
 	h->event_busy[e] = true;
 	do {
@@ -677,6 +719,7 @@ service_ring(struct hk_mhi *h, unsigned e, unsigned budget)
 					h->mission = told_mission = true;
 				}
 				h->mission_told |= in_mission(code);
+				h->amss_event = code == HK_MHI_EE_AMSS;
 				told_rddm |= code == HK_MHI_EE_RDDM;
 				break;
 			case MHI_TYPE_CMD_DONE: {
@@ -744,6 +787,9 @@ service_ring(struct hk_mhi *h, unsigned e, unsigned budget)
 						h->ops->receive(h->context, number, buffer, got);
 						h->ops->lock(h->context);
 					}
+					if (sahara_dump_enabled && h->config.no_bhie && number == 3) {
+						bzero(buffer, ch->buffer_length);
+					}
 					/* the buffer back on the ring */
 					write_element(element(&ch->ring, ch->ring.wp), where, ch->buffer_length,
 					    MHI_TRE_IEOT | MHI_TYPE_TRANSFER << 16);
@@ -794,6 +840,7 @@ service_ring(struct hk_mhi *h, unsigned e, unsigned budget)
 		}
 		h->ops->lock(h->context);
 	}
+	return budget != 0 && processed >= budget;
 }
 
 /*
@@ -830,17 +877,20 @@ service_bhi(struct hk_mhi *h)
 	}
 }
 
-static void
+static bool
 service_all(struct hk_mhi *h, unsigned budget)
 {
+	bool saturated = false;
+
 	service_bhi(h);
 	if (h->channel_doorbells != 0) {		/* (the rings are the device's to write once the MMIO is set up) */
 		for (unsigned e = 0; e < h->config.event_count; e++) {
 			if (!h->config.events[e].offload) {
-				service_ring(h, e, budget);
+				saturated |= service_ring(h, e, budget);
 			}
 		}
 	}
+	return saturated;
 }
 
 void
@@ -1111,12 +1161,34 @@ transaction(struct hk_mhi *h)
 	return (number);
 }
 
+/* Republish the register bases without changing live ring indices. */
+static void
+publish_mhi_contexts(struct hk_mhi *h)
+{
+	device_fence();
+
+	wr(h, MHI_REG_CCABAP + 4, (uint32_t)(h->channel_contexts_address >> 32));
+	wr(h, MHI_REG_CCABAP, (uint32_t)h->channel_contexts_address);
+	wr(h, MHI_REG_ECABAP + 4, (uint32_t)(h->event_contexts_address >> 32));
+	wr(h, MHI_REG_ECABAP, (uint32_t)h->event_contexts_address);
+	wr(h, MHI_REG_CRCBAP + 4, (uint32_t)(h->command_context_address >> 32));
+	wr(h, MHI_REG_CRCBAP, (uint32_t)h->command_context_address);
+	wr(h, MHI_REG_CTRLBASE + 4, (uint32_t)(h->config.iova_start >> 32));
+	wr(h, MHI_REG_CTRLBASE, (uint32_t)h->config.iova_start);
+	wr(h, MHI_REG_CTRLLIMIT + 4, (uint32_t)(h->config.iova_stop >> 32));
+	wr(h, MHI_REG_CTRLLIMIT, (uint32_t)h->config.iova_stop);
+	wr(h, MHI_REG_DATABASE + 4, (uint32_t)(h->config.iova_start >> 32));
+	wr(h, MHI_REG_DATABASE, (uint32_t)h->config.iova_start);
+	wr(h, MHI_REG_DATALIMIT + 4, (uint32_t)(h->config.iova_stop >> 32));
+	wr(h, MHI_REG_DATALIMIT, (uint32_t)h->config.iova_stop);
+	uint32_t cfg = rd(h, MHI_REG_MHICFG);
+	wr(h, MHI_REG_MHICFG, (cfg & 0x0000ffffu) | h->config.event_count << 16 | h->config.hw_event_rings << 24);	/* event rings, the last hw_event_rings of them the hardware's (NER, NHWER) */
+}
+
 /* The device's contexts and doorbells, given the device in READY. */
 static void
 setup_mmio(struct hk_mhi *h)
 {
-	uint32_t cfg;
-
 	h->channel_doorbells = rd(h, MHI_REG_CHDBOFF);
 	h->event_doorbells = rd(h, MHI_REG_ERDBOFF);
 	/* the contexts as at the beginning: no channel enabled, the event rings full of room, the command ring empty */
@@ -1154,24 +1226,7 @@ setup_mmio(struct hk_mhi *h)
 	put64(h->command_context + CTX_RLEN, (uint64_t)h->commands.elements * MHI_ELEMENT);
 	put64(h->command_context + CTX_RP, h->commands.address);
 	put64(h->command_context + CTX_WP, h->commands.address);
-	device_fence();
-
-	wr(h, MHI_REG_CCABAP + 4, (uint32_t)(h->channel_contexts_address >> 32));
-	wr(h, MHI_REG_CCABAP, (uint32_t)h->channel_contexts_address);
-	wr(h, MHI_REG_ECABAP + 4, (uint32_t)(h->event_contexts_address >> 32));
-	wr(h, MHI_REG_ECABAP, (uint32_t)h->event_contexts_address);
-	wr(h, MHI_REG_CRCBAP + 4, (uint32_t)(h->command_context_address >> 32));
-	wr(h, MHI_REG_CRCBAP, (uint32_t)h->command_context_address);
-	wr(h, MHI_REG_CTRLBASE + 4, (uint32_t)(h->config.iova_start >> 32));
-	wr(h, MHI_REG_CTRLBASE, (uint32_t)h->config.iova_start);
-	wr(h, MHI_REG_CTRLLIMIT + 4, (uint32_t)(h->config.iova_stop >> 32));
-	wr(h, MHI_REG_CTRLLIMIT, (uint32_t)h->config.iova_stop);
-	wr(h, MHI_REG_DATABASE + 4, (uint32_t)(h->config.iova_start >> 32));
-	wr(h, MHI_REG_DATABASE, (uint32_t)h->config.iova_start);
-	wr(h, MHI_REG_DATALIMIT + 4, (uint32_t)(h->config.iova_stop >> 32));
-	wr(h, MHI_REG_DATALIMIT, (uint32_t)h->config.iova_stop);
-	cfg = rd(h, MHI_REG_MHICFG);
-	wr(h, MHI_REG_MHICFG, (cfg & 0x0000ffffu) | h->config.event_count << 16 | h->config.hw_event_rings << 24);	/* event rings, the last hw_event_rings of them the hardware's (NER, NHWER) */
+	publish_mhi_contexts(h);
 }
 
 /* MHICTRL.RESET, and until the device has cleared it. 0, or ETIMEDOUT. */
@@ -1182,8 +1237,74 @@ device_reset(struct hk_mhi *h)
 	return (wait_for(h, reset_done, h->config.timeout_ms));
 }
 
-int
-hk_mhi_power_up(struct hk_mhi *h)
+/* Resume the SBL/AMSS host interface after the RC cycle. Reuse mapped
+ * contexts in active states, and publish fresh rings only in READY. */
+static int
+hk_mhi_after_done(struct hk_mhi *h)
+{
+	int error = EIO;
+	bool wake_held = false;
+
+	h->ops->lock(h->context);
+	uint32_t status = rd(h, MHI_REG_MHISTATUS);
+	uint32_t state = (status >> 8) & 0xff;
+	uint32_t ee = device_ee(h);
+
+	if ((ee != HK_MHI_EE_SBL && ee != HK_MHI_EE_AMSS) ||
+	    (status & MHI_STATUS_SYSERR) || state < HK_MHI_STATE_READY || state > HK_MHI_STATE_M3) {
+		goto out;
+	}
+	h->state = state;
+	h->ee = ee;
+	h->mission = h->mission_told = h->amss_event = h->failed = false;
+	h->channel_doorbells = rd(h, MHI_REG_CHDBOFF);
+	h->event_doorbells = rd(h, MHI_REG_ERDBOFF);
+	if (!h->channel_doorbells || h->channel_doorbells == UINT32_MAX ||
+	    !h->event_doorbells || h->event_doorbells == UINT32_MAX) {
+		goto out;
+	}
+	if (state == HK_MHI_STATE_READY) {
+		if (!ready(h)) {
+			goto out;
+		}
+		setup_mmio(h);
+		for (unsigned e = 0; e < h->config.event_count; e++) {
+			if (!h->config.events[e].offload) {
+				doorbell(h, h->event_doorbells + 8 * e, element_address(&h->events[e], h->events[e].wp));
+			}
+		}
+	} else if (rd(h, MHI_REG_CCABAP) != (uint32_t)h->channel_contexts_address ||
+	    rd(h, MHI_REG_ECABAP) != (uint32_t)h->event_contexts_address ||
+	    rd(h, MHI_REG_CRCBAP) != (uint32_t)h->command_context_address ||
+	    rd(h, MHI_REG_CTRLBASE) != (uint32_t)h->config.iova_start) {
+		publish_mhi_contexts(h);
+	}
+	if (state != HK_MHI_STATE_READY) {
+		if (h->wakes++ == 0) {
+			doorbell(h, h->channel_doorbells + 8 * MHI_WAKE_DOORBELL, 1);
+		}
+		wake_held = true;
+	}
+	if (state == HK_MHI_STATE_M3 || state == HK_MHI_STATE_READY) {
+		set_state(h, HK_MHI_STATE_M0);
+	}
+	if (wait_for(h, device_awake, h->config.timeout_ms) != 0 || h->failed) {
+		goto out;
+	}
+	hakios_munch_modem_progress("DONE cycle: MHI M0, EE %u", device_ee(h));
+	if (wait_for(h, mission, h->config.timeout_ms) == 0 && !h->failed && device_ee(h) == HK_MHI_EE_AMSS) {
+		error = 0;
+	}
+out:
+	if (wake_held && --h->wakes == 0) {
+		doorbell(h, h->channel_doorbells + 8 * MHI_WAKE_DOORBELL, 0);
+	}
+	h->ops->unlock(h->context);
+	return error;
+}
+
+static int
+hk_mhi_power_up(struct hk_mhi *h, bool mission_only)
 {
 	uint32_t ee, status;
 	uint64_t began = now_ms(h);
@@ -1196,7 +1317,7 @@ hk_mhi_power_up(struct hk_mhi *h)
 	}
 	h->ops->lock(h->context);
 	h->powered = true;
-	h->mission = h->failed = h->mission_told = false;
+	h->mission = h->failed = h->mission_told = h->amss_event = false;
 	h->wakes = 0;
 	h->channel_doorbells = h->event_doorbells = 0;
 	h->bhi = rd(h, MHI_REG_BHIOFF);
@@ -1206,8 +1327,10 @@ hk_mhi_power_up(struct hk_mhi *h)
 		error = ENODEV;
 		goto out;
 	}
-	for (uint32_t at = MHI_BHIE_RXVECADDR_LOW; at < MHI_BHIE_RXVECSTATUS; at += 4) {
-		wr(h, h->bhie + at, 0);			/* (no crash dump is asked for) */
+	if (!mission_only && h->bhie != 0 && h->bhie != UINT32_MAX) {
+		for (uint32_t at = MHI_BHIE_RXVECADDR_LOW; at < MHI_BHIE_RXVECSTATUS; at += 4) {
+			wr(h, h->bhie + at, 0);		/* no crash dump is asked for */
+		}
 	}
 	wr(h, h->bhi + MHI_BHI_INTVEC, 0);
 	ee = device_ee(h);
@@ -1215,6 +1338,18 @@ hk_mhi_power_up(struct hk_mhi *h)
 	h->ee = ee;
 	h->state = status >> 8 & 0xff;
 	say(h, "mhi: power-up: EE %u, state %#x (MHISTATUS %#x)", ee, h->state, status);
+	if (mission_only) {
+		if (!h->config.no_bhie || ee != HK_MHI_EE_AMSS || status == UINT32_MAX) {
+			error = ENODEV;
+			goto out;
+		}
+		/* Reset the MHI interface before reusing its mapped contexts. */
+		if (device_reset(h) != 0 || device_ee(h) != HK_MHI_EE_AMSS) {
+			error = EIO;
+			goto out;
+		}
+		goto ready_step;
+	}
 	if (h->state == HK_MHI_STATE_SYS_ERR || (status & MHI_STATUS_SYSERR)) {
 		if (device_reset(h) != 0) {
 			say(h, "mhi: the device stays in its error state");
@@ -1246,6 +1381,7 @@ hk_mhi_power_up(struct hk_mhi *h)
 	wr(h, h->bhi + MHI_BHI_IMGADDR_LOW, (uint32_t)h->image_address);
 	wr(h, h->bhi + MHI_BHI_IMGSIZE, (uint32_t)bhi_size);
 	device_fence();
+	hakios_munch_modem_progress("BHI transfer begin, %zu bytes", bhi_size);
 	wr(h, h->bhi + MHI_BHI_IMGTXDB, transaction(h));
 	if (manifest_enabled) {
 		h->bhi_started = now_ms(h);
@@ -1255,6 +1391,7 @@ hk_mhi_power_up(struct hk_mhi *h)
 		    (unsigned long long)h->image_address, bhi_size, h->bhi_last_status);
 	}
 	loaded = wait_for(h, bhi_done, h->config.timeout_ms) == 0 && (rd(h, h->bhi + MHI_BHI_STATUS) >> 30) == 2;
+	hakios_munch_modem_progress("BHI transfer end, %s", loaded ? "accepted" : "failed");
 	hakios_munch_modem_bhi_after(h->image_address, (vm_offset_t)h->image, 0, h->image_size, manifest_enabled);
 	if (!loaded) {
 		say(h, "mhi: BHI: the boot loader was not taken (BHI_STATUS %#x, error %#x, EE %u)", rd(h, h->bhi + MHI_BHI_STATUS),
@@ -1285,6 +1422,15 @@ ready_step:
 		}
 	}
 	set_state(h, HK_MHI_STATE_M0);
+	if (mission_only) {
+		if (wait_for(h, mission, h->config.timeout_ms) != 0 ||
+		    wait_for(h, awake, h->config.timeout_ms) != 0 ||
+		    wait_for(h, device_awake, h->config.timeout_ms) != 0 ||
+		    h->failed || device_ee(h) != HK_MHI_EE_AMSS) {
+			error = EIO;
+		}
+		goto out;
+	}
 
 	/* 3. in SBL: the whole image, through BHIe */
 	if (wait_for(h, in_sbl, h->config.timeout_ms) != 0 || h->failed) {
@@ -1475,7 +1621,7 @@ hk_mhi_power_down(struct hk_mhi *h)
 	for (unsigned c = 0; c < h->config.channel_count; c++) {
 		h->channels[c].running = false;
 	}
-	h->powered = h->mission = h->mission_told = false;
+	h->powered = h->mission = h->mission_told = h->amss_event = false;
 	h->channel_doorbells = h->event_doorbells = 0;
 	h->wakes = 0;
 	h->ops->unlock(h->context);
@@ -1545,22 +1691,26 @@ hk_mhi_send(struct hk_mhi *h, unsigned number, const void *data, size_t length)
 
 /* ---- wake votes, suspend ---------------------------------------------------------------------------- */
 
+/* Caller holds the MHI lock. */
+static bool
+mhi_wake_vote(struct hk_mhi *h)
+{
+	if (!h->powered || h->channel_doorbells == 0) {
+		return false;
+	}
+	if (h->wakes++ == 0) {
+		doorbell(h, h->channel_doorbells + 8 * MHI_WAKE_DOORBELL, 1);
+	}
+	return true;
+}
+
 int
 hk_mhi_wake_get(struct hk_mhi *h)
 {
 	int error = 0;
 
 	h->ops->lock(h->context);
-	if (!h->powered || h->channel_doorbells == 0) {
-		h->ops->unlock(h->context);
-		return (0);
-	}
-	if (h->wakes++ == 0) {
-		doorbell(h, h->channel_doorbells + 8 * MHI_WAKE_DOORBELL, 1);
-	}
-	if (h->state == HK_MHI_STATE_M3) {
-		;				/* (suspended: hk_mhi_resume() is what brings it back) */
-	} else if (h->state != HK_MHI_STATE_M0) {
+	if (mhi_wake_vote(h) && h->state != HK_MHI_STATE_M0 && h->state != HK_MHI_STATE_M3) {
 		error = wait_for(h, awake, h->config.timeout_ms);
 	}
 	h->ops->unlock(h->context);
@@ -1600,6 +1750,89 @@ hk_mhi_suspend(struct hk_mhi *h)
 	}
 	h->ops->unlock(h->context);
 	hk_mhi_wake_put(h);
+	return (error);
+}
+
+static bool
+suspendable(struct hk_mhi *h)
+{
+	uint32_t state = device_state(h);
+
+	return h->failed || state == HK_MHI_STATE_M0 || state == HK_MHI_STATE_M1;
+}
+
+/* Use one temporary wake vote to exit M2, and release it as M3 is requested. */
+static int
+hk_mhi_suspend_nowake(struct hk_mhi *h)
+{
+	uint32_t linux_order = 0;
+
+	/*
+	 * munch_modem_m3_linux=0  1: Linux's order (a temporary wake vote, M3 asked, the wake doorbell dropped after).
+	 * Default 0: run115's order, the only one the X55 has taken (M3 in 4 ms): the wake doorbell to 0 first, then
+	 * M3. Run116 (Linux's order): M3 not taken in 2 s.
+	 */
+	PE_parse_boot_argn("munch_modem_m3_linux", &linux_order, sizeof(linux_order));
+	if (!linux_order) {
+		int error;
+
+		h->ops->lock(h->context);
+		if (h->powered && h->channel_doorbells != 0 && h->wakes != 0) {
+			h->wakes = 0;
+			doorbell(h, h->channel_doorbells + 8 * MHI_WAKE_DOORBELL, 0);
+		}
+		/*
+		 * munch_modem_m3_retry_ms=200  The M3 request written again every this many ms within the wait (run115 took
+		 * the first request in 4 ms; run117, the same code and timing, never took one in 2 s).
+		 */
+		uint32_t retry_ms = 200, total = h->config.timeout_ms, asked = 0;
+
+		PE_parse_boot_argn("munch_modem_m3_retry_ms", &retry_ms, sizeof(retry_ms));
+		if (retry_ms == 0 || retry_ms > total) {
+			retry_ms = total;
+		}
+		error = ETIMEDOUT;
+		for (uint32_t spent = 0; spent < total && error == ETIMEDOUT; spent += retry_ms) {
+			set_state(h, HK_MHI_STATE_M3);
+			asked++;
+			error = wait_for(h, suspended, MIN(retry_ms, total - spent));
+		}
+		if (error == 0 && h->failed) {
+			error = EIO;
+		}
+		uint32_t mhistatus = rd(h, MHI_REG_MHISTATUS);
+
+		h->ops->unlock(h->context);
+		hakios_munch_modem_progress("mission M3 asked %u time(s), MHISTATUS %#x", asked, mhistatus);
+		return (error);
+	}
+	h->ops->lock(h->context);
+	if (h->wakes != 0) {
+		h->ops->unlock(h->context);
+		return EBUSY;
+	}
+	if (h->failed || !mhi_wake_vote(h)) {
+		h->ops->unlock(h->context);
+		return EIO;
+	}
+	int error = wait_for(h, suspendable, h->config.timeout_ms);
+
+	if (error == 0 && h->failed) {
+		error = EIO;
+	}
+	if (error != 0 || h->wakes != 1) {
+		h->ops->unlock(h->context);
+		hk_mhi_wake_put(h);
+		return error != 0 ? error : EBUSY;
+	}
+	set_state(h, HK_MHI_STATE_M3);
+	h->wakes--;
+	doorbell(h, h->channel_doorbells + 8 * MHI_WAKE_DOORBELL, 0);
+	error = wait_for(h, suspended, h->config.timeout_ms);
+	if (error == 0 && h->failed) {
+		error = EIO;
+	}
+	h->ops->unlock(h->context);
 	return (error);
 }
 
@@ -1730,6 +1963,27 @@ x55_op_write(void *context, uint32_t offset, uint32_t value)
 	}
 }
 
+/* Three contexts, one command ring, two image allocations, plus the event
+ * rings and a ring and buffers for each channel. */
+static struct {
+	vm_offset_t va;
+	size_t size;
+} x55_boot_dma[7 + HK_MHI_EVENT_RINGS + 2 * HK_MHI_CHANNELS]; /* Includes the mission's SFR buffer. */
+static unsigned x55_boot_dma_count;
+
+/* Called by the modem thread after modem_down() stops DMA and restores the SMMU. */
+void hakios_munch_x55_boot_dma_release(void);
+
+void
+hakios_munch_x55_boot_dma_release(void)
+{
+	while (x55_boot_dma_count != 0) {
+		unsigned i = --x55_boot_dma_count;
+
+		kmem_free(kernel_map, x55_boot_dma[i].va, x55_boot_dma[i].size);
+	}
+}
+
 /*
  * Memory the X55 reaches: kernel memory (the processors' cached view, as the OnePlus 8 Pro's port has it: PCIe 2 is
  * dma-coherent), shown to it page by page through the modem's own SMMU context, write-back cacheable, at addresses that
@@ -1742,10 +1996,14 @@ x55_op_alloc(void *context, size_t size, size_t align, uint64_t *address)
 
 	(void)context;
 	size = (size + 4095) & ~(size_t)4095;
-	if (kmem_alloc(kernel_map, &va, size, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (x55_boot_dma_count == sizeof(x55_boot_dma) / sizeof(x55_boot_dma[0]) ||
+	    kmem_alloc(kernel_map, &va, size, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		x55_say("munch-x55: no %lu KB of memory\n", (unsigned long)(size >> 10));
 		return NULL;
 	}
+	/* A failed SMMU sync can leave a mapping until teardown. */
+	x55_boot_dma[x55_boot_dma_count].va = va;
+	x55_boot_dma[x55_boot_dma_count++].size = size;
 	for (vm_offset_t line = va; line < va + size; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
 	}
@@ -1762,7 +2020,7 @@ x55_op_free(void *context, void *memory, size_t size)
 {
 	(void)context;
 	(void)memory;
-	(void)size;             /* (the window is handed out upwards and given back whole, with the SMMU context) */
+	(void)size;             /* The modem thread releases the entire attempt's DMA after teardown. */
 }
 
 static uint64_t
@@ -1789,10 +2047,23 @@ x55_op_unlock(void *context)
 	lck_mtx_unlock(&x55_mutex);
 }
 
+/* Always let the scheduler run other work on the boot CPU. XNU's
+ * delay_for_interval can spin when the interval is below CPU idle latency. */
+static void
+x55_poll_pause(unsigned ms)
+{
+	static int event;
+
+	hakios_munch_modem_sample_inputs();
+	assert_wait_timeout((event_t)&event, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
 static void
 x55_op_pause(void *context, unsigned microseconds)
 {
 	(void)context;
+	hakios_munch_modem_sample_inputs();
 	delay_for_interval(microseconds, NSEC_PER_USEC);
 }
 
@@ -1830,6 +2101,7 @@ static struct {
 	uint8_t data[SAHARA_QUEUE][SAHARA_PACKET_MAX];
 	uint32_t length[SAHARA_QUEUE], channel[SAHARA_QUEUE];
 	volatile uint32_t head, tail;
+	uint32_t dropped;
 } sahara_in;
 
 static void
@@ -1839,7 +2111,11 @@ x55_op_receive(void *context, unsigned channel, const void *data, size_t length)
 
 	(void)context;
 	if (sahara_in.head - sahara_in.tail >= SAHARA_QUEUE) {
-		x55_say("munch-x55: mhi: a packet of %zu bytes on channel %u dropped\n", length, channel);
+		uint32_t dropped = __atomic_add_fetch(&sahara_in.dropped, 1, __ATOMIC_RELAXED);
+
+		if (dropped == 1 || dropped % 256 == 0) {
+			x55_say("munch-x55: mhi: %u receive packets dropped, last on channel %u\n", dropped, channel);
+		}
 		return;
 	}
 	if (length > SAHARA_PACKET_MAX) {
@@ -1863,21 +2139,55 @@ static const struct hk_mhi_ops x55_ops = {
 enum { SAHARA_HELLO = 1, SAHARA_HELLO_RESP, SAHARA_READ_DATA, SAHARA_END_IMAGE_TX, SAHARA_DONE, SAHARA_DONE_RESP, SAHARA_RESET,
 	SAHARA_RESET_RESP, SAHARA_MEM_DEBUG, SAHARA_MEM_READ, SAHARA_CMD_READY, SAHARA_CMD_SWITCH_MODE, SAHARA_CMD_EXEC,
 	SAHARA_CMD_EXEC_RESP, SAHARA_CMD_EXEC_DATA, SAHARA_64BIT_MEM_DEBUG, SAHARA_64BIT_MEM_READ, SAHARA_READ_DATA64 };
+enum { SAHARA_IMAGE_PENDING, SAHARA_IMAGE_COMPLETE, SAHARA_MEMORY_DEBUG, SAHARA_COMMAND };
 
 #define X55_BHI_MAX 0x200000
 #define X55_MANIFEST_MAX 4096
 #define X55_SAHARA_REQUEST_MAX (256u << 20)
 #define X55_SAHARA_PROGRESS (8u << 20)
-#define X55_SAHARA_QUIET_NS (5ull * NSEC_PER_SEC)
+#define X55_SAHARA_QUIET_SECS 10u
+#define X55_SAHARA_QUIET_NS (X55_SAHARA_QUIET_SECS * NSEC_PER_SEC)
+/* e404 esoc-mdm.h: MDM2AP_STATUS_TIMEOUT_MS after ESOC_IMG_XFER_DONE. */
+#define X55_POST_SAHARA_NS (120u * NSEC_PER_SEC)
+#define X55_SAHARA_DDR_IMAGE 34u
+#define X55_SAHARA_APPS_IMAGE 6u
 #define X55_EMPTY_EFS_SIZE (8u << 20)
 #define SAHARA_MAP_MAX 32
 
 static char bhi_name[40];
 static struct { uint32_t id; char name[sizeof(bhi_name)]; } images[SAHARA_MAP_MAX];
 static unsigned image_count;
+static struct {
+	uint32_t id;
+	const char *name;
+	const uint8_t *data;
+	uint64_t size;
+} efs_images[] = {
+	{ 16, "mdm1m9kefs1.bin", NULL, 0 },
+	{ 17, "mdm1m9kefs2.bin", NULL, 0 },
+	{ 20, "mdm1m9kefs3.bin", NULL, 0 },
+};
+
+bool hakios_munch_x55_sim_init(void);
+
+bool
+hakios_munch_x55_sim_init(void)
+{
+	uint32_t enabled = 0;
+	char flash_root[32];
+
+	/* munch_modem_sim=1  Run SIM and signal on the X55 for the RAM boot session. */
+	PE_parse_boot_argn("munch_modem_sim", &enabled, sizeof(enabled));
+	x55_sim_profile = enabled == 1;
+	if (x55_sim_profile && PE_parse_boot_arg_str("root_apfs", flash_root, sizeof(flash_root))) {
+		x55_sim_profile = false;
+		x55_say("munch-x55: SIM profile requires a RAM system image\n");
+	}
+	return x55_sim_profile;
+}
 
 static bool
-empty_efs(uint32_t id)
+efs_id(uint32_t id)
 {
 	return id == 16 || id == 17 || id == 20;
 }
@@ -1900,12 +2210,129 @@ firmware_name(const char *name, unsigned length)
 	return true;
 }
 
+/* A single modem thread submits reads. The callout owns its request and
+ * results, even if the submitter leaves on timeout. No caller's stack
+ * or EFS table is accessible from a late completion. */
+static LCK_GRP_DECLARE(x55_image_lck_grp, "x55_image");
+static LCK_MTX_DECLARE(x55_image_lock, &x55_image_lck_grp);
+static thread_call_t x55_image_call;
+static struct {
+	char dir[16], name[160];
+	const uint8_t *data;
+	uint64_t size;
+	int disk;
+	bool pending;
+} x55_image_request;
+
+static void
+x55_image_worker(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	char dir[sizeof(x55_image_request.dir)], name[sizeof(x55_image_request.name)];
+	uint64_t size = 0;
+	int disk = -1;
+	const uint8_t *data;
+
+	lck_mtx_lock(&x55_image_lock);
+	strlcpy(dir, x55_image_request.dir, sizeof(dir));
+	strlcpy(name, x55_image_request.name, sizeof(name));
+	lck_mtx_unlock(&x55_image_lock);
+	data = hakios_image_file(dir, name, &size, &disk);
+
+	lck_mtx_lock(&x55_image_lock);
+	x55_image_request.data = data;
+	x55_image_request.size = size;
+	x55_image_request.disk = disk;
+	x55_image_request.pending = false;
+	wakeup(&x55_image_request);
+	lck_mtx_unlock(&x55_image_lock);
+}
+
+void hakios_munch_x55_image_init(void);
+const uint8_t *hakios_munch_x55_image_read(const char *dir, const char *name, uint64_t *size, int *disk, unsigned timeout_ms, bool *timed_out);
+
+void
+hakios_munch_x55_image_init(void)
+{
+	x55_image_call = thread_call_allocate_with_options(x55_image_worker, NULL, THREAD_CALL_PRIORITY_KERNEL,
+	    THREAD_CALL_OPTIONS_ONCE);
+}
+
+const uint8_t *
+hakios_munch_x55_image_read(const char *dir, const char *name, uint64_t *size, int *disk, unsigned timeout_ms, bool *timed_out)
+{
+	const uint8_t *data = NULL;
+	uint64_t deadline;
+	bool expired = false;
+
+	*size = 0;
+	if (disk != NULL) {
+		*disk = -1;
+	}
+	if (timed_out != NULL) {
+		*timed_out = false;
+	}
+	if (x55_image_call == NULL || strlen(dir) >= sizeof(x55_image_request.dir) ||
+	    strlen(name) >= sizeof(x55_image_request.name)) {
+		return NULL;
+	}
+	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+	lck_mtx_lock(&x55_image_lock);
+	if (x55_image_request.pending) {
+		lck_mtx_unlock(&x55_image_lock);
+		if (timed_out != NULL) {
+			*timed_out = true;
+		}
+		return NULL;
+	}
+	strlcpy(x55_image_request.dir, dir, sizeof(x55_image_request.dir));
+	strlcpy(x55_image_request.name, name, sizeof(x55_image_request.name));
+	x55_image_request.pending = true;
+	thread_call_enter(x55_image_call);
+	while (x55_image_request.pending) {
+		if (lck_mtx_sleep_deadline(&x55_image_lock, LCK_SLEEP_DEFAULT, (event_t)&x55_image_request,
+		    THREAD_UNINT, deadline) == THREAD_TIMED_OUT) {
+			expired = true;
+			break;
+		}
+	}
+	if (!expired) {
+		data = x55_image_request.data;
+		*size = x55_image_request.size;
+		if (disk != NULL) {
+			*disk = x55_image_request.disk;
+		}
+	}
+	lck_mtx_unlock(&x55_image_lock);
+	if (timed_out != NULL) {
+		*timed_out = expired;
+	}
+	if (expired) {
+		hakios_munch_modem_progress("RAM image worker timed out after %u ms", timeout_ms);
+	}
+	return data;
+}
+
+static const uint8_t *
+boot_image_read(const char *name, uint64_t *size, int *disk, bool *timed_out)
+{
+	uint64_t started = mach_absolute_time(), ns;
+	const uint8_t *data;
+
+	*size = 0;
+	hakios_munch_modem_progress("firmware read begin: %s", name);
+	data = hakios_munch_x55_image_read("fw/sdx55m", name, size, disk, 5000, timed_out);
+	absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
+	hakios_munch_modem_progress("firmware read end: %s, %llu bytes, %llu ms, %s",
+	    name, *size, ns / NSEC_PER_MSEC, data != NULL ? "ready" : "unavailable");
+	return data;
+}
+
 /* fw/sdx55m/sahara.txt: "bhi FILE", "ID FILE", "ID zero" for empty EFS, and '#' comments. */
 static bool
 config_load(void)
 {
 	uint64_t size = 0;
-	const char *text = (const char *)hakios_image_file("fw/sdx55m", "sahara.txt", &size, NULL), *end;
+	const char *text = (const char *)boot_image_read("sahara.txt", &size, NULL, NULL), *end;
 	unsigned line = 0;
 
 	image_count = 0;
@@ -1967,7 +2394,7 @@ config_load(void)
 			id = id * 10 + digit;
 		}
 		if (id == 0 || image_count == SAHARA_MAP_MAX ||
-		    (empty_efs(id) ? (length != 4 || memcmp(name, "zero", 4)) : !firmware_name(name, length))) {
+		    (efs_id(id) ? (length != 4 || memcmp(name, "zero", 4)) : !firmware_name(name, length))) {
 			goto invalid;
 		}
 		for (unsigned i = 0; i < image_count; i++) {
@@ -1994,9 +2421,8 @@ invalid:
 static const uint8_t *
 image_named(const char *name, uint64_t *size)
 {
-	*size = 0;
 	/* The image cache owns this buffer for the lifetime of the RAM image. */
-	return hakios_image_file("fw/sdx55m", name, size, NULL);
+	return boot_image_read(name, size, NULL, NULL);
 }
 
 static const uint8_t *
@@ -2007,8 +2433,15 @@ mdm_image(uint32_t id, const char **name, uint64_t *size)
 			const uint8_t *data;
 
 			*name = images[i].name;
-			if (empty_efs(id)) {
+			if (efs_id(id)) {
 				*size = X55_EMPTY_EFS_SIZE;
+				for (unsigned e = 0; e < sizeof(efs_images) / sizeof(efs_images[0]); e++) {
+					if (efs_images[e].id == id && efs_images[e].data != NULL) {
+						*name = efs_images[e].name;
+						*size = efs_images[e].size;
+						return efs_images[e].data;
+					}
+				}
 				return NULL;
 			}
 			data = image_named(*name, size);
@@ -2020,6 +2453,54 @@ mdm_image(uint32_t id, const char **name, uint64_t *size)
 	}
 	x55_say("munch-x55: 5: Sahara ID %u is missing from sahara.txt\n", id);
 	return NULL;
+}
+
+static bool
+efs_images_ready(void)
+{
+	for (unsigned i = 0; i < sizeof(efs_images) / sizeof(efs_images[0]); i++) {
+		int disk = -1;
+		bool timed_out;
+
+		efs_images[i].data = boot_image_read(efs_images[i].name, &efs_images[i].size, &disk, &timed_out);
+		if (timed_out) {
+			x55_say("munch-x55: Sahara EFS preflight timed out at image %u\n", efs_images[i].id);
+			return false;
+		}
+		if (efs_images[i].data != NULL &&
+		    (disk != 0 || efs_images[i].size < 512 || efs_images[i].size > X55_EMPTY_EFS_SIZE)) {
+			x55_say("munch-x55: Sahara EFS id %u invalid RAM system image entry\n", efs_images[i].id);
+			return false;
+		}
+	}
+	if ((efs_images[0].data == NULL) != (efs_images[1].data == NULL) ||
+	    (efs_images[0].data == NULL && efs_images[2].data != NULL)) {
+		x55_say("munch-x55: Sahara EFS snapshot set is incomplete\n");
+		return false;
+	}
+	for (unsigned i = 0; i < sizeof(efs_images) / sizeof(efs_images[0]); i++) {
+		x55_say("munch-x55: Sahara EFS id %u source %s\n", efs_images[i].id,
+		    efs_images[i].data != NULL ? "private RAM image" : "synthetic zeroes");
+	}
+	return true;
+}
+
+/* Both transports use the same validated manifest and read-only RAM image. */
+const uint8_t *hakios_munch_x55_manifest_image(uint32_t id, const char **name, uint64_t *size);
+bool hakios_munch_x55_efs_ready(void);
+
+const uint8_t *
+hakios_munch_x55_manifest_image(uint32_t id, const char **name, uint64_t *size)
+{
+	*name = NULL;
+	*size = 0;
+	return mdm_image(id, name, size);
+}
+
+bool
+hakios_munch_x55_efs_ready(void)
+{
+	return efs_images_ready();
 }
 
 /* Preflight the optional manifest and SBL before modem reset or PCIe setup. */
@@ -2035,6 +2516,9 @@ hakios_munch_x55_images_ready(bool manifest, const uint8_t **sbl, uint64_t *sbl_
 		if (!config_load()) {
 			return false;
 		}
+		if (x55_sim_profile && !efs_images_ready()) {
+			return false;
+		}
 		name = bhi_name;
 	}
 	*sbl = image_named(name, sbl_size);
@@ -2042,7 +2526,7 @@ hakios_munch_x55_images_ready(bool manifest, const uint8_t **sbl, uint64_t *sbl_
 		x55_say("munch-x55: 4: missing or invalid BHI image in fw/sdx55m\n");
 		return false;
 	}
-	if (manifest_enabled) {
+	if (manifest_enabled && !hakios_munch_alt_modem()) {
 		hakios_munch_modem_bhi_fingerprint(name, *sbl, *sbl_size);
 	}
 	return true;
@@ -2054,14 +2538,20 @@ static struct { uint32_t id; char file[32]; } sahara_files[SAHARA_MAP_MAX] = {
 	{ 37, "multi_image.mbn" }, { 38, "xbl_cfg.elf" }, { 41, "devcfg.mbn" }, { 33, "hyp.mbn" }, { 16, "zero" }, { 17, "zero" },
 	{ 20, "zero" }, { 40, "apdp.mbn" }, { 42, "sec.elf" }, { 29, "acdb.mbn" }, { 6, "apps.mbn" },
 };
-static unsigned sahara_mapped = 17;
+#define SAHARA_LEGACY_IMAGES 17
+static unsigned sahara_mapped = SAHARA_LEGACY_IMAGES;
 static const char *const sahara_candidates[] = { "apdp.mbn", "sec.elf", "acdb.mbn", "apps.mbn" };
 
 static struct {
 	uint32_t served_images;
-	uint64_t bytes;
-	bool done, finished;
-	uint32_t unknown, active_id;
+	uint64_t bytes, deadline, complete_at;
+	bool done, finished, images_complete, final_image, restart, awaiting_done, next_image, ddr_grace;
+	bool mission_pending, mission_ready, mission_wait_failed, wake_held;
+	bool cycle_pending;
+	uint32_t unknown, active_id, mode;
+	unsigned read_commands;
+	unsigned rx_control[SAHARA_READ_DATA64 + 1], tx_control[SAHARA_READ_DATA64 + 1];
+	const char *failure;
 	const char *active_name;
 	const uint8_t *active_data;
 	uint64_t active_size;
@@ -2083,8 +2573,14 @@ sahara_word_packet(uint32_t cmd, const uint32_t *words, uint32_t count)
 	for (uint32_t i = 0; i < count && i < 14; i++) {
 		packet[2 + i] = words[i];
 	}
+	unsigned seen = ++sahara.tx_control[cmd <= SAHARA_READ_DATA64 ? cmd : 0];
+
+	if (seen <= 32 || seen % 128 == 0) {
+		hakios_munch_modem_progress("Sahara TX command %u, %u bytes", cmd, packet[1]);
+	}
 	if (sahara_send(packet, 8 + 4 * count) != 0) {
 		x55_say("munch-x55: sahara: sending command %u failed\n", cmd);
+		sahara.done = true;
 	}
 }
 
@@ -2118,11 +2614,11 @@ legacy_image_name(uint32_t id)
 static void
 sahara_read_data(uint32_t id, uint64_t offset, uint64_t length)
 {
-	const bool synthetic = empty_efs(id);
+	const bool efs = efs_id(id);
 	const char *file = NULL;
 	const uint8_t *image = NULL;
 	uint64_t size = 0;
-	uint64_t sent = 0;
+	uint64_t sent = 0, pause_at = x55_op_nanoseconds(NULL) + 8 * NSEC_PER_MSEC;
 	static uint8_t chunk[0x2000];
 	static unsigned logged;
 
@@ -2137,7 +2633,7 @@ sahara_read_data(uint32_t id, uint64_t offset, uint64_t length)
 		image = mdm_image(id, &file, &size);
 	} else {
 		file = legacy_image_name(id);
-		if (synthetic) {
+		if (efs) {
 			size = X55_EMPTY_EFS_SIZE;
 		} else if (file != NULL) {
 			image = image_named(file, &size);
@@ -2148,7 +2644,7 @@ sahara_read_data(uint32_t id, uint64_t offset, uint64_t length)
 		sahara.unknown = id;
 		goto failed;
 	}
-	if (image == NULL && !synthetic) {
+	if (image == NULL && !efs) {
 		x55_say("munch-x55: sahara: no firmware for image %u in fw/sdx55m\n", id);
 		goto failed;
 	}
@@ -2167,7 +2663,19 @@ sahara_read_data(uint32_t id, uint64_t offset, uint64_t length)
 	while (length > 0) {
 		uint64_t take = length < sizeof(chunk) ? length : sizeof(chunk);
 		uint64_t have = offset >= size ? 0 : (size - offset < take ? size - offset : take);
+		uint64_t now = x55_op_nanoseconds(NULL);
 
+		if (now >= sahara.deadline) {
+			hakios_munch_modem_progress("Sahara deadline expired during image transfer");
+			sahara.failure = "Sahara overall deadline";
+			sahara.done = true;
+			return;
+		}
+		if (now >= pause_at) {
+			x55_poll_pause(1);
+			pause_at = x55_op_nanoseconds(NULL) + 8 * NSEC_PER_MSEC;
+			continue;
+		}
 		memset(chunk, 0, (size_t)take);
 		if (image != NULL && have > 0) {
 			memcpy(chunk, image + offset, (size_t)have);
@@ -2194,86 +2702,1227 @@ failed:
 	sahara.done = true;
 }
 
+/* The table layout is shared with mission EFS. Boot reads use the framing in
+ * op8pro tools/sahara_dump.py, including the 24-byte MEMORY_READ_64. */
+#define SAHARA_DUMP_ENTRIES 128u
+#define SAHARA_DUMP_CHUNK 4096u
+#define SAHARA_DUMP_REGION_MAX (64u << 10)
+#define SAHARA_DUMP_BUDGET (1u << 20) /* Includes table reads and aliases within DDRCS0. */
+#define SAHARA_DUMP_DIAGNOSTIC_RANK 3u
+#define SAHARA_DUMP_TIME_NS (12u * NSEC_PER_SEC)
+#define SAHARA_DUMP_RESET_NS (500u * NSEC_PER_MSEC)
+/* e404 smem.c legacy global heap and microdump_collector.c's MSS0 item. */
+#define X55_SMEM_HEADER 208u
+#define X55_SMEM_TOC_ENTRY 16u
+#define X55_SMEM_TOC_END (X55_SMEM_HEADER + 512u * X55_SMEM_TOC_ENTRY)
+#define X55_SMEM_MSS0 421u
+#define X55_SMEM_REASON_MAX 512u
+/* Modem-side SDX55 smem_mem extent in Qualcomm's qcom-sdx55.dtsi.
+ * Use it only when an announced DDRCS0 fully contains the extent. */
+#define X55_SMEM_SDX55_BASE 0x8fe40000u
+#define X55_SMEM_SDX55_SIZE 0x000c0000u
+/* Version 12 global partition directory and allocation metadata. */
+#define X55_SMEM_PTABLE_SIZE 4096u
+#define X55_SMEM_PTABLE_HEADER 32u
+#define X55_SMEM_PTABLE_ENTRY 48u
+#define X55_SMEM_PART_HEADER 32u
+#define X55_SMEM_ALLOC_HEADER 16u
+#define X55_SMEM_MAX_ALLOC_HEADERS 128u
+#define X55_SMEM_GLOBAL_HOSTS 0xfffefffeu
+
+enum sahara_dump_phase {
+	DUMP_IDLE, DUMP_ANNOUNCE, DUMP_TABLE, DUMP_REGION,
+	DUMP_SMEM_HEADER, DUMP_SMEM_TOC, DUMP_SMEM_PTABLE, DUMP_SMEM_PART,
+	DUMP_SMEM_ALLOC, DUMP_SMEM_REASON, DUMP_RESET
+};
+enum sahara_dump_kind {
+	DUMP_LEGACY, DUMP_RST_STAT, DUMP_PMIC_PON, DUMP_PMON_HIS, DUMP_FSM_STS,
+	DUMP_FSM_CTRL, DUMP_PBUS_LOG, DUMP_SCRIPT, DUMP_DDR, DUMP_SMEM
+};
+static const struct {
+	const char *name;
+	uint32_t max_size;
+} sahara_diagnostics[] = {
+	[DUMP_RST_STAT] = { "RST_STAT", 4 },
+	[DUMP_PMIC_PON] = { "PMIC_PON", 8 },
+	[DUMP_PMON_HIS] = { "PMON_HIS", 0xcc },
+	[DUMP_FSM_STS] = { "FSM_STS", 4 },
+	[DUMP_FSM_CTRL] = { "FSM_CTRL", 4 },
+	[DUMP_PBUS_LOG] = { "PBUS_LOG", 0x400 },
+	[DUMP_SCRIPT] = { "load.cmm", 4096 },
+	[DUMP_DDR] = { "DDRCS0", 0 },
+	[DUMP_SMEM] = { "SMEM", 0 },
+};
+struct sahara_dump_region {
+	uint64_t base;
+	uint32_t size;
+	unsigned rank;
+	enum sahara_dump_kind kind;
+};
+static struct {
+	enum sahara_dump_phase phase;
+	enum sahara_dump_kind kind;
+	bool wide, ddr_ambiguous, smem_ambiguous, smem_cached, smem_tried, alternate;
+	bool got_rst_stat, got_pon_poff;
+	uint32_t rst_stat;
+	uint8_t pon_poff;
+	uint64_t deadline, base;
+	uint64_t ddr_base, ddr_size, smem_base, smem_size, smem_part;
+	uint32_t size, offset, pending, entries, stride, regions, requested, smem_used;
+	uint32_t smem_part_size, smem_uncached_end, smem_cached_end, smem_cacheline, smem_headers;
+	uint8_t scratch[SAHARA_DUMP_ENTRIES * 64];
+	struct sahara_dump_region selected[SAHARA_DUMP_ENTRIES];
+	char line[192], reason[192];
+	unsigned line_length, rank, reason_rank;
+} sahara_dump;
+
+static const char *
+sahara_dump_find(const char *text, const char *word)
+{
+	size_t length = strlen(word);
+
+	for (; *text != '\0'; text++) {
+		if (strncasecmp(text, word, length) == 0) {
+			return text;
+		}
+	}
+	return NULL;
+}
+
+static bool
+sahara_dump_private(const char *text)
+{
+	static const char *const fields[] = {
+		"imei", "imsi", "iccid", "msisdn", "phone", "dial", "sms", "pdu", "apn",
+		"password", "passwd", "user=", "username", "credential", "subscriber", "access point",
+		"ssid", "message body", "text message", "@"
+	};
+
+	for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+		if (sahara_dump_find(text, fields[i])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+sahara_dump_digit(char c)
+{
+	return c >= '0' && c <= '9';
+}
+
+static bool
+sahara_dump_identifier(char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || sahara_dump_digit(c);
+}
+
+static void
+sahara_dump_mask(char *text)
+{
+	/* Cover long digit runs, punctuated numbers and dotted addresses. */
+	for (char *p = text; *p != '\0';) {
+		if (!sahara_dump_digit(*p)) {
+			p++;
+			continue;
+		}
+		char *start = p, *end = p;
+		unsigned digits = 0, dots = 0;
+
+		while (*p != '\0' && (sahara_dump_digit(*p) || strchr(" .:+()-/", *p) != NULL)) {
+			if (sahara_dump_digit(*p)) {
+				digits++;
+				end = p + 1;
+			} else {
+				dots += *p == '.';
+			}
+			p++;
+		}
+		if (digits >= 6 || dots >= 3) {
+			memset(start, '*', (size_t)(end - start));
+		}
+	}
+}
+
+static const char *
+sahara_dump_source(const char *line, const char **end)
+{
+	const char *suffix = sahara_dump_find(line, ".c:");
+	if (suffix == NULL) {
+		suffix = sahara_dump_find(line, ".cpp:");
+	}
+	if (suffix == NULL) {
+		return NULL;
+	}
+	const char *source = suffix, *digits = strchr(suffix, ':') + 1;
+	while (source > line && sahara_dump_identifier(source[-1])) {
+		source--;
+	}
+	for (*end = digits; sahara_dump_digit(**end); (*end)++) {
+	}
+	return source != suffix && suffix - source <= 48 && *end != digits ? source : NULL;
+}
+
+static void
+sahara_dump_line(void)
+{
+	static const char *const classes[] = {
+		"SFR Init: wdog or kernel error suspected.", "modem watchdog", "watchdog", "wdog",
+		"assert", "panic", "exception", "fatal", "timeout", "err_", "failed", "error", "crash", "abort"
+	};
+	char *line = sahara_dump.line;
+	uint32_t length = sahara_dump.line_length;
+
+	if (length >= 8 && length < sizeof(sahara_dump.line)) {
+		line[length] = '\0';
+		if (sahara_dump_private(line)) {
+			goto clear;
+		}
+		const char *kind = sahara_dump_find(line, "ssr:") ? "SSR" : NULL;
+		for (unsigned i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+			if (sahara_dump_find(line, classes[i])) {
+				kind = classes[i];
+				break;
+			}
+		}
+		const char *end = NULL, *source = sahara_dump.alternate ? NULL : sahara_dump_source(line, &end);
+		unsigned rank = sahara_dump.rank + (source != NULL ? 4 : 0) + (kind != NULL ? 1 : 0);
+
+		/* Only render the source location and a fixed failure class. A
+		 * free-form tail may contain traffic or credentials without labels. */
+		if (rank > sahara_dump.reason_rank && (source != NULL || kind != NULL)) {
+			bzero(sahara_dump.reason, sizeof(sahara_dump.reason));
+			if (source != NULL && end - source < 80) {
+				snprintf(sahara_dump.reason, sizeof(sahara_dump.reason), "%.*s%s%s", (int)(end - source), source,
+				    kind != NULL ? " " : "", kind != NULL ? kind : "");
+			} else {
+				snprintf(sahara_dump.reason, sizeof(sahara_dump.reason), "%s", kind != NULL ? kind : "source location redacted");
+			}
+			sahara_dump_mask(sahara_dump.reason);
+			sahara_dump.reason_rank = rank;
+		}
+	}
+clear:
+	if (length != 0) {
+		bzero(line, sizeof(sahara_dump.line));
+	}
+	sahara_dump.line_length = 0;
+}
+
+static uint32_t
+sahara_dump_le32(const uint8_t *p)
+{
+	return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static bool
+sahara_dump_contains(uint64_t base, uint64_t size, uint64_t address, uint64_t length)
+{
+	return address >= base && length <= size && address - base <= size - length;
+}
+
+static void
+sahara_dump_smem_hint(uint64_t address, uint64_t size)
+{
+	if ((address & 3) != 0) {
+		return;
+	}
+	if ((address != 0 && sahara_dump.smem_base != 0 && sahara_dump.smem_base != address) ||
+	    (size != 0 && sahara_dump.smem_size != 0 && sahara_dump.smem_size != size)) {
+		sahara_dump.smem_ambiguous = true;
+		return;
+	}
+	if (address != 0) {
+		sahara_dump.smem_base = address;
+	}
+	if (size != 0) {
+		sahara_dump.smem_size = size;
+	}
+}
+
+static const char *
+sahara_dump_skip_space(const char *p)
+{
+	while (*p == ' ' || *p == '\t') {
+		p++;
+	}
+	return p;
+}
+
+/* Interpret only an explicit SMEM label or a load of an SMEM image. Never
+ * execute PRACTICE commands or treat a DDRCS0 load address as an SMEM hint. */
+static void
+sahara_dump_script_hint(const char *line)
+{
+	static const char *const labels[] = { "smem_base", "smem_start", "smem_addr", "smem", "smem_size" };
+	const char *p = sahara_dump_skip_space(line);
+	bool binary = strncasecmp(p, "data.load.binary ", 17) == 0 || strncasecmp(p, "d.load.binary ", 14) == 0;
+	bool extent = false;
+
+	if (binary) {
+		p = sahara_dump_skip_space(strchr(p, ' '));
+		if (*p == '"') {
+			p++;
+		}
+		if (strncasecmp(p, "smem.bin", 8) != 0) {
+			return;
+		}
+		p += 8;
+		if (*p == '"') {
+			p++;
+		}
+		if (*p != ' ' && *p != '\t') {
+			return;
+		}
+	} else {
+		if (*p == ';') {
+			p = sahara_dump_skip_space(p + 1);
+		}
+		if (*p == '&') {
+			p++;
+		}
+		unsigned i;
+		for (i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+			size_t size = strlen(labels[i]);
+			if (strncasecmp(p, labels[i], size) == 0 && !sahara_dump_identifier(p[size])) {
+				extent = strcmp(labels[i], "smem_size") == 0;
+				p += size;
+				break;
+			}
+		}
+		if (i == sizeof(labels) / sizeof(labels[0])) {
+			return;
+		}
+		p = sahara_dump_skip_space(p);
+		if (*p == '=' || *p == ':') {
+			p++;
+		}
+	}
+	p = sahara_dump_skip_space(p);
+	if ((p[0] == 'A' || p[0] == 'a') && p[1] == ':') {
+		p += 2;
+	}
+	bool prefix = strncasecmp(p, "0x", 2) == 0;
+	if (prefix) {
+		p += 2;
+	}
+	uint64_t address = 0;
+	unsigned digits = 0;
+	for (; ; p++) {
+		unsigned lower = (unsigned char)*p | 0x20u;
+		unsigned nibble = sahara_dump_digit(*p) ? (unsigned)(*p - '0') :
+		    (lower >= 'a' && lower <= 'f' ? lower - 'a' + 10u : 16u);
+		if (nibble >= 16) {
+			break;
+		}
+		if (++digits > 16) {
+			return;
+		}
+		address = (address << 4) | nibble;
+	}
+	if ((prefix ? digits != 0 : digits >= 8) && (*p == '\0' || *p == ' ' || *p == '\t' || *p == ';')) {
+		sahara_dump_smem_hint(extent ? 0 : address, extent ? address : 0);
+	}
+}
+
+static bool
+sahara_dump_power_text(const char *line)
+{
+	static const char *const words[] = { "pbus", "reset", "watchdog", "ps_hold", "kpdpwr", "pmic", "pon", "fault" };
+
+	for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+		if (sahara_dump_find(line, words[i]) != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+sahara_dump_public_word(const char *word, size_t length, bool script)
+{
+	static const char *const diagnostic[] = {
+		"ssr", "mss", "mss0", "modem", "sdx55", "amss", "wdog", "watchdog", "bark", "bite", "fatal", "exception",
+		"assert", "assertion", "failed", "failure", "error", "timeout", "abort", "panic", "crash", "restart", "reset",
+		"warm", "cold", "soft", "hard", "start", "boot", "after", "before", "during", "pbus", "pon", "poff", "pmic",
+		"ps_hold", "kpdpwr", "kpdpwr_n", "resin", "resin_n", "fault", "uvlo", "ovlo", "power", "stage"
+	};
+	static const char *const trace32[] = {
+		"a", "p", "data", "d", "load", "binary", "bin", "elf", "add", "noclear", "nocode", "nosymbol", "verify", "system",
+		"cpu", "cortexa7", "cortexa53", "up", "down", "mode", "attach", "do", "enddo", "return", "area", "create", "select",
+		"print", "mmu", "format", "scan", "on", "off", "global", "local", "private", "map", "dump", "smem", "smem_base",
+		"smem_start", "smem_addr", "smem_size", "ddrcs0", "ocimem", "coderam", "dataram", "msgram", "shrm_mem", "dcc_sram",
+		"dcc_cfg", "pmic_pon", "pmon_his", "pbus_log", "rst_stat", "fsm_sts", "fsm_ctrl", "ipa_gsi", "ipa_iu", "ipa_sram",
+		"ipa_mbox", "ipa_hram", "ipa_seq", "load_cmm"
+	};
+	const char *const *words = script ? trace32 : diagnostic;
+	size_t count = script ? sizeof(trace32) / sizeof(trace32[0]) : sizeof(diagnostic) / sizeof(diagnostic[0]);
+
+	for (size_t i = 0; i < count; i++) {
+		if (strlen(words[i]) == length && strncasecmp(word, words[i], length) == 0) {
+			return true;
+		}
+	}
+	if (script && length == 7 && strncasecmp(word, "msgram", 6) == 0 && word[6] >= '0' && word[6] <= '7') {
+		return true;
+	}
+	for (size_t i = 0; i < length; i++) {
+		if (!sahara_dump_digit(word[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Both firmware text and script comments can contain unrelated data. Keep
+ * diagnostic vocabulary and source locations or Trace32 syntax and operands. */
+static void
+sahara_dump_public_text(char *line, bool script)
+{
+	const char *end = NULL, *source = script || sahara_dump.alternate ? NULL : sahara_dump_source(line, &end);
+
+	for (char *p = line; *p != '\0';) {
+		if (p == source) {
+			p += end - source;
+		} else if (sahara_dump_identifier(*p)) {
+			char *word = p++;
+			while (sahara_dump_identifier(*p)) {
+				p++;
+			}
+			if (script && p - word > 2 && strncasecmp(word, "0x", 2) == 0) {
+				memset(word + 2, '*', (size_t)(p - word - 2));
+			} else if (!sahara_dump_public_word(word, (size_t)(p - word), script)) {
+				memset(word, '*', (size_t)(p - word));
+			}
+		} else {
+			p++;
+		}
+	}
+	sahara_dump_mask(line);
+	if (sahara_dump.alternate) {
+		for (char *p = line; *p != '\0'; p++) {
+			if (sahara_dump_digit(*p)) {
+				*p = '*';
+			}
+		}
+	}
+}
+
+static void
+sahara_dump_text(enum sahara_dump_kind kind, const uint8_t *data, uint32_t size)
+{
+	char *line = sahara_dump.line;
+	unsigned used = 0, lines = 0, limit = kind == DUMP_SCRIPT ? 80 : 16;
+
+	for (uint32_t i = 0; i <= size; i++) {
+		unsigned c = i == size ? 0 : data[i];
+		if ((c >= ' ' && c <= '~') || c == '\t') {
+			if (used < sizeof(sahara_dump.line)) {
+				line[used++] = c == '\t' ? ' ' : (char)c;
+			}
+			continue;
+		}
+		if (used != 0 && used < sizeof(sahara_dump.line)) {
+			line[used] = '\0';
+			if (!sahara_dump_private(line)) {
+				if (kind == DUMP_SCRIPT) {
+					sahara_dump_script_hint(line);
+				}
+				if (sahara_dump.alternate && kind == DUMP_PBUS_LOG) {
+					sahara_dump.line_length = used;
+					sahara_dump_line();
+				}
+				if (!sahara_dump.alternate && lines < limit &&
+				    (kind == DUMP_SCRIPT || sahara_dump_power_text(line))) {
+					sahara_dump_public_text(line, kind == DUMP_SCRIPT);
+					x55_say("munch-x55: sahara: %s: %s\n", sahara_diagnostics[kind].name, line);
+					lines++;
+				}
+			}
+		}
+		used = 0;
+	}
+	bzero(line, sizeof(sahara_dump.line));
+}
+
+static void
+sahara_dump_pon(const char *field, uint8_t bits, const char *const names[8])
+{
+	for (unsigned i = 0; i < 8; i++) {
+		if ((bits & (1u << i)) != 0) {
+			x55_say("munch-x55: sahara: %s bit %u: %s\n", field, i, names[i]);
+		}
+	}
+}
+
+static const char *const sahara_pon_poff_names[8] = {
+	"software reset", "PS_HOLD", "PMIC_WD (watchdog, stage unknown)", "GP1", "GP2",
+	"KPDPWR_AND_RESIN", "RESIN_N", "KPDPWR_N"
+};
+
+static void
+sahara_dump_registers(enum sahara_dump_kind kind, const uint8_t *data, uint32_t size)
+{
+	/* Register bit labels from e404 qpnp-power-on.c. The SDX55 boot dump's
+	 * packing is undocumented here, so the decoded views are conditional. */
+	static const char *const power_on[8] = {
+		"hard reset", "SMPL", "RTC", "DC", "USB", "PON1", "CBL", "KPDPWR"
+	};
+	for (uint32_t offset = 0; !sahara_dump.alternate && offset < size; offset += 16) {
+		static const char hex[] = "0123456789abcdef";
+		char text[16 * 3];
+		uint32_t n = size - offset < 16 ? size - offset : 16;
+
+		for (uint32_t i = 0; i < n; i++) {
+			uint8_t byte = data[offset + i];
+			text[3 * i] = hex[byte >> 4];
+			text[3 * i + 1] = hex[byte & 15];
+			text[3 * i + 2] = ' ';
+		}
+		text[3 * n - 1] = '\0';
+		x55_say("munch-x55: sahara: %s: %s\n", sahara_diagnostics[kind].name, text);
+	}
+	if (kind == DUMP_PMIC_PON && size == 8) {
+		sahara_dump_pon("PMIC_PON if C0-C7, PON", data[0], power_on);
+		x55_say("munch-x55: sahara: PMIC_PON if C0-C7: %s\n", data[2] ? "warm reset" : "no warm reset bit");
+		if (data[7] & 0x80) {
+			sahara_dump.pon_poff = data[5];
+			sahara_dump.got_pon_poff = true;
+			sahara_dump_pon("PMIC_PON if C0-C7, POFF", data[5], sahara_pon_poff_names);
+		} else if (data[7] & 0x60) {
+			x55_say("munch-x55: sahara: PMIC_PON if C0-C7: %s sequence (detail registers absent)\n",
+			    data[7] & 0x40 ? "fault" : "stage-3 reset");
+		}
+	} else if (kind == DUMP_RST_STAT && size == 4) {
+		sahara_dump.rst_stat = sahara_dump_le32(data);
+		sahara_dump.got_rst_stat = true;
+	}
+}
+
+static void
+sahara_dump_finish(bool reset)
+{
+	bool alternate = sahara_dump.alternate;
+
+	if (sahara_dump.reason_rank != 0) {
+		x55_say("munch-x55: sahara: crash reason: %s\n", sahara_dump.reason);
+	} else {
+		x55_say("munch-x55: sahara: crash reason unavailable\n");
+	}
+	bzero(&sahara_dump, sizeof(sahara_dump));
+	if (alternate) {
+		sahara_dump.phase = DUMP_RESET;
+		return;
+	}
+	sahara.failure = "Sahara boot memory debug";
+	if (!reset) {
+		sahara.done = true;
+		return;
+	}
+	sahara_dump.phase = DUMP_RESET;
+	sahara_dump.deadline = x55_op_nanoseconds(NULL) + SAHARA_DUMP_RESET_NS;
+	sahara_word_packet(SAHARA_RESET, NULL, 0);
+}
+
+static void
+sahara_dump_read(void)
+{
+	uint64_t address = sahara_dump.base + sahara_dump.offset;
+	uint32_t left = sahara_dump.size - sahara_dump.offset;
+	uint32_t count = left < SAHARA_DUMP_CHUNK ? left : SAHARA_DUMP_CHUNK;
+	uint32_t words[4] = { (uint32_t)address, count };
+
+	if (count > SAHARA_DUMP_BUDGET - sahara_dump.requested) {
+		x55_say("munch-x55: sahara: memory debug read budget reached\n");
+		sahara_dump_finish(true);
+		return;
+	}
+	sahara_dump.requested += count;
+	sahara_dump.pending = count;
+	if (sahara_dump.alternate) {
+		return;
+	}
+	if (sahara_dump.wide) {
+		words[1] = (uint32_t)(address >> 32);
+		words[2] = count;
+		sahara_word_packet(SAHARA_64BIT_MEM_READ, words, 4);
+	} else {
+		sahara_word_packet(SAHARA_MEM_READ, words, 2);
+	}
+}
+
+static bool
+sahara_dump_span(uint64_t base, uint64_t length)
+{
+	uint64_t limit = sahara_dump.wide ? UINT64_MAX : UINT32_MAX;
+
+	return base <= limit && length != 0 && length - 1 <= limit - base;
+}
+
+static unsigned
+sahara_dump_rank(const char *name)
+{
+	if (sahara_dump_find(name, "sfr") || sahara_dump_find(name, "reason")) {
+		return 2;
+	}
+	return sahara_dump_find(name, "smem") || sahara_dump_find(name, "err") ||
+	       sahara_dump_find(name, "log") ? 1 : 0;
+}
+
+static void
+sahara_dump_request(enum sahara_dump_phase phase, uint64_t base, uint32_t size)
+{
+	sahara_dump.phase = phase;
+	sahara_dump.base = base;
+	sahara_dump.size = size;
+	sahara_dump.offset = 0;
+	sahara_dump_read();
+}
+
+static enum sahara_dump_kind
+sahara_dump_kind(const char *name)
+{
+	for (unsigned i = DUMP_RST_STAT; i <= DUMP_SMEM; i++) {
+		const char *label = sahara_diagnostics[i].name;
+		size_t length = strlen(label);
+		if (strncasecmp(name, label, length) == 0 &&
+		    (name[length] == '\0' || (i != DUMP_SCRIPT && strcasecmp(name + length, ".bin") == 0))) {
+			return (enum sahara_dump_kind)i;
+		}
+	}
+	return DUMP_LEGACY;
+}
+
+static void
+sahara_dump_table(void)
+{
+	unsigned selected_kinds = 0;
+
+	for (unsigned i = 0; i < sahara_dump.entries; i++) {
+		const uint8_t *entry = sahara_dump.scratch + i * sahara_dump.stride;
+		unsigned width = sahara_dump.wide ? 8 : 4;
+		uint64_t base = 0, length = 0;
+		char name[21] = { 0 }, description[21] = { 0 };
+
+		memcpy(&base, entry + width, width);
+		memcpy(&length, entry + 2 * width, width);
+		memcpy(description, entry + 3 * width, 20);
+		memcpy(name, entry + 3 * width + 20, 20);
+		enum sahara_dump_kind kind = sahara_dump_kind(name);
+		unsigned rank = kind == DUMP_LEGACY ? MAX(sahara_dump_rank(name), sahara_dump_rank(description)) :
+		    SAHARA_DUMP_DIAGNOSTIC_RANK;
+
+		bool safe_name = !sahara_dump_private(name);
+		for (unsigned j = 0; name[j] != '\0'; j++) {
+			safe_name &= sahara_dump_identifier(name[j]) || name[j] == '.' || name[j] == '-';
+		}
+		sahara_dump_mask(name);
+		if (!sahara_dump.alternate) {
+			x55_say("munch-x55: sahara: memory region %u %s at %#llx length %#llx\n", i + 1,
+			    !safe_name ? "[redacted]" : name[0] != '\0' ? name : "[unnamed]", base, length);
+		} else if (kind == DUMP_LEGACY) {
+			safe_name = safe_name && !sahara_dump_private(description) &&
+			    !sahara_dump_find(name, "efs") && !sahara_dump_find(description, "efs");
+		}
+		bzero(name, sizeof(name));
+		bzero(description, sizeof(description));
+		if (!safe_name || !sahara_dump_span(base, length)) {
+			continue;
+		}
+		if (kind == DUMP_DDR) {
+			if (sahara_dump.ddr_size != 0 && (sahara_dump.ddr_base != base || sahara_dump.ddr_size != length)) {
+				sahara_dump.ddr_ambiguous = true;
+			} else {
+				sahara_dump.ddr_base = base;
+				sahara_dump.ddr_size = length;
+			}
+		} else if (kind == DUMP_SMEM) {
+			sahara_dump_smem_hint(base, length);
+		} else if (kind == DUMP_LEGACY ? rank != 0 && length <= SAHARA_DUMP_REGION_MAX :
+		    length <= sahara_diagnostics[kind].max_size && (selected_kinds & (1u << kind)) == 0) {
+			selected_kinds |= 1u << kind;
+			sahara_dump.selected[sahara_dump.regions++] = (struct sahara_dump_region){ base, (uint32_t)length, rank, kind };
+		}
+	}
+	bzero(sahara_dump.scratch, sizeof(sahara_dump.scratch));
+	for (unsigned i = 0; i < sahara_dump.regions; i++) {
+		struct sahara_dump_region *region = &sahara_dump.selected[i];
+		uint64_t a = region->base, b = sahara_dump.ddr_base;
+		if (region->kind == DUMP_LEGACY && (sahara_dump.ddr_ambiguous || (sahara_dump.ddr_size != 0 &&
+		    (a < b ? b - a < region->size : a - b < sahara_dump.ddr_size)))) {
+			region->rank = 0;
+		}
+	}
+}
+
+static void
+sahara_dump_smem_read(enum sahara_dump_phase phase, uint64_t base, uint32_t size)
+{
+	bzero(sahara_dump.scratch, sahara_dump.size);
+	sahara_dump_request(phase, base, size);
+}
+
+/* Walk the partition's allocation headers. Skip the payload of every item
+ * except MSS0, and bound the number of small reads even within a valid table. */
+static bool
+sahara_dump_smem_alloc(uint32_t next)
+{
+	uint32_t cacheline = sahara_dump.smem_cacheline;
+	uint32_t cached_header = cacheline > X55_SMEM_ALLOC_HEADER ? cacheline : X55_SMEM_ALLOC_HEADER;
+
+	if (!sahara_dump.smem_cached && next == sahara_dump.smem_uncached_end) {
+		sahara_dump.smem_cached = true;
+		next = cacheline != 0 ? sahara_dump.smem_part_size - cached_header : 0;
+	}
+	if (++sahara_dump.smem_headers > X55_SMEM_MAX_ALLOC_HEADERS || (sahara_dump.smem_cached ?
+	    next <= sahara_dump.smem_cached_end :
+	    !sahara_dump_contains(0, sahara_dump.smem_uncached_end, next, X55_SMEM_ALLOC_HEADER))) {
+		return false;
+	}
+	sahara_dump_smem_read(DUMP_SMEM_ALLOC, sahara_dump.smem_part + next, X55_SMEM_ALLOC_HEADER);
+	return true;
+}
+
+static void sahara_dump_next(void);
+
+static void
+sahara_dump_smem(void)
+{
+	const uint8_t *p = sahara_dump.scratch;
+	uint64_t base = sahara_dump.smem_base;
+	const char *failure = NULL;
+
+	switch (sahara_dump.phase) {
+	case DUMP_SMEM_HEADER: {
+		uint32_t version = sahara_dump_le32(p + 92) >> 16;
+		uint32_t used = sahara_dump_le32(p + 196), remaining = sahara_dump_le32(p + 200);
+
+		if (sahara_dump_le32(p + 192) != 1 || sahara_dump_le32(p + 204) != 0) {
+			failure = "invalid SMEM heap header";
+			break;
+		}
+		if (version == 12) {
+			uint64_t size = sahara_dump.smem_size;
+			if (size < 2 * X55_SMEM_PTABLE_SIZE || (size % X55_SMEM_PTABLE_SIZE) != 0 ||
+			    !sahara_dump_contains(sahara_dump.ddr_base, sahara_dump.ddr_size, base, size)) {
+				failure = "SMEM version 12 needs a valid explicit extent";
+				break;
+			}
+			sahara_dump_smem_read(DUMP_SMEM_PTABLE, base + (size - X55_SMEM_PTABLE_SIZE), X55_SMEM_PTABLE_SIZE);
+			return;
+		}
+		if (version != 11) {
+			failure = "unsupported SMEM heap version";
+			break;
+		}
+		if (used < X55_SMEM_TOC_END ||
+		    !sahara_dump_contains(sahara_dump.ddr_base, sahara_dump.ddr_size, base, (uint64_t)used + remaining) ||
+		    (sahara_dump.smem_size != 0 && (uint64_t)used + remaining > sahara_dump.smem_size)) {
+			failure = "invalid SMEM heap header";
+			break;
+		}
+		sahara_dump.smem_used = used;
+		sahara_dump_smem_read(DUMP_SMEM_TOC, base + X55_SMEM_HEADER + X55_SMEM_MSS0 * X55_SMEM_TOC_ENTRY,
+		    X55_SMEM_TOC_ENTRY);
+		return;
+	}
+	case DUMP_SMEM_TOC: {
+		uint32_t offset = sahara_dump_le32(p + 4), size = sahara_dump_le32(p + 8);
+		uint32_t aux = sahara_dump_le32(p + 12) & ~3u;
+
+		if (sahara_dump_le32(p) != 1 || (aux != 0 && aux != base) || offset < X55_SMEM_TOC_END ||
+		    (offset & 7) != 0 || (size & 7) != 0 || size == 0 || size > X55_SMEM_REASON_MAX ||
+		    !sahara_dump_contains(0, sahara_dump.smem_used, offset, size)) {
+			failure = "missing or invalid SMEM SSR item";
+			break;
+		}
+		sahara_dump_smem_read(DUMP_SMEM_REASON, base + offset, size);
+		return;
+	}
+	case DUMP_SMEM_PTABLE: {
+		uint32_t count = sahara_dump_le32(p + 8);
+		const uint8_t *global = NULL;
+		if (memcmp(p, "$TOC", 4) == 0 && sahara_dump_le32(p + 4) == 1 &&
+		    count <= (X55_SMEM_PTABLE_SIZE - X55_SMEM_PTABLE_HEADER) / X55_SMEM_PTABLE_ENTRY) {
+			for (uint32_t i = 0; i < count; i++) {
+				const uint8_t *entry = p + X55_SMEM_PTABLE_HEADER + i * X55_SMEM_PTABLE_ENTRY;
+				if (sahara_dump_le32(entry + 12) == X55_SMEM_GLOBAL_HOSTS) {
+					if (global != NULL) {
+						global = NULL;
+						break;
+					}
+					global = entry;
+				}
+			}
+		}
+		failure = "missing or invalid SMEM global partition entry";
+		if (global == NULL) {
+			break;
+		}
+		uint32_t offset = sahara_dump_le32(global), size = sahara_dump_le32(global + 4);
+		uint32_t cacheline = sahara_dump_le32(global + 16);
+		if (offset < X55_SMEM_HEADER || size < X55_SMEM_PART_HEADER ||
+		    !sahara_dump_contains(0, sahara_dump.smem_size - X55_SMEM_PTABLE_SIZE, offset, size) ||
+		    (cacheline != 0 && ((cacheline & (cacheline - 1)) != 0 || cacheline > size))) {
+			break;
+		}
+		sahara_dump.smem_part = base + offset;
+		sahara_dump.smem_part_size = size;
+		sahara_dump.smem_cacheline = cacheline;
+		sahara_dump_smem_read(DUMP_SMEM_PART, base + offset, X55_SMEM_PART_HEADER);
+		return;
+	}
+	case DUMP_SMEM_PART:
+		sahara_dump.smem_uncached_end = sahara_dump_le32(p + 12);
+		sahara_dump.smem_cached_end = sahara_dump_le32(p + 16);
+		if (memcmp(p, "$PRT", 4) != 0 || sahara_dump_le32(p + 4) != X55_SMEM_GLOBAL_HOSTS ||
+		    sahara_dump_le32(p + 8) != sahara_dump.smem_part_size ||
+		    sahara_dump.smem_uncached_end < X55_SMEM_PART_HEADER ||
+		    sahara_dump.smem_uncached_end > sahara_dump.smem_cached_end ||
+		    sahara_dump.smem_cached_end > sahara_dump.smem_part_size) {
+			failure = "invalid SMEM global partition header";
+			break;
+		}
+		if (!sahara_dump_smem_alloc(X55_SMEM_PART_HEADER)) {
+			failure = "SMEM global partition has no readable allocations";
+			break;
+		}
+		return;
+	case DUMP_SMEM_ALLOC: {
+		uint32_t id = sahara_dump_le32(p), size = sahara_dump_le32(p + 4), padding = sahara_dump_le32(p + 8);
+		uint32_t pos = (uint32_t)(sahara_dump.base - sahara_dump.smem_part);
+		uint32_t offset, next;
+		failure = "invalid SMEM allocation header";
+
+		if ((id & 0xffff) != 0xa5a5 || size <= (padding & 0xffff)) {
+			break;
+		}
+		if (sahara_dump.smem_cached) {
+			uint32_t alignment = MAX(sahara_dump.smem_cacheline, X55_SMEM_ALLOC_HEADER);
+			if (size > pos - sahara_dump.smem_cached_end) {
+				break;
+			}
+			offset = pos - size;
+			next = offset >= alignment ? offset - alignment : 0;
+		} else {
+			offset = pos + X55_SMEM_ALLOC_HEADER;
+			if (!sahara_dump_contains(0, sahara_dump.smem_uncached_end, offset, (uint64_t)(padding >> 16) + size)) {
+				break;
+			}
+			offset += padding >> 16;
+			next = offset + size;
+		}
+		if ((id >> 16) == X55_SMEM_MSS0) {
+			uint32_t reason_length = size - (padding & 0xffff);
+			if (reason_length > X55_SMEM_REASON_MAX) {
+				failure = "SMEM SSR item exceeds reason limit";
+				break;
+			}
+			sahara_dump_smem_read(DUMP_SMEM_REASON, sahara_dump.smem_part + offset, reason_length);
+		} else if (!sahara_dump_smem_alloc(next)) {
+			failure = "SMEM SSR item missing within allocation header limit";
+			break;
+		}
+		return;
+	}
+	case DUMP_SMEM_REASON: {
+		unsigned used = 0;
+		while (used < sahara_dump.size && p[used] >= ' ' && p[used] <= '~') {
+			used++;
+		}
+		if (used == 0 || used == sahara_dump.size || (p[used] != '\0' && p[used] != '\n' && p[used] != '\r')) {
+			failure = "SMEM SSR item has no bounded printable reason";
+			break;
+		}
+		/* Check the complete line, then keep only the diagnostic fields
+		 * accepted by the dump formatter. The SMEM tail is free-form. */
+		sahara_dump.scratch[used] = '\0';
+		x55_say("munch-x55: sahara: SMEM MSS0 reason read\n");
+		if (sahara_dump_private((const char *)p)) {
+			break;
+		}
+		sahara_dump.line_length = MIN(used, sizeof(sahara_dump.line) - 1);
+		memcpy(sahara_dump.line, p, sahara_dump.line_length);
+		sahara_dump.rank = 255;
+		sahara_dump_line();
+		break;
+	}
+	default:
+		break;
+	}
+	if (failure != NULL) {
+		x55_say("munch-x55: sahara: %s\n", failure);
+		bzero(sahara_dump.scratch, sahara_dump.size);
+		sahara_dump_next();
+		return;
+	}
+	sahara_dump_finish(true);
+}
+
+static void
+sahara_dump_next(void)
+{
+	struct sahara_dump_region *region = NULL;
+	for (unsigned i = 0; i < sahara_dump.regions; i++) {
+		struct sahara_dump_region *candidate = &sahara_dump.selected[i];
+		if (candidate->rank != 0 && (region == NULL || candidate->rank > region->rank)) {
+			region = candidate;
+		}
+	}
+	if (!sahara_dump.smem_tried && (region == NULL || region->rank < SAHARA_DUMP_DIAGNOSTIC_RANK)) {
+		sahara_dump.smem_tried = true;
+		if (sahara_dump.got_rst_stat) {
+			if (sahara_dump.got_pon_poff && sahara_dump.rst_stat != 0 && sahara_dump.rst_stat == sahara_dump.pon_poff) {
+				sahara_dump_pon("RST_STAT matches candidate PMIC_PON POFF", sahara_dump.pon_poff, sahara_pon_poff_names);
+			} else {
+				x55_say("munch-x55: sahara: RST_STAT encoding unverified\n");
+			}
+		}
+		if (sahara_dump.alternate && !sahara_dump.smem_ambiguous && !sahara_dump.ddr_ambiguous &&
+		    sahara_dump.smem_base == 0 &&
+		    (sahara_dump.smem_size == 0 || sahara_dump.smem_size == X55_SMEM_SDX55_SIZE) &&
+		    sahara_dump_contains(sahara_dump.ddr_base, sahara_dump.ddr_size,
+		    X55_SMEM_SDX55_BASE, X55_SMEM_SDX55_SIZE)) {
+			sahara_dump_smem_hint(X55_SMEM_SDX55_BASE, X55_SMEM_SDX55_SIZE);
+			x55_say("munch-x55: sahara: probing the SDX55 SMEM extent in DDRCS0\n");
+		}
+		if (sahara_dump.ddr_size != 0 && !sahara_dump.ddr_ambiguous && !sahara_dump.smem_ambiguous &&
+		    sahara_dump.smem_base != 0 && (sahara_dump.smem_size == 0 || sahara_dump.smem_size >= X55_SMEM_HEADER) &&
+		    sahara_dump_contains(sahara_dump.ddr_base, sahara_dump.ddr_size, sahara_dump.smem_base, X55_SMEM_HEADER)) {
+			x55_say("munch-x55: sahara: reading SMEM header and MSS0 item %u metadata\n", X55_SMEM_MSS0);
+			sahara_dump_request(DUMP_SMEM_HEADER, sahara_dump.smem_base, X55_SMEM_HEADER);
+			return;
+		}
+		if (sahara_dump.ddr_size != 0) {
+			x55_say("munch-x55: sahara: no unambiguous SMEM address in DDRCS0\n");
+		}
+	}
+	if (region == NULL) {
+		sahara_dump_finish(true);
+		return;
+	}
+
+	sahara_dump.rank = region->rank;
+	sahara_dump.kind = region->kind;
+	region->rank = 0;
+	sahara_dump_request(DUMP_REGION, region->base, region->size);
+}
+
+static void
+sahara_dump_data(const uint8_t *p, uint32_t length)
+{
+	if (length > sahara_dump.pending) {
+		x55_say("munch-x55: sahara: invalid memory read length\n");
+		sahara_dump_finish(true);
+		return;
+	}
+	if (sahara_dump.phase != DUMP_REGION || sahara_dump.kind != DUMP_LEGACY) {
+		memcpy(sahara_dump.scratch + sahara_dump.offset, p, length);
+	} else {
+		for (uint32_t i = 0; i < length; i++) {
+			if (p[i] < ' ' || p[i] > '~') {
+				sahara_dump_line();
+			} else if (sahara_dump.line_length < sizeof(sahara_dump.line)) {
+				sahara_dump.line[sahara_dump.line_length++] = (char)p[i];
+			}
+		}
+	}
+	sahara_dump.offset += length;
+	sahara_dump.pending -= length;
+	if (sahara_dump.pending != 0) {
+		return;
+	}
+	if (sahara_dump.offset < sahara_dump.size) {
+		sahara_dump_read();
+		return;
+	}
+	if (sahara_dump.phase == DUMP_TABLE) {
+		sahara_dump_table();
+	} else if (sahara_dump.phase != DUMP_REGION) {
+		sahara_dump_smem();
+		return;
+	} else if (sahara_dump.kind == DUMP_LEGACY) {
+		sahara_dump_line();
+	} else {
+		if (sahara_dump.kind == DUMP_SCRIPT || sahara_dump.kind == DUMP_PBUS_LOG) {
+			sahara_dump_text(sahara_dump.kind, sahara_dump.scratch, sahara_dump.size);
+		} else {
+			sahara_dump_registers(sahara_dump.kind, sahara_dump.scratch, sahara_dump.size);
+		}
+		bzero(sahara_dump.scratch, sahara_dump.size);
+	}
+	sahara_dump_next();
+}
+
+static bool
+sahara_dump_announce(const uint8_t *p, uint32_t length)
+{
+	if (length < 8) {
+		return false;
+	}
+	uint32_t command = sahara_dump_le32(p);
+	bool wide = command == SAHARA_64BIT_MEM_DEBUG;
+	if ((!wide && command != SAHARA_MEM_DEBUG) || length != (wide ? 24u : 16u) ||
+	    sahara_dump_le32(p + 4) != length) {
+		return false;
+	}
+	uint64_t address = sahara_dump_le32(p + 8), size;
+	if (wide) {
+		address |= (uint64_t)sahara_dump_le32(p + 12) << 32;
+		size = sahara_dump_le32(p + 16) | (uint64_t)sahara_dump_le32(p + 20) << 32;
+	} else {
+		size = sahara_dump_le32(p + 12);
+	}
+	sahara_dump.wide = wide;
+	sahara_dump.stride = wide ? 64 : 52;
+	if (size > SAHARA_DUMP_ENTRIES * sahara_dump.stride || size % sahara_dump.stride != 0 ||
+	    !sahara_dump_span(address, size)) {
+		return false;
+	}
+	sahara_dump.entries = (uint32_t)size / sahara_dump.stride;
+	sahara_dump_request(DUMP_TABLE, address, (uint32_t)size);
+	return true;
+}
+
+int hakios_munch_x55_sahara_dump(const uint8_t *, uint32_t,
+    int (*read_memory)(bool, uint64_t, uint32_t, const uint8_t **));
+
+/*
+ * Both transports are selected exclusively at boot. The alternate host
+ * drives the same diagnostic parser synchronously on its own MHI channels.
+ * Its reader owns the wire, the deadline and the RX buffer.
+ */
+int
+hakios_munch_x55_sahara_dump(const uint8_t *packet, uint32_t length,
+    int (*read_memory)(bool, uint64_t, uint32_t, const uint8_t **))
+{
+	int error = 0;
+
+	if (sahara_dump.phase != DUMP_IDLE) {
+		return EBUSY;
+	}
+	sahara_dump.alternate = true;
+	if (!sahara_dump_announce(packet, length)) {
+		error = EPROTO;
+	}
+	while (error == 0 && sahara_dump.pending != 0) {
+		const uint8_t *data;
+		uint32_t count = sahara_dump.pending;
+
+		error = read_memory(sahara_dump.wide, sahara_dump.base + sahara_dump.offset, count, &data);
+		if (error == 0) {
+			sahara_dump_data(data, count);
+		}
+	}
+	if (sahara_dump.alternate) {
+		sahara_dump_finish(false);
+	}
+	bzero(&sahara_dump, sizeof(sahara_dump));
+	return error;
+}
+
 static void
 sahara_packet(const uint8_t *p, uint32_t length)
 {
 	const uint32_t *w = (const uint32_t *)p;
 
+	/* Some transports deliver an empty completion after a raw read. */
+	if (sahara_dump.phase != DUMP_IDLE && length == 0) {
+		return;
+	}
+	if (sahara_dump.phase >= DUMP_TABLE && sahara_dump.phase <= DUMP_SMEM_REASON) {
+		sahara_dump_data(p, length);
+		return;
+	}
+	if (sahara_dump.phase == DUMP_RESET) {
+		if (length == 8 && w[0] == SAHARA_RESET_RESP && w[1] == length) {
+			x55_say("munch-x55: sahara: memory debug RESET acknowledged\n");
+			sahara.done = true;
+		}
+		return;
+	}
+	if (sahara_dump.phase == DUMP_ANNOUNCE && (length < 8 ||
+	    (w[0] != SAHARA_MEM_DEBUG && w[0] != SAHARA_64BIT_MEM_DEBUG))) {
+		sahara_dump_finish(true);
+		return;
+	}
 	if (length < 8) {
 		return;
+	}
+	/* Log each control command during normal boots and sample repeated traffic. */
+	bool trace_control = true;
+	if (w[0] != SAHARA_READ_DATA && w[0] != SAHARA_READ_DATA64) {
+		unsigned seen = ++sahara.rx_control[w[0] <= SAHARA_READ_DATA64 ? w[0] : 0];
+
+		trace_control = seen <= 32 || seen % 128 == 0;
+		if (trace_control) {
+			hakios_munch_modem_progress("Sahara RX command %u, %u bytes", w[0], length);
+		}
+	} else if (++sahara.read_commands <= 64 || sahara.read_commands % 128 == 0) {
+		hakios_munch_modem_progress("Sahara RX command %u, %u bytes, read #%u", w[0], length, sahara.read_commands);
+	}
+	bool continuing = w[0] == SAHARA_HELLO && sahara.next_image;
+
+	if (w[0] != SAHARA_DONE_RESP) {
+		sahara.final_image = false;
 	}
 	if (manifest_enabled && w[1] != length) {
 		goto invalid;
 	}
 	switch (w[0]) {
 	case SAHARA_HELLO: {
-		uint32_t reply[10] = { 2, 1, 0 };
-
-		if (length < 24 || (manifest_enabled &&
-		    (length != 48 || w[3] > 2 || (w[5] != 0 && w[5] != 1 && w[5] != 3)))) {
+		if (length < 24 || ((continuing || manifest_enabled) && length != 48) ||
+		    w[2] < 1 || w[3] > 2 || w[3] > w[2] || w[5] > SAHARA_COMMAND) {
 			goto invalid;
 		}
-		reply[3] = w[5];
-		x55_say("munch-x55: sahara: HELLO: version %u (compatible from %u), command packets up to %u bytes, mode %u\n", w[2], w[3], w[4], w[5]);
+		/* The run91 host selected image transfer for continuation HELLOs.
+		 * Keep memory debug available even after an image transfer. */
+		sahara.mode = continuing && x55_sahara_echo_mode == 0 &&
+		    (w[5] == SAHARA_COMMAND || w[5] == SAHARA_IMAGE_COMPLETE) ?
+		    SAHARA_IMAGE_PENDING : w[5];
+		sahara.next_image = false;
+		uint32_t reply[10] = { w[2] < 2 ? w[2] : 2, 1, 0, sahara.mode };
+
+		if (sahara_dump_enabled && sahara.mode == SAHARA_MEMORY_DEBUG) {
+			sahara_dump.phase = DUMP_ANNOUNCE;
+			sahara_dump.deadline = x55_op_nanoseconds(NULL) + SAHARA_DUMP_TIME_NS;
+		}
+		if (continuing) {
+			hakios_munch_modem_progress("Sahara continuation HELLO: header %u, version %u/%u, mode %u",
+			    w[1], w[2], w[3], w[5]);
+		}
+		if (trace_control) {
+			x55_say("munch-x55: sahara: HELLO: version %u (compatible from %u), command packets up to %u bytes, mode %u\n",
+			    w[2], w[3], w[4], w[5]);
+		}
+		hakios_munch_modem_progress("Sahara HELLO_RESP mode %u", sahara.mode);
 		sahara_word_packet(SAHARA_HELLO_RESP, reply, 10);
 		break;
 	}
 	case SAHARA_READ_DATA:
-		if (length < 20 || (manifest_enabled && length != 20)) {
+		if (sahara.mode > SAHARA_IMAGE_COMPLETE || length < 20 || (manifest_enabled && length != 20)) {
 			goto invalid;
 		}
+		sahara.next_image = false;
 		sahara_read_data(w[2], w[3], w[4]);
 		break;
 	case SAHARA_READ_DATA64:
-		if (length < 32 || (manifest_enabled && (length != 32 || w[3] != 0))) {
+		if (sahara.mode > SAHARA_IMAGE_COMPLETE || length < 32 ||
+		    (manifest_enabled && (length != 32 || w[3] != 0))) {
 			goto invalid;
 		}
+		sahara.next_image = false;
 		sahara_read_data(w[2], (uint64_t)w[5] << 32 | w[4], (uint64_t)w[7] << 32 | w[6]);
 		break;
-	case SAHARA_END_IMAGE_TX:
-		if (length < 16 || (manifest_enabled && (length != 16 ||
+	case SAHARA_END_IMAGE_TX: {
+		if (sahara.mode > SAHARA_IMAGE_COMPLETE || length < 16 || (manifest_enabled && (length != 16 ||
 		    (sahara.active_name != NULL && w[2] != sahara.active_id)))) {
 			goto invalid;
 		}
-		x55_say("munch-x55: sahara: image %u ends with status %u\n", w[2], w[3]);
-		if (manifest_enabled) {
-			sahara.active_name = NULL;
-			sahara.active_data = NULL;
-			sahara.active_size = 0;
+		bool final_image = w[2] == X55_SAHARA_APPS_IMAGE &&
+		    sahara.active_name != NULL && sahara.active_id == w[2];
+
+		if (trace_control || w[3] != 0) {
+			x55_say("munch-x55: sahara: image %u ends with status %u\n", w[2], w[3]);
 		}
+		sahara.active_id = 0;
+		sahara.active_name = NULL;
+		sahara.active_data = NULL;
+		sahara.active_size = 0;
+		sahara.next_image = false;
 		if (w[3] == 0) {
 			sahara.served_images++;
+			sahara.awaiting_done = true;
+			/* Both Munch and op8pro finish the observed image list with apps. */
+			if (final_image) {
+				sahara.final_image = true;
+				sahara.complete_at = x55_op_nanoseconds(NULL);
+			}
 			sahara_word_packet(SAHARA_DONE, NULL, 0);
+			if (manifest_enabled && w[2] == X55_SAHARA_DDR_IMAGE && !sahara.ddr_grace) {
+				uint64_t until = x55_op_nanoseconds(NULL) + X55_SAHARA_QUIET_NS;
+
+				/* DDR training can start near the overall deadline. Give
+				 * this image one full quiet window, even on a short boot. */
+				sahara.ddr_grace = true;
+				if (sahara.deadline < until) {
+					sahara.deadline = until;
+				}
+			}
 		} else if (!manifest_enabled) {
 			sahara.done = true;
 		}
 		break;
+	}
 	case SAHARA_DONE_RESP:
-		if (length < 12 || (manifest_enabled && length != 12)) {
+		if (sahara.mode > SAHARA_IMAGE_COMPLETE || length < 12 || (manifest_enabled && length != 12)) {
 			goto invalid;
 		}
-		x55_say("munch-x55: sahara: DONE answered: image transfer status %u (0: more images, 1: complete)\n", w[2]);
-		if (manifest_enabled ? w[2] == 1 : w[2] != 0) {
-			sahara.finished = true;
+		if (trace_control || w[2] != 0) {
+			x55_say("munch-x55: sahara: DONE answered: image transfer status %u (0: more images, 1: complete)\n", w[2]);
 		}
+		if (sahara.awaiting_done && w[2] <= 1 && x55_mission_wait_enabled &&
+		    (w[2] == 1 || sahara.final_image)) {
+			sahara.mission_pending = true;
+			sahara.complete_at = x55_op_nanoseconds(NULL);
+			hakios_munch_modem_progress("Sahara final DONE status %u: EE %u, MHISTATUS %#x, MDM2AP pins %d",
+			    w[2], device_ee(&x55_mhi), x55_op_read(NULL, MHI_REG_MHISTATUS),
+			    hakios_munch_modem_sample_inputs());
+		}
+		if (w[2] == 0 && sahara.awaiting_done) {
+			sahara.next_image = true;
+			sahara.final_image = false;
+		} else if (manifest_enabled ? w[2] == 1 : w[2] != 0) {
+			sahara.images_complete = true;
+			sahara.complete_at = x55_op_nanoseconds(NULL);
+			sahara.cycle_pending = x55_done_cycle_enabled && sahara.awaiting_done &&
+			    w[2] == 1 && length == 12 && w[1] == length;
+			if (sahara.cycle_pending) {
+				hakios_munch_modem_progress("Sahara DONE complete, immediate PCIe cycle");
+			}
+		}
+		sahara.awaiting_done = false;
 		break;
 	case SAHARA_RESET_RESP:
 		break;
 	case SAHARA_CMD_READY: {
-		uint32_t mode = 0;
+		const uint32_t mode = SAHARA_IMAGE_PENDING;
 
-		x55_say("munch-x55: sahara: command mode ready: switched to image transfer\n");
+		if (length != 8 || sahara.mode != SAHARA_COMMAND) {
+			goto invalid;
+		}
+		if (trace_control) {
+			x55_say("munch-x55: sahara: command ready, requesting image transfer\n");
+		}
 		sahara_word_packet(SAHARA_CMD_SWITCH_MODE, &mode, 1);
+		sahara.mode = mode;
+		sahara.next_image = true;
 		break;
 	}
 	case SAHARA_MEM_DEBUG:
-	case SAHARA_64BIT_MEM_DEBUG:
-		x55_say("munch-x55: sahara: the X55 offers a crash dump: not taken, it is asked to reset\n");
+	case SAHARA_64BIT_MEM_DEBUG: {
+		if (length != (w[0] == SAHARA_MEM_DEBUG ? 16u : 24u)) {
+			goto invalid;
+		}
+		if (sahara_dump.phase == DUMP_ANNOUNCE) {
+			if (!sahara_dump_announce(p, length)) {
+				goto invalid;
+			}
+			break;
+		}
+		/* The boot channels carry crash dumps. EFS memory debug runs
+		 * separately on mission channels 10/11 in efs_packet(). */
+		x55_say("munch-x55: sahara: boot memory debug offered, requesting reset\n");
 		sahara_word_packet(SAHARA_RESET, NULL, 0);
+		sahara.failure = "Sahara boot memory debug";
 		sahara.done = true;
 		break;
+	}
 	default:
-		x55_say("munch-x55: sahara: UNEXPECTED command %u, %u bytes\n", w[0], length);
+		if (trace_control) {
+			x55_say("munch-x55: sahara: UNEXPECTED command %u, %u bytes\n", w[0], length);
+		}
 		if (manifest_enabled) {
 			goto invalid;
 		}
@@ -2282,11 +3931,429 @@ sahara_packet(const uint8_t *p, uint32_t length)
 	return;
 
 invalid:
-	x55_say("munch-x55: sahara: invalid command %u (%u bytes)\n", w[0], length);
+	if (sahara_dump.phase == DUMP_ANNOUNCE) {
+		x55_say("munch-x55: sahara: invalid memory debug table announcement\n");
+		sahara_dump_finish(true);
+		return;
+	}
+	sahara.next_image = false;
+	sahara.final_image = false;
+	sahara.failure = "Sahara invalid command";
+	x55_say("munch-x55: sahara: invalid command %u (%u bytes) in mode %u\n", w[0], length, sahara.mode);
 	if (manifest_enabled) {
 		sahara_word_packet(SAHARA_RESET, NULL, 0);
 	}
 	sahara.done = true;
+}
+
+static const char *
+x55_boot_fault(bool *restartable)
+{
+	*restartable = true;
+	if (x55_op_read(NULL, 0) == UINT32_MAX) {
+		return "PCIe link lost (BAR reads all ones)";
+	}
+	uint32_t status = x55_op_read(NULL, MHI_REG_MHISTATUS);
+	uint32_t ee = device_ee(&x55_mhi);
+
+	if (status == UINT32_MAX || (ee == UINT32_MAX && x55_mhi.bhi != 0)) {
+		return "PCIe link lost (BAR reads all ones)";
+	}
+	if (ee == HK_MHI_EE_RDDM || x55_mhi.ee == HK_MHI_EE_RDDM) {
+		*restartable = false;
+		return "MHI RDDM";
+	}
+	if (x55_mhi.failed || (status & MHI_STATUS_SYSERR) || ((status >> 8) & 0xff) == HK_MHI_STATE_SYS_ERR) {
+		return "MHI SYS_ERROR";
+	}
+	*restartable = false;
+	return NULL;
+}
+
+static bool
+sahara_expected_restart(const char *failure, bool restartable, uint64_t restart_ns)
+{
+	uint64_t elapsed = x55_op_nanoseconds(NULL) - sahara.complete_at;
+
+	if (!restartable || sahara.done || restart_ns == 0 || elapsed > restart_ns ||
+	    !(sahara.images_complete || sahara.final_image || sahara.mission_pending || sahara.finished)) {
+		return false;
+	}
+	hakios_munch_modem_progress("%s: expected post-Sahara restart after %llu ms, EE %u, MHISTATUS %#x, BAR %#x",
+	    failure, elapsed / NSEC_PER_MSEC, device_ee(&x55_mhi),
+	    x55_op_read(NULL, MHI_REG_MHISTATUS), x55_op_read(NULL, 0));
+	sahara.restart = true;
+	return true;
+}
+
+/* dekefake/hackios-op8pro: service MHI on the boot contexts until AMSS. */
+#define X55_MISSION_WAIT_NS (10u * NSEC_PER_SEC)
+
+static void
+x55_mission_vote(void)
+{
+	if (!sahara.wake_held) {
+		x55_mhi.ops->lock(x55_mhi.context);
+		sahara.wake_held = mhi_wake_vote(&x55_mhi);
+		x55_mhi.ops->unlock(x55_mhi.context);
+	}
+}
+
+static void
+x55_mission_unvote(void)
+{
+	if (sahara.wake_held && x55_op_read(NULL, 0) != UINT32_MAX) {
+		hk_mhi_wake_put(&x55_mhi);
+	}
+	sahara.wake_held = false;
+}
+
+static const char *
+sahara_boot_packets(unsigned seconds, unsigned restart_seconds, bool second_boot)
+{
+	const char *failure = NULL;
+	bool restartable;
+	uint64_t restart_ns = (uint64_t)restart_seconds * NSEC_PER_SEC;
+	uint64_t last_packet, errfatal_until = 0, next_report = 0;
+
+	last_packet = x55_op_nanoseconds(NULL);
+	sahara.deadline = last_packet + (uint64_t)seconds * NSEC_PER_SEC;
+	while (!sahara.done && !sahara.finished &&
+	    (sahara_dump.phase != DUMP_IDLE || sahara.mission_pending || x55_op_nanoseconds(NULL) < sahara.deadline)) {
+		failure = x55_boot_fault(&restartable);
+		if (failure == NULL) {
+			hk_mhi_interrupt(&x55_mhi, -1);
+			failure = x55_boot_fault(&restartable);
+		}
+		/* A queued DONE_RESP may have arrived just before the link fell. */
+		while (sahara_in.tail != sahara_in.head && !sahara.done && (!sahara.images_complete || sahara_dump_enabled)) {
+			uint32_t at = sahara_in.tail % SAHARA_QUEUE;
+			uint8_t *data = sahara_in.data[at];
+			uint32_t command = 0, mode = 0;
+
+			__asm__ volatile ("dmb ish" ::: "memory");
+			uint32_t length = sahara_in.length[at];
+			if (length >= sizeof(command)) {
+				memcpy(&command, data, sizeof(command));
+			}
+			if (command == SAHARA_HELLO && length == 48) {
+				memcpy(&mode, data + 20, sizeof(mode));
+			}
+			/* After DONE, keep accepting a new crash session on the live SBL link. */
+			bool dump_active = sahara_dump.phase != DUMP_IDLE;
+
+			if (sahara_in.channel[at] == 3 &&
+			    (failure == NULL || (!dump_active && command == SAHARA_DONE_RESP)) &&
+			    (!sahara.images_complete || dump_active || mode == SAHARA_MEMORY_DEBUG)) {
+				sahara_packet(data, length);
+				last_packet = x55_op_nanoseconds(NULL);
+			}
+			if (sahara_dump_enabled) {
+				bzero(data, length);
+			}
+			sahara_in.tail++;
+			if (sahara.cycle_pending) {
+				return NULL;
+			}
+		}
+		if (failure != NULL) {
+			break;
+		}
+		if (sahara_dump.phase != DUMP_IDLE) {
+			if (!sahara.done && x55_op_nanoseconds(NULL) >= sahara_dump.deadline) {
+				if (sahara_dump.phase == DUMP_RESET) {
+					x55_say("munch-x55: sahara: memory debug RESET response timed out\n");
+					sahara.done = true;
+				} else {
+					x55_say("munch-x55: sahara: memory debug read timed out\n");
+					sahara_dump_finish(true);
+				}
+			}
+			if (!sahara.done) {
+				x55_poll_pause(1);
+			}
+			continue;
+		}
+		int pins = hakios_munch_modem_sample_inputs();
+
+		if (sahara.mission_pending && !sahara.done) {
+			uint64_t now = x55_op_nanoseconds(NULL);
+			uint32_t ee = device_ee(&x55_mhi), status = x55_op_read(NULL, MHI_REG_MHISTATUS);
+
+			if (ee == HK_MHI_EE_PBL) {
+				failure = "PBL returned while waiting for mission";
+				restartable = true;
+				break;
+			}
+			x55_mission_vote();
+			if (now >= next_report) {
+				hakios_munch_modem_progress("mission wait +%llu ms: EE %u, MHISTATUS %#x, MDM2AP STATUS %d, ERRFATAL %d, events %llu",
+				    (now - sahara.complete_at) / NSEC_PER_MSEC, ee, status, pins < 0 ? -1 : pins >> 1,
+				    pins < 0 ? -1 : pins & 1, x55_mhi.serviced);
+				next_report = now + 100u * NSEC_PER_MSEC;
+			}
+			if ((pins < 0 || (pins & 1) == 0) &&
+			    (x55_mhi.amss_event || (ee == HK_MHI_EE_AMSS && pins == 2))) {
+				hakios_munch_modem_progress("mission ready: AMSS event %u, EE %u, MHISTATUS %#x, MDM2AP STATUS %d, ERRFATAL %d",
+				    x55_mhi.amss_event, ee, status, pins < 0 ? -1 : pins >> 1, pins < 0 ? -1 : pins & 1);
+				sahara.finished = sahara.mission_ready = true;
+				break;
+			}
+			if (now - sahara.complete_at >= X55_MISSION_WAIT_NS) {
+				hakios_munch_modem_progress("mission wait timed out after 10000 ms; entering Sahara recovery");
+				sahara.mission_wait_failed = true;
+				sahara.restart = !second_boot && restart_ns != 0;
+				x55_mission_unvote();
+				return sahara.restart ? NULL : "Sahara DONE without mission";
+			}
+			x55_poll_pause(1);
+			continue;
+		}
+		if (second_boot && pins >= 0 && (pins & 1) && errfatal_until == 0) {
+			if (!sahara_dump_enabled) {
+				return "MDM2AP ERRFATAL during second Sahara";
+			}
+			hakios_munch_modem_progress("MDM2AP ERRFATAL, waiting for Sahara crash data");
+			errfatal_until = x55_op_nanoseconds(NULL) + 5u * NSEC_PER_SEC;
+			sahara.deadline = MAX(sahara.deadline, errfatal_until + NSEC_PER_MSEC);
+		}
+		if (errfatal_until != 0) {
+			if (x55_op_nanoseconds(NULL) >= errfatal_until) {
+				return "MDM2AP ERRFATAL without Sahara memory debug";
+			}
+			x55_poll_pause(1);
+			continue;
+		}
+		uint64_t complete_wait = second_boot && sahara.images_complete ? X55_POST_SAHARA_NS : restart_ns;
+
+		if (sahara.images_complete || sahara.final_image) {
+			sahara.deadline = MAX(sahara.deadline, sahara.complete_at + complete_wait);
+		}
+		/*
+		 * 3 December, run91: after its last image (6, apps.mbn) the X55 went to its mission (EE 2, MDM2AP status 1)
+		 * without a DONE response "complete", and this loop waited out its 5 s and put the modem down. A mission after
+		 * served images is the end of the boot images.
+		 */
+		if (!sahara.done && sahara.served_images > 0 && x55_mhi.ee == HK_MHI_EE_AMSS &&
+		    device_ee(&x55_mhi) == HK_MHI_EE_AMSS && (!x55_mission_wait_enabled || x55_mhi.amss_event || pins == 2)) {
+			if (!sahara.images_complete) {
+				x55_say("munch-x55: sahara: the X55 is in its mission after %u images: boot images complete\n",
+				    sahara.served_images);
+				if (!sahara.final_image) {
+					sahara.complete_at = x55_op_nanoseconds(NULL);
+				}
+			}
+			sahara.finished = true;
+			if (x55_mission_wait_enabled) {
+				x55_mission_vote();
+				sahara.mission_ready = true;
+				hakios_munch_modem_progress("mission ready: AMSS event %u, EE %u, MHISTATUS %#x, MDM2AP STATUS %d, ERRFATAL %d",
+				    x55_mhi.amss_event, device_ee(&x55_mhi), x55_op_read(NULL, MHI_REG_MHISTATUS),
+				    pins < 0 ? -1 : pins >> 1, pins < 0 ? -1 : pins & 1);
+			}
+			break;
+		}
+		if ((manifest_enabled || sahara.images_complete) && !sahara.done &&
+		    x55_op_nanoseconds(NULL) - last_packet >= (sahara.images_complete || sahara.final_image ?
+		    MAX(X55_SAHARA_QUIET_NS, complete_wait) : X55_SAHARA_QUIET_NS)) {
+			x55_say("munch-x55: sahara: boot packet wait expired\n");
+			sahara.failure = "Sahara quiet timeout";
+			break;
+		}
+		x55_poll_pause(1);
+	}
+	if (failure == NULL) {
+		failure = x55_boot_fault(&restartable);
+	}
+	if (!sahara.finished) {
+		x55_mission_unvote();
+	}
+	if (sahara_dump.phase != DUMP_IDLE) {
+		sahara.mission_wait_failed = sahara.mission_pending;
+		if (sahara_dump.phase != DUMP_RESET) {
+			sahara_dump_finish(false);
+		}
+		bzero(&sahara_dump, sizeof(sahara_dump));
+		/* A reset can drop the link before the acknowledgement arrives. */
+		return sahara.failure;
+	}
+	if (failure != NULL) {
+		bool restart = sahara_expected_restart(failure, restartable, restart_ns);
+
+		sahara.mission_wait_failed = sahara.mission_pending;
+
+		sahara.finished = false;
+		return restart ? NULL : failure;
+	}
+	if (sahara.finished) {
+		return NULL;
+	}
+	sahara.mission_wait_failed = sahara.mission_pending;
+	if (sahara.images_complete) {
+		return "Sahara DONE complete without mission";
+	}
+	return sahara.failure != NULL ? sahara.failure : "Sahara ended without mission";
+}
+
+static void
+x55_done_m3(void)
+{
+	struct hk_mhi *h = &x55_mhi;
+	uint32_t state = device_state(h);
+
+	if (state == HK_MHI_STATE_M0 || state == HK_MHI_STATE_M1) {
+		h->ops->lock(h->context);
+		set_state(h, HK_MHI_STATE_M3);
+		h->ops->unlock(h->context);
+		for (unsigned ms = 0; ms < 20; ms++) {
+			state = device_state(h);
+			if (state == HK_MHI_STATE_M3 || x55_op_read(NULL, MHI_REG_MHISTATUS) == UINT32_MAX) {
+				break;
+			}
+			x55_poll_pause(1);
+		}
+	}
+	hakios_munch_modem_progress("DONE cycle: MHI state %#x before PCIe suspend", state);
+}
+
+static bool
+x55_done_handoff(vm_offset_t (*done_cycle)(void))
+{
+	sahara.cycle_pending = false;
+	hakios_munch_modem_watch_stage("Sahara DONE PCIe cycle");
+	hakios_munch_modem_progress("DONE cycle: begin %llu ms after DONE",
+	    (x55_op_nanoseconds(NULL) - sahara.complete_at) / NSEC_PER_MSEC);
+	x55_done_m3();
+	x55_up = false;
+	x55_bar = done_cycle();
+	if (x55_bar == 0) {
+		return false;
+	}
+	x55_up = true;
+	x55_mhi.bhi = x55_op_read(NULL, MHI_REG_BHIOFF);
+	hakios_munch_modem_progress("DONE cycle: returned EE %u, MHISTATUS %#x",
+	    device_ee(&x55_mhi), x55_op_read(NULL, MHI_REG_MHISTATUS));
+	if (hk_mhi_after_done(&x55_mhi) != 0) {
+		return false;
+	}
+	hakios_munch_modem_progress("DONE cycle: AMSS ready for mission channels");
+	return true;
+}
+
+static bool
+x55_post_sahara_relink(vm_offset_t (*cycle)(bool))
+{
+	x55_mission_unvote();
+	x55_up = false;
+	hk_mhi_power_down(&x55_mhi); /* Retire software state with BAR access disabled. */
+	hakios_munch_modem_watch_stage("post-Sahara PCIe relink");
+	x55_bar = cycle != NULL ? cycle(true) : 0;
+	if (x55_bar == 0) {
+		return false;
+	}
+	x55_up = true;
+	x55_mhi.bhi = x55_op_read(NULL, MHI_REG_BHIOFF);
+	x55_mhi.ee = device_ee(&x55_mhi);
+	x55_mhi.failed = false;
+	return true;
+}
+
+static const char *
+x55_post_sahara(vm_offset_t (*cycle)(bool), vm_offset_t (*done_cycle)(void), unsigned seconds, unsigned restart_seconds)
+{
+	bool immediate = sahara.cycle_pending;
+
+	if (immediate && x55_done_handoff(done_cycle)) {
+		return NULL;
+	}
+	if ((!immediate || !x55_up || device_ee(&x55_mhi) == UINT32_MAX) && !x55_post_sahara_relink(cycle)) {
+		return "post-Sahara PCIe relink failed";
+	}
+	if (sahara.mission_wait_failed && x55_mhi.ee != HK_MHI_EE_PBL && x55_mhi.ee != HK_MHI_EE_AMSS) {
+		return "post-Sahara relink returned without AMSS or PBL";
+	}
+	if (x55_mhi.ee == HK_MHI_EE_PBL) {
+		int pins = hakios_munch_modem_sample_inputs();
+
+		if (!sahara_dump_enabled && pins >= 0 && (pins & 1)) {
+			return "MDM2AP ERRFATAL before second BHI";
+		}
+		/* PBL publishes BHI before READY. Reuse the mapped SBL and rings,
+		 * and let the new SBL choose the image list, including DDR if asked. */
+		hakios_munch_modem_watch_stage("post-Sahara second BHI");
+		hakios_munch_modem_progress("post-Sahara PBL: second BHI, MHISTATUS %#x", x55_op_read(NULL, MHI_REG_MHISTATUS));
+		memset(&sahara, 0, sizeof(sahara));
+		sahara_in.head = sahara_in.tail = sahara_in.dropped = 0;
+		if (hk_mhi_power_up(&x55_mhi, false) != 0) {
+			return "post-Sahara second BHI/MHI power-up failed";
+		}
+		sahara.complete_at = x55_op_nanoseconds(NULL);
+		if (device_ee(&x55_mhi) != HK_MHI_EE_AMSS) {
+			hakios_munch_modem_watch_stage("post-Sahara second Sahara");
+			hakios_munch_modem_progress("post-Sahara second Sahara command wait");
+			const char *failure = sahara_boot_packets(seconds, restart_seconds, true);
+
+			hakios_munch_modem_progress("post-Sahara second Sahara end: DONE complete %u, images %u, restart %u",
+			    sahara.images_complete, sahara.served_images, sahara.restart);
+			if (failure != NULL) {
+				return failure;
+			}
+			if (sahara.mission_ready || (sahara.cycle_pending && x55_done_handoff(done_cycle))) {
+				return NULL;
+			}
+			if ((sahara.restart || !x55_up) && !x55_post_sahara_relink(cycle)) {
+				return "post-Sahara second PCIe relink failed";
+			}
+		}
+	}
+	hakios_munch_modem_watch_stage("post-Sahara AMSS and status wait");
+	hakios_munch_modem_progress("post-Sahara wait for EE AMSS and MDM2AP STATUS high (120 s from image completion)");
+	for (;;) {
+		bool restartable;
+		int pins = hakios_munch_modem_sample_inputs();
+		const char *failure = x55_boot_fault(&restartable);
+		uint32_t ee = device_ee(&x55_mhi);
+
+		if (pins >= 0 && (pins & 1)) {
+			return "MDM2AP ERRFATAL waiting for AMSS";
+		}
+		if (failure != NULL) {
+			/* AMSS can appear before STATUS rises. If the second boot
+			 * restarts in that interval, allow its one relink here. */
+			if (!sahara.restart &&
+			    sahara_expected_restart(failure, restartable, (uint64_t)restart_seconds * NSEC_PER_SEC)) {
+				if (!x55_post_sahara_relink(cycle)) {
+					return "post-Sahara second PCIe relink failed";
+				}
+				continue;
+			}
+			return failure;
+		}
+		if (ee == HK_MHI_EE_PBL) {
+			return "PBL returned again after second Sahara";
+		}
+		if (ee == HK_MHI_EE_AMSS && pins == 2) {
+			break;
+		}
+		if (x55_op_nanoseconds(NULL) - sahara.complete_at >= X55_POST_SAHARA_NS) {
+			hakios_munch_modem_progress("post-Sahara run-state timeout: EE %u, MHISTATUS %#x, MDM2AP pins %d",
+			    ee, x55_op_read(NULL, MHI_REG_MHISTATUS), pins);
+			return "post-Sahara AMSS/MDM2AP status timeout";
+		}
+		if (x55_mhi.powered) {
+			hk_mhi_interrupt(&x55_mhi, -1);
+		}
+		x55_poll_pause(10);
+	}
+	hakios_munch_modem_watch_stage("MHI mission power-up");
+	hakios_munch_modem_progress("post-Sahara run state: EE AMSS, MDM2AP STATUS high, ERRFATAL low");
+	hakios_munch_modem_progress("MHI mission power-up: EE %u, MHISTATUS %#x, BAR %#x",
+	    device_ee(&x55_mhi), x55_op_read(NULL, MHI_REG_MHISTATUS), x55_op_read(NULL, 0));
+	int error = hk_mhi_power_up(&x55_mhi, true);
+
+	hakios_munch_modem_progress("MHI mission power-up result %d: EE %u, MHISTATUS %#x, BAR %#x",
+	    error, device_ee(&x55_mhi), x55_op_read(NULL, MHI_REG_MHISTATUS), x55_op_read(NULL, 0));
+	return error != 0 ? "MHI mission power-up failed" : NULL;
 }
 
 /*
@@ -2295,13 +4362,119 @@ invalid:
  * fails, or `seconds` pass; then `watch` seconds of what it does. The MHI configuration is the device tree's (qcom,mhi@0),
  * as the OnePlus 8 Pro's port has it; only the Sahara pair is started.
  */
-bool hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsigned seconds, unsigned watch,
-    unsigned level, vm_offset_t (*cycle)(void));
-static void x55_mission(vm_offset_t (*cycle)(void));
+const char *hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsigned seconds, unsigned watch,
+    unsigned level, vm_offset_t (*cycle)(bool), vm_offset_t (*done_cycle)(void), bool *boot_complete);
+static bool x55_mission(void);
 
-bool
+static bool
+x55_mission_m0(struct hk_mhi *h)
+{
+	return h->failed || (device_state(h) == HK_MHI_STATE_M0 && device_ee(h) == HK_MHI_EE_AMSS);
+}
+
+static int
+x55_mission_handoff(vm_offset_t (*cycle)(bool))
+{
+	struct hk_mhi *h = &x55_mhi;
+	int error;
+
+	if (x55_mission_cycle_enabled) {
+		uint32_t settle_ms = 0;
+
+		/* munch_modem_m3_ms=0  Delay M3 by this many milliseconds after AMSS (default 0). */
+		PE_parse_boot_argn("munch_modem_m3_ms", &settle_ms, sizeof(settle_ms));
+		for (uint32_t ms = 0; ms < settle_ms; ms++) {
+			bool restartable;
+
+			if (x55_boot_fault(&restartable) != NULL) {
+				return EIO;
+			}
+			hk_mhi_interrupt(h, -1);
+			x55_poll_pause(1);
+		}
+		/*
+		 * munch_modem_m3_nowake=1  Release wake when requesting M3. 0 keeps the run114 wake-held request
+		 * (dekefake/hackios-op8pro).
+		 */
+		uint32_t m3_nowake = 1;
+
+		PE_parse_boot_argn("munch_modem_m3_nowake", &m3_nowake, sizeof(m3_nowake));
+		uint32_t m3_wait = m3_nowake ? 2000 : 300, m3_strict = m3_nowake != 0;
+		uint32_t saved_timeout = h->config.timeout_ms;
+
+		/* munch_modem_m3_wait_ms=2000  Wait for the M3 transition. */
+		PE_parse_boot_argn("munch_modem_m3_wait_ms", &m3_wait, sizeof(m3_wait));
+		/* munch_modem_m3_strict=1  Require M3 before PCIe suspend (default 0 with wake held). */
+		PE_parse_boot_argn("munch_modem_m3_strict", &m3_strict, sizeof(m3_strict));
+		h->config.timeout_ms = m3_wait;
+		if (m3_nowake) {
+			x55_mission_unvote();
+			for (unsigned elapsed = 0;; elapsed += 100) {
+				error = hk_mhi_suspend_nowake(h);
+				if (error != EBUSY || elapsed + 100 >= m3_wait) {
+					break;
+				}
+				x55_poll_pause(100);
+			}
+		} else {
+			error = hk_mhi_suspend(h);
+		}
+		h->config.timeout_ms = saved_timeout;
+		if (error == 0 && device_state(h) != HK_MHI_STATE_M3) {
+			error = EIO;
+		}
+		hakios_munch_modem_progress("mission M3 result %d, MHISTATUS %#x%s", error, x55_op_read(NULL, MHI_REG_MHISTATUS),
+		    error != 0 && !m3_strict ? ": cycling the link all the same" : "");
+		x55_mission_unvote();
+		if (error != 0 && m3_strict) {
+			return error;
+		}
+		x55_up = false;
+		x55_bar = cycle(false);
+		if (x55_bar == 0) {
+			return ENXIO;
+		}
+		x55_up = true;
+		uint32_t bhi = x55_op_read(NULL, MHI_REG_BHIOFF);
+
+		if (bhi != h->bhi || device_ee(h) != HK_MHI_EE_AMSS) {
+			hakios_munch_modem_progress("mission PCIe resume lost AMSS or its BHI register layout");
+			return EIO;
+		}
+		/* Restore register bases if lost. Keep the ring memory and indices. */
+		h->ops->lock(h->context);
+		if (rd(h, MHI_REG_CCABAP) != (uint32_t)h->channel_contexts_address ||
+		    rd(h, MHI_REG_ECABAP) != (uint32_t)h->event_contexts_address ||
+		    rd(h, MHI_REG_CRCBAP) != (uint32_t)h->command_context_address) {
+			publish_mhi_contexts(h);
+		}
+		h->ops->unlock(h->context);
+		x55_mission_vote();
+		if (m3_nowake) {
+			h->config.timeout_ms = 2000; /* RC2's MHI controller timeout. */
+		}
+		error = hk_mhi_resume(h);
+		h->config.timeout_ms = saved_timeout;
+		if (m3_nowake) {
+			x55_mission_unvote();
+		}
+	} else {
+		x55_mission_vote();
+		h->ops->lock(h->context);
+		error = wait_for(h, x55_mission_m0, h->config.timeout_ms);
+		h->ops->unlock(h->context);
+	}
+	if (error == 0 && (h->failed || device_state(h) != HK_MHI_STATE_M0 || device_ee(h) != HK_MHI_EE_AMSS)) {
+		error = EIO;
+	}
+	hakios_munch_modem_progress("mission M0 result %d, EE %u, MHISTATUS %#x",
+	    error, device_ee(h), x55_op_read(NULL, MHI_REG_MHISTATUS));
+	return error;
+}
+
+const char *
 hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsigned seconds, unsigned watch,
-    unsigned level, vm_offset_t (*cycle)(void))
+    unsigned level, vm_offset_t (*cycle)(bool), vm_offset_t (*done_cycle)(void), bool *boot_complete)
 {
 	static const struct { uint32_t elements, vector, intmod; bool offload; } rings[17] = {
 		{ 32, 1, 0, false }, { 256, 2, 0, false }, { 256, 3, 0, false }, { 256, 4, 0, false }, { 512, 0, 5, true }, { 512, 0, 5, true },
@@ -2309,14 +4482,45 @@ hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsi
 		{ 0, 0, 0, true }, { 0, 0, 0, true }, { 0, 0, 0, true }, { 1024, 8, 1, false }, { 1024, 9, 0, false },
 	};
 	static struct hk_mhi_config cfg;
-	uint64_t until, last_packet;
+	uint64_t until;
+	const char *failure = NULL;
+	uint32_t restart_seconds = 10;
+	uint32_t dump = 0;
+	uint32_t live_handoff = 0, mission_cycle = 1, early_cycle = 0;
+	bool restartable;
+
+	/* munch_modem_restart_secs=10  Accept a post-Sahara restart within this many seconds. Zero disables detection. */
+	PE_parse_boot_argn("munch_modem_restart_secs", &restart_seconds, sizeof(restart_seconds));
+	/* munch_modem_crash_reason=1  Read bounded Sahara reset diagnostics and the masked modem SMEM crash reason. */
+	PE_parse_boot_argn("munch_modem_crash_reason", &dump, sizeof(dump));
+	sahara_dump_enabled = dump == 1;
+	/* munch_modem_done_cycle=1  Opt in to the immediate Sahara DONE cycle (default 0). */
+	PE_parse_boot_argn("munch_modem_done_cycle", &early_cycle, sizeof(early_cycle));
+	x55_done_cycle_enabled = level == 7 && early_cycle == 1 && done_cycle != NULL;
+	/* munch_modem_mission_cycle=1  Cycle PCIe after AMSS at level 7 (default 1, 0 keeps the original link). */
+	x55_mission_l0 = false;
+	if (!PE_parse_boot_argn("munch_modem_mission_cycle", &mission_cycle, sizeof(mission_cycle))) {
+		/* munch_modem_live_handoff=1  Keep the live AMSS link with the legacy SIM profile L0 vote. */
+		PE_parse_boot_argn("munch_modem_live_handoff", &live_handoff, sizeof(live_handoff));
+		/* munch_modem_cycle=0  Legacy alias for the mission PCIe cycle setting. */
+		if (!PE_parse_boot_argn("munch_modem_cycle", &mission_cycle, sizeof(mission_cycle)) && live_handoff == 1) {
+			mission_cycle = 0;
+			x55_mission_l0 = true;
+		}
+	}
+	/* munch_modem_sahara_echo_mode=1  Echo modes 1 and 3 on continuation HELLO (default 0 selects image transfer). */
+	x55_sahara_echo_mode = 0;
+	PE_parse_boot_argn("munch_modem_sahara_echo_mode", &x55_sahara_echo_mode, sizeof(x55_sahara_echo_mode));
+	x55_mission_wait_enabled = level >= 7;
+	x55_mission_cycle_enabled = x55_mission_wait_enabled && mission_cycle != 0 && cycle != NULL;
 
 	x55_bar = bar;
 	x55_up = true;
 	memset(&cfg, 0, sizeof(cfg));
 	memset(&x55_mhi, 0, sizeof(x55_mhi));
 	memset(&sahara, 0, sizeof(sahara));
-	sahara_in.head = sahara_in.tail = 0;
+	sahara_mapped = SAHARA_LEGACY_IMAGES;
+	sahara_in.head = sahara_in.tail = sahara_in.dropped = 0;
 	cfg.max_channels = 300;
 	cfg.timeout_ms = 3000;
 	cfg.buffer_length = 0x2000;
@@ -2327,7 +4531,7 @@ hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsi
 #ifndef HAKIOS_MODEM
 		/* dekefake/hackios-op8pro befec8d: the host owns IP_HW0. Munch's DTS puts it on rings 7/8. */
 		PE_parse_boot_argn("munch_modem_data", &x55_data_enabled, sizeof(x55_data_enabled));
-		if (x55_data_enabled != 0) {
+		if (x55_data_enabled == 1 && x55_sim_profile) {
 			cfg.channels[cfg.channel_count++] = (struct hk_mhi_channel_config){
 				.number = 100, .elements = 64, .event_ring = 7, .ee_mask = 1u << 2, .burst = 3 };
 			cfg.channels[cfg.channel_count++] = (struct hk_mhi_channel_config){
@@ -2340,8 +4544,10 @@ hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsi
 		/* EFS (10/11): the X55's remotefs Sahara, its memory debug every so often (Android's ks); without it it restarts */
 		cfg.channels[cfg.channel_count++] = (struct hk_mhi_channel_config){ .number = 10, .elements = 16, .event_ring = 1, .inbound = false, .ee_mask = 1u << 2 };
 		cfg.channels[cfg.channel_count++] = (struct hk_mhi_channel_config){ .number = 11, .elements = 16, .event_ring = 1, .inbound = true, .ee_mask = 1u << 2 };
-		cfg.channels[cfg.channel_count++] = (struct hk_mhi_channel_config){ .number = 32, .elements = 16, .event_ring = 3, .inbound = false, .ee_mask = 1u << 2 };
-		cfg.channels[cfg.channel_count++] = (struct hk_mhi_channel_config){ .number = 33, .elements = 16, .event_ring = 3, .inbound = true, .ee_mask = 1u << 2 };
+		if (!x55_sim_profile) {
+			cfg.channels[cfg.channel_count++] = (struct hk_mhi_channel_config){ .number = 32, .elements = 16, .event_ring = 3, .inbound = false, .ee_mask = 1u << 2 };
+			cfg.channels[cfg.channel_count++] = (struct hk_mhi_channel_config){ .number = 33, .elements = 16, .event_ring = 3, .inbound = true, .ee_mask = 1u << 2 };
+		}
 	}
 	cfg.event_count = 17;
 	cfg.hw_event_rings = 10;                        /* rings 7..16 are "mhi,hw-ev" */
@@ -2358,53 +4564,67 @@ hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsi
 	cfg.no_bhie = true;
 	x55_say("munch-x55: MHI up through the X55's boot ROM and SBL, and Sahara on its channels 2 and 3 (munch_modem=6; "
 	    "the MHI host and Sahara of hackios-op8pro)\n");
-	if (hk_mhi_init(&x55_mhi, &x55_ops, NULL, &cfg) != 0 || hk_mhi_power_up(&x55_mhi) != 0) {
+	hakios_munch_modem_progress("MHI initialize and power up");
+	if (hk_mhi_init(&x55_mhi, &x55_ops, NULL, &cfg) != 0 ||
+	    (failure = x55_boot_fault(&restartable)) != NULL || hk_mhi_power_up(&x55_mhi, false) != 0) {
+		if (failure == NULL) {
+			failure = x55_boot_fault(&restartable);
+		}
 		x55_say("munch-x55: mhi: the X55 did not come up through its SBL (EE %u, state %#x, MHISTATUS %#x)\n", x55_mhi.ee,
 		    x55_mhi.state, x55_op_read(NULL, MHI_REG_MHISTATUS));
 		if (manifest_enabled) {
 			hakios_munch_modem_boot_status("4: MHI", false);
 		}
-		x55_up = false;
-		return false;
+		goto down;
 	}
 	if (manifest_enabled) {
 		hakios_munch_modem_boot_status("4: MHI", true);
 	}
-	last_packet = x55_op_nanoseconds(NULL);
-	for (until = last_packet + (uint64_t)seconds * NSEC_PER_SEC;
-	    x55_op_nanoseconds(NULL) < until && !sahara.done && !sahara.finished;) {
-		if (x55_op_read(NULL, 0) == 0xffffffffu) {
-			x55_say("munch-x55: sahara: the link is down (the X55 restarted?)\n");
-			break;
-		}
-		hk_mhi_interrupt(&x55_mhi, -1);
-		while (sahara_in.tail != sahara_in.head && !sahara.done && !sahara.finished) {
-			uint32_t at = sahara_in.tail % SAHARA_QUEUE;
-
-			__asm__ volatile ("dmb ish" ::: "memory");
-			if (sahara_in.channel[at] == 3) {
-				sahara_packet(sahara_in.data[at], sahara_in.length[at]);
-				last_packet = x55_op_nanoseconds(NULL);
-			}
-			sahara_in.tail++;
-		}
-		if (manifest_enabled && !sahara.done && !sahara.finished &&
-		    x55_op_nanoseconds(NULL) - last_packet >= X55_SAHARA_QUIET_NS) {
-			x55_say("munch-x55: sahara: no boot packet in 5 seconds\n");
-			break;
-		}
-		delay_for_interval(500, NSEC_PER_USEC);
-	}
-	x55_say("munch-x55: sahara: %s: %u images, %llu KB served%s\n", sahara.finished ? "ALL IMAGES TAKEN" : sahara.done ? "stopped" :
-	    "out of time", sahara.served_images, sahara.bytes >> 10, sahara.unknown ? " (an unknown image was asked for)" : "");
+	hakios_munch_modem_watch_stage("Sahara");
+	hakios_munch_modem_progress("Sahara command wait");
+	failure = sahara_boot_packets(seconds, restart_seconds, false);
+	*boot_complete = sahara.images_complete || sahara.finished || sahara.restart;
+	x55_say("munch-x55: sahara: %s: %u images, %llu KB served%s\n", *boot_complete ? "ALL IMAGES TAKEN" : "stopped",
+	    sahara.served_images, sahara.bytes >> 10, sahara.unknown ? " (an unknown image was asked for)" : "");
 	if (manifest_enabled) {
 		x55_say("munch-x55: 5: Sahara ended in EE %u with %llu events and %u link requests\n",
 		    x55_mhi.ee, x55_mhi.serviced, x55_mhi.bandwidth_requests);
-		hakios_munch_modem_boot_status("5: Sahara", sahara.finished);
+		hakios_munch_modem_boot_status("5: Sahara", *boot_complete);
 	}
-	if (sahara.finished && level >= 7 && cycle != NULL) {
-		x55_mission(cycle);
-	} else if (sahara.finished) {
+	hakios_munch_modem_progress("Sahara end: complete %u, images %u", *boot_complete, sahara.served_images);
+	if (sahara.finished && x55_mission_wait_enabled) {
+		if (x55_mission_handoff(cycle) == 0 && x55_mission()) {
+			goto down;
+		}
+		const char *fault = x55_boot_fault(&restartable);
+
+		if (!sahara_expected_restart(fault, restartable, (uint64_t)restart_seconds * NSEC_PER_SEC)) {
+			failure = fault != NULL ? fault : "MHI mission handoff or service failed";
+			goto down;
+		}
+	}
+	if (sahara.restart || sahara.cycle_pending) {
+		bool retry_boot = sahara.mission_wait_failed;
+
+		failure = x55_post_sahara(cycle, done_cycle, seconds, restart_seconds);
+		if (failure != NULL) {
+			if (retry_boot || sahara.mission_wait_failed) {
+				*boot_complete = false;
+			}
+			goto down;
+		}
+		sahara.finished = true;
+		if (x55_mission_wait_enabled) {
+			if ((sahara.mission_ready && x55_mission_handoff(cycle) != 0) || !x55_mission()) {
+				failure = "MHI mission handoff or service failed";
+			}
+			goto down;
+		}
+	}
+	if (sahara.mission_wait_failed && failure != NULL) {
+		*boot_complete = false;
+	}
+	if (sahara.finished) {
 		uint32_t last_ee = ~0u, last_status = ~0u;
 		bool link = true;
 
@@ -2425,28 +4645,37 @@ hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsi
 				last_status = status;
 				hk_mhi_interrupt(&x55_mhi, -1);
 			}
-			delay_for_interval(20, NSEC_PER_MSEC);
+			x55_poll_pause(20);
 		}
+	}
+down:
+	x55_mission_unvote();
+	if (failure != NULL && *boot_complete) {
+		x55_up = false;
 	}
 	hk_mhi_power_down(&x55_mhi);
 	x55_up = false;
-	return sahara.finished;
+	if (sahara_dump_enabled) {
+		bzero(&sahara_in, sizeof(sahara_in));
+	}
+	return failure != NULL ? failure : sahara.finished ? NULL : "BHI/MHI power-up failed";
 }
 
 /* ================================ THE MISSION: QRTR, DMS and NAS (munch_modem=7) ================================ */
 
 /*
- * After Sahara the X55 runs its mission (EE AMSS). As Android does (mhi_qcom.c's MHI_CB_EE_MISSION_MODE, and as the
- * OnePlus 8 Pro's port found: without it the X55 resets itself some 2.5 s later), MHI goes to M3, the endpoint to D3hot,
- * the link down and up again (hakios.munch_modem.c's cycle), MHI back to M0; then the mission's channels start, and
- * QRTR runs on 20/21 (and 32/33): the X55's services are announced to a router of ours (node 1, as Android's) -- the
- * one of hakios.mpss.c, on MHI here -- and hakios.nas.c's client asks NAS for the serving system and the signal every
- * second; what it says goes to sysctl kern.hakios.cellular_*, which SpringBoard's status bar shows (inject_sb.c). DMS is
- * asked for low power by default (munch_modem_opmode sets the mode). Nothing else is asked of it: no SIM PIN, no call, no
- * data session; nothing personal (no IMEI, no number) is read or printed.
+ * After Sahara the X55 enters AMSS. The SIM profile holds the Munch PCIe2 link
+ * in L0 and transitions MHI through M3/M0 in place. The older link-cycle
+ * diagnostic still goes through D3hot. Mission IPCR is decimal 20/21 and
+ * remotefs Sahara is 10/11. The SIM profile requests DMS online and publishes
+ * UIM and NAS status to the CoreTelephony replacement and SpringBoard.
  */
 #ifndef HAKIOS_MODEM            /* (hakios.mpss.c, the SM7325's modem, has these when it is built; never on this phone) */
 #include <sys/kauth.h>
+#include <sys/codesign.h>
+#include <sys/ubc.h>
+#include <sys/hakios.munch_data.h>
+#include <sys/hakios.munch_qmap.h>
 #include <sys/hakios.gnss.h>
 #include <sys/hakios.ipa.h>
 #include <sys/hakios.sms.h>
@@ -2491,7 +4720,7 @@ struct hakios_qrtr_port {
 	} lookups[4];
 };
 
-static struct hakios_qrtr_port qrtr_ports[8];
+static struct hakios_qrtr_port qrtr_ports[14];
 static struct {
 	uint32_t service, instance, node, port;
 	bool there;
@@ -2778,6 +5007,9 @@ x55_qrtr_send(struct hakios_qrtr_port *port, uint32_t node, uint32_t to, const v
 	if (port == NULL || port->number == 0 || length > X55_QRTR_MAX) {
 		return EINVAL;
 	}
+	if (hakios_munch_alt_modem()) {
+		return munch_alt_transport_send(port->number, node, to, data, (uint32_t)length);
+	}
 	return qrtr_out_packet(QRTR_DATA, port->number, node, to, data, (uint32_t)length);
 }
 
@@ -2808,9 +5040,11 @@ static const struct hakios_qrtr_ops x55_qrtr_ops = { .open = x55_qrtr_open, .sen
 
 /* ---- DMS: get the mode, then set it if needed, as in xiongnemo/hakios-alioth. ---- */
 
+#define DMS_GET_REVISION        0x23
 #define DMS_GET_IDS             0x25
 #define DMS_GET_OPERATING_MODE  0x2d
 #define DMS_SET_OPERATING_MODE  0x2e
+#define DMS_GET_SOFTWARE_VERSION 0x51
 
 static struct hakios_qrtr_port *dms_port;
 static uint32_t dms_node, dms_port_number;
@@ -2818,15 +5052,38 @@ static int dms_mode = -1, dms_target = 1;
 static uint16_t dms_transaction, dms_waiting;
 static uint64_t dms_deadline, dms_again;
 static bool dms_set_due, dms_online_prep, dms_online_sent;
+static int x55_commcenter_online;
 static bool x55_online_ready(void);
 
-/* Private in-memory transport to the signed telephony daemon. */
+/* DMS replies consumed by the telephony daemon. */
 #define DMS_IMEI_DIGITS 15
 static LCK_MTX_DECLARE(dms_identity_lock, &x55_lck_grp);
+/* The identity is private to the signed daemon. */
 static char dms_imei[DMS_IMEI_DIGITS];
 static bool dms_identity_requested, dms_imei_ready;
 static unsigned dms_identity_attempts;
 static uint64_t dms_identity_again;
+static char dms_revision[MUNCH_MODEM_REVISION_MAX + 1];
+static bool dms_software_requested;
+static unsigned dms_revision_attempts;
+static uint64_t dms_revision_again;
+
+static bool
+dms_identity_allowed(struct proc *p)
+{
+	if (kauth_cred_issuser(kauth_cred_get()) &&
+	    IOCurrentTaskHasEntitlement("com.hakios.modem.identity-read")) return true;
+	if (!__atomic_load_n(&x55_commcenter_online, __ATOMIC_ACQUIRE) ||
+	    hakios_munch_alt_modem() || !csproc_get_platform_binary(p)) return false;
+	const char *identity = cs_identity_get(p);
+	char name[32];
+	proc_selfname(name, sizeof(name));
+	/* The 20F66 CommCenter job runs as _wireless. Require its stock
+	 * signing identity and AppleBaseband entitlement together. */
+	return identity && strcmp(identity, "com.apple.coretelephony") == 0 &&
+	    strcmp(name, "CommCenter") == 0 &&
+	    IOCurrentTaskHasEntitlement("com.apple.driver.AppleBasebandPCI.user-access");
+}
 
 static int
 munch_imei_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
@@ -2834,8 +5091,7 @@ munch_imei_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 	char imei[DMS_IMEI_DIGITS];
 	int error = ENOENT;
 
-	if (req->newptr != USER_ADDR_NULL || !kauth_cred_issuser(kauth_cred_get()) ||
-	    !IOCurrentTaskHasEntitlement("com.hakios.modem.identity-read")) {
+	if (req->newptr != USER_ADDR_NULL || !dms_identity_allowed(req->p)) {
 		return EPERM;
 	}
 	lck_mtx_lock(&dms_identity_lock);
@@ -2853,6 +5109,47 @@ munch_imei_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unuse
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_imei, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
     NULL, 0, munch_imei_sysctl, "S,munch_imei", "private modem identity for the telephony daemon");
+
+static int
+munch_modem_revision_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char revision[sizeof(dms_revision)];
+
+	lck_mtx_lock(&dms_identity_lock);
+	memcpy(revision, dms_revision, sizeof(revision));
+	lck_mtx_unlock(&dms_identity_lock);
+	return revision[0] ? SYSCTL_OUT(req, revision, strlen(revision) + 1) : ENOENT;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_modem_revision, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, munch_modem_revision_sysctl, "A", "X55 DMS software version or fallback revision");
+
+static void
+dms_reset_revision(void)
+{
+	dms_software_requested = false;
+	dms_revision_attempts = 0;
+	dms_revision_again = 0;
+	lck_mtx_lock(&dms_identity_lock);
+	dms_revision[0] = '\0';
+	lck_mtx_unlock(&dms_identity_lock);
+}
+
+static void
+dms_keep_revision(uint16_t message, const uint8_t *revision, size_t length)
+{
+	if (length && revision[length - 1] == 0) length--;
+	if (!length || length > MUNCH_MODEM_REVISION_MAX) return;
+	for (size_t i = 0; i < length; i++) {
+		if (revision[i] < ' ' || revision[i] > '~') return;
+	}
+	lck_mtx_lock(&dms_identity_lock);
+	memcpy(dms_revision, revision, length);
+	dms_revision[length] = '\0';
+	lck_mtx_unlock(&dms_identity_lock);
+	x55_say("munch-x55: dms: firmware available from %#x (%zu bytes)\n", message, length);
+}
 
 static void
 dms_keep_imei(const uint8_t *digits)
@@ -2880,8 +5177,8 @@ dms_keep_imei(const uint8_t *digits)
 static void
 dms_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
-	const uint8_t *m = data, *imei = NULL;
-	uint16_t message, bytes;
+	const uint8_t *m = data, *imei = NULL, *revision = NULL;
+	uint16_t message, bytes, revision_length = 0;
 	uint32_t result = ~0u, error = ~0u;
 	int mode = -1;
 
@@ -2892,7 +5189,7 @@ dms_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 	}
 	message = (uint16_t)(m[3] | m[4] << 8);
 	bytes = (uint16_t)(m[5] | m[6] << 8);
-	if (message != dms_waiting || bytes > length - 7) {
+	if (message != dms_waiting || bytes != length - 7) {
 		return;
 	}
 	length = 7u + bytes;
@@ -2906,31 +5203,76 @@ dms_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 			return;
 		}
 		if (m[at] == 2 && size == 4) {
+			if (result != ~0u) return;
 			result = (uint32_t)(m[at + 3] | m[at + 4] << 8);
 			error = (uint32_t)(m[at + 5] | m[at + 6] << 8);
 		} else if (m[at] == 1 && size == 1 && message == DMS_GET_OPERATING_MODE) {
 			mode = m[at + 3];
+		} else if ((message == DMS_GET_SOFTWARE_VERSION || message == DMS_GET_REVISION) && m[at] == 1) {
+			if (revision != NULL) return;
+			revision = m + at + 3;
+			revision_length = size;
 		} else if (message == DMS_GET_IDS && m[at] == 0x11 && size == DMS_IMEI_DIGITS) {
+			if (imei != NULL) return;
 			imei = m + at + 3;
 		}
 		at += 3 + size;
 	}
+	if (result > 1 || (result == 0) != (error == 0)) return;
 	dms_waiting = 0;
 	if (message == DMS_GET_OPERATING_MODE) {
+		bool became_online = dms_mode != 0 && result == 0 && mode == 0;
+
+		if (dms_mode == 0 && (result != 0 || mode != 0)) dms_reset_revision();
 		dms_mode = result == 0 ? mode : -1;
 		dms_set_due = dms_target >= 0 && dms_mode != dms_target;
 		x55_say("munch-x55: dms: GET 0x2d: result %u, error %u%s, mode %d\n", result, error,
 		    result == 1 && error == 74 ? " (information unavailable)" : "", dms_mode);
+		if (became_online && !hakios_munch_alt_modem()) {
+			hakios_munch_modem_progress("DMS ONLINE: EE %u, MHISTATUS %#x, BAR %#x",
+			    device_ee(&x55_mhi), x55_op_read(NULL, MHI_REG_MHISTATUS), x55_op_read(NULL, 0));
+		}
 	} else if (message == DMS_GET_IDS) {
-		if (dms_identity_requested && result == 0 && imei != NULL) {
+		if (dms_identity_requested && result == 0 && error == 0 && imei != NULL) {
 			dms_keep_imei(imei);
+		}
+		x55_say("munch-x55: dms: equipment identity %s (result %u, error %u)\n",
+		    dms_imei_ready ? "available" : "unavailable", result, error);
+	} else if (message == DMS_GET_SOFTWARE_VERSION || message == DMS_GET_REVISION) {
+		if (dms_mode == 0 && result == 0 && error == 0 && revision != NULL) {
+			dms_keep_revision(message, revision, revision_length);
+		}
+		if (!dms_revision[0]) {
+			x55_say("munch-x55: dms: firmware unavailable from %#x (result %u, error %u)\n",
+			    message, result, error);
 		}
 	} else {
 		x55_say("munch-x55: dms: SET 0x2e mode %d: result %u, error %u\n", dms_target, result, error);
-		if (dms_target == 0 && result == 0) {
-			dms_again = 0; /* Confirm ONLINE before WDS or VOICE. */
+		if (dms_target == 0) {
+			if (result == 0) {
+				dms_again = 0; /* Confirm ONLINE before starting NAS registration. */
+			} else if (x55_sim_profile) {
+				dms_again = x55_op_nanoseconds(NULL) + 2 * NSEC_PER_SEC;
+			}
 		}
 	}
+}
+
+static void
+dms_leave(void)
+{
+	dms_port_number = 0;
+	dms_mode = -1;
+	dms_waiting = 0;
+	dms_again = 0;
+	dms_set_due = false;
+	dms_identity_attempts = 0;
+	dms_identity_again = 0;
+	dms_reset_revision();
+	lck_mtx_lock(&dms_identity_lock);
+	bzero(dms_imei, sizeof(dms_imei));
+	dms_imei_ready = false;
+	lck_mtx_unlock(&dms_identity_lock);
 }
 
 static void
@@ -2944,17 +5286,7 @@ dms_server(void *context, bool arrived, uint32_t service, uint32_t version, uint
 		dms_node = node;
 		dms_port_number = port;
 	} else if (!arrived && node == dms_node && port == dms_port_number) {
-		dms_port_number = 0;
-		dms_mode = -1;
-		dms_waiting = 0;
-		dms_again = 0;
-		dms_set_due = false;
-		dms_identity_attempts = 0;
-		dms_identity_again = 0;
-		lck_mtx_lock(&dms_identity_lock);
-		bzero(dms_imei, sizeof(dms_imei));
-		dms_imei_ready = false;
-		lck_mtx_unlock(&dms_identity_lock);
+		dms_leave();
 	}
 }
 
@@ -2994,10 +5326,9 @@ dms_tick(uint64_t now)
 		return;
 	}
 	if (dms_waiting != 0) {
-		if (dms_waiting != DMS_GET_IDS) {
-			x55_say("munch-x55: dms: no reply to %#x in 2 s\n", dms_waiting);
-		}
+		x55_say("munch-x55: dms: no reply to %#x in 2 s\n", dms_waiting);
 		if (dms_waiting == DMS_GET_OPERATING_MODE && dms_target == 0) {
+			if (dms_mode == 0) dms_reset_revision();
 			dms_mode = -1;
 		}
 		dms_set_due = dms_waiting == DMS_GET_OPERATING_MODE && dms_target >= 0;
@@ -3009,7 +5340,7 @@ dms_tick(uint64_t now)
 		x55_say("munch-x55: dms: ONLINE deferred until GET succeeds\n");
 	}
 	if (dms_set_due && dms_target == 0 && dms_online_prep) {
-		if (dms_online_sent) {
+		if (dms_online_sent && !x55_sim_profile) {
 			dms_set_due = false;
 		} else if (!x55_online_ready()) {
 			return;
@@ -3023,10 +5354,19 @@ dms_tick(uint64_t now)
 		dms_set_due = false;
 		x55_say("munch-x55: dms: asking for operating mode %d\n", dms_target);
 		dms_request(DMS_SET_OPERATING_MODE, mode, sizeof(mode), now);
-	} else if (now >= dms_again && (dms_mode < 0 || (dms_target >= 0 && dms_mode != dms_target))) {
+	} else if (now >= dms_again && (hakios_munch_alt_modem() || dms_mode < 0 || (dms_target >= 0 && dms_mode != dms_target))) {
 		dms_again = now + 20 * NSEC_PER_SEC;
 		dms_request(DMS_GET_OPERATING_MODE, NULL, 0, now);
-	} else if (dms_identity_requested && !dms_imei_ready && dms_identity_attempts < 5 && now >= dms_identity_again) {
+	} else if (x55_sim_profile && dms_mode == 0 && !dms_software_requested) {
+		dms_software_requested = true;
+		dms_request(DMS_GET_SOFTWARE_VERSION, NULL, 0, now);
+	} else if (x55_sim_profile && dms_mode == 0 && !dms_revision[0] &&
+	    dms_revision_attempts < 3 && now >= dms_revision_again) {
+		dms_revision_attempts++;
+		dms_revision_again = now + 5 * NSEC_PER_SEC;
+		dms_request(DMS_GET_REVISION, NULL, 0, now);
+	} else if (dms_identity_requested && !dms_imei_ready && dms_identity_attempts < 5 && now >= dms_identity_again &&
+	    (!x55_sim_profile || dms_mode == 0)) {
 		dms_identity_attempts++;
 		dms_identity_again = now + 5 * NSEC_PER_SEC;
 		dms_request(DMS_GET_IDS, NULL, 0, now);
@@ -3702,7 +6042,7 @@ loc_tick(uint64_t now)
 	}
 	if (loc.step < sizeof(setup) / sizeof(setup[0])) {
 		if (loc.step == 0 && (dms_port_number == 0 || dms_transaction == 0 || dms_set_due ||
-		    (dms_waiting != 0 && dms_waiting != DMS_GET_IDS))) {
+		    (dms_waiting != 0 && dms_waiting != DMS_GET_IDS && dms_waiting != DMS_GET_REVISION))) {
 			return;
 		}
 		unsigned i = loc.step++;
@@ -3783,7 +6123,8 @@ root_file(const char *name, uint64_t *size)
 	if (free_slot == 24) {
 		return NULL;
 	}
-	tftp_cache[free_slot].data = hakios_image_file("fw", name, &tftp_cache[free_slot].size, NULL);
+	tftp_cache[free_slot].data = hakios_munch_x55_image_read("fw", name,
+	    &tftp_cache[free_slot].size, NULL, 2000, NULL);
 	if (tftp_cache[free_slot].data == NULL) {
 		return NULL;
 	}
@@ -3803,7 +6144,7 @@ root_file(const char *name, uint64_t *size)
  * Qualcomm's wsize, a window of blocks sent without waiting, rsize, how much of the file, and
  * seek, from where) are answered in an OACK, and the blocks go from a port of ours opened for the
  * transfer, as TFTP wants. Writes are retained in RAM for the mission.
- * munch_modem_tftp_harden=1  Restrict writes to /readwrite/ and reclaim stalled slots under load.
+ * munch_modem_tftp_harden=1  Reclaim stalled TFTP slots under load.
  */
 #define TQFTP_SERVICE           4096
 #define TQFTP_INSTANCE          1               /* version 1, instance 0 */
@@ -3830,20 +6171,13 @@ struct tftp_transfer {
 	uint32_t blksize, wsize, rsize, seek;
 	uint64_t active_at;
 	uint32_t sent, last;                    /* last is set after sending the final short or empty block */
-	bool writing, borrowed;                 /* borrowed data belongs to the firmware cache */
-	uint8_t *written;                       /* a write: what has come, up to TFTP_WRITE_MAX */
+	bool writing;
 	uint32_t written_size, expected;
-	char name[96];
 };
 static struct tftp_transfer tftp_transfers[4];
 
-/* What the modem writes, kept for the run (it reads some of it back); not on the storage. */
-#define TFTP_WRITE_MAX          (1u << 20)
-static struct {
-	char name[96];
-	uint8_t *data;
-	uint32_t size;
-} tftp_files[8];
+/* Limit the size of an acknowledged write. Its payload is discarded. */
+#define TFTP_WRITE_MAX          (8u << 20)
 
 static void
 tftp_error(struct hakios_qrtr_port *from, uint32_t node, uint32_t port, uint16_t code, const char *text)
@@ -3873,16 +6207,7 @@ tftp_transfer_end(struct tftp_transfer *t)
 	/* Close the port before releasing its transfer buffers (oosexgang/hakios-xnu-kernel a83116bb). */
 	x55_qrtr_close(t->port);
 	t->port = NULL;
-	if (t->data != NULL && !t->borrowed) {
-		uint8_t *data = __DECONST(uint8_t *, t->data);
-
-		kfree_data(data, t->size != 0 ? t->size : 1);
-	}
 	t->data = NULL;
-	if (t->written != NULL) {
-		kfree_data(t->written, TFTP_WRITE_MAX);
-		t->written = NULL;
-	}
 }
 
 static uint64_t
@@ -3971,8 +6296,13 @@ tftp_transfer_receive(void *context, uint32_t node, uint32_t port, const void *d
 		size_t n = length - 4;
 		uint8_t ack[4] = { 0, TFTP_ACK, (uint8_t)(block >> 8), (uint8_t)block };
 
-		if (block != t->expected) {
-			tftp_error(t->port, node, port, TFTP_EBADOP, "block out of sequence");
+		if (t->expected > 1 && block == (uint16_t)(t->expected - 1)) {
+			/* Re-ACK a retransmission without counting it twice. */
+			(void)x55_qrtr_send(t->port, node, port, ack, sizeof(ack));
+			return;
+		}
+		if (block != (uint16_t)t->expected || n > t->blksize) {
+			tftp_error(t->port, node, port, TFTP_EBADOP, "unexpected DATA block");
 			tftp_transfer_end(t);
 			return;
 		}
@@ -3981,40 +6311,14 @@ tftp_transfer_receive(void *context, uint32_t node, uint32_t port, const void *d
 			tftp_transfer_end(t);
 			return;
 		}
-		memcpy(t->written + t->written_size, m + 4, n);
 		t->written_size += (uint32_t)n;
 		t->active_at = x55_op_nanoseconds(NULL);
 		t->expected++;
 		if (block % t->wsize == 0 || n < t->blksize) {
-			x55_qrtr_send(t->port, node, port, ack, sizeof(ack));
+			(void)x55_qrtr_send(t->port, node, port, ack, sizeof(ack));
 		}
 		if (n < t->blksize) {
-			/* the last block: the file is kept, under its name, for the run */
-			unsigned f, free_slot = 8;
-
-			for (f = 0; f < 8; f++) {
-				if (tftp_files[f].data != NULL && strcmp(tftp_files[f].name, t->name) == 0) {
-					break;
-				}
-				if (tftp_files[f].data == NULL && free_slot == 8) {
-					free_slot = f;
-				}
-			}
-			if (f == 8) {
-				f = free_slot;
-			}
-			if (f < 8) {
-				if (tftp_files[f].data != NULL) {
-					kfree_data(tftp_files[f].data, tftp_files[f].size != 0 ? tftp_files[f].size : 1);
-				}
-				tftp_files[f].data = kalloc_data(t->written_size ? t->written_size : 1, Z_WAITOK);
-				if (tftp_files[f].data != NULL) {
-					memcpy(tftp_files[f].data, t->written, t->written_size);
-					tftp_files[f].size = t->written_size;
-					strlcpy(tftp_files[f].name, t->name, sizeof(tftp_files[f].name));
-				}
-			}
-			x55_say("munch-x55: tftp: write complete: %u bytes, retained %d\n", t->written_size, f < 8);
+			x55_say("munch-x55: tftp: write complete: %u bytes discarded\n", t->written_size);
 			tftp_served++;
 			tftp_transfer_end(t);
 		}
@@ -4109,7 +6413,7 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 	/* Policy and slot reclamation adapted from oosexgang/hakios-xnu-kernel 7bec1696. */
 	bool readwrite = strncmp(name, "/readwrite/", 11) == 0 && name[11] != '\0' &&
 	    strnstr(name + 11, "..", strlen(name + 11)) == NULL;
-	if (writing && (strlen(name) >= sizeof(t->name) || (tftp_harden != 0 && !readwrite))) {
+	if (writing && !readwrite) {
 		tftp_error(tftp_port, node, port, TFTP_EACCESS, "write path refused");
 		tftp_refused++;
 		return;
@@ -4188,8 +6492,7 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 	}
 	if (writing) {
 		bzero(t, sizeof(*t));
-		t->written = kalloc_data(TFTP_WRITE_MAX, Z_WAITOK);
-		t->port = t->written == NULL ? NULL : x55_qrtr_open(tftp_transfer_receive, NULL, t);
+		t->port = x55_qrtr_open(tftp_transfer_receive, NULL, t);
 		if (t->port == NULL) {
 			tftp_transfer_end(t);
 			tftp_error(tftp_port, node, port, TFTP_ENOENT, "no port");
@@ -4202,8 +6505,7 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 		t->expected = 1;
 		t->blksize = blksize;
 		t->wsize = wsize;
-		strlcpy(t->name, name, sizeof(t->name));
-		x55_say("munch-x55: tftp: write into RAM, block size %u, window %u\n", blksize, wsize);
+		x55_say("munch-x55: tftp: accepting write for discard, block size %u, window %u\n", blksize, wsize);
 		if (!options) {
 			uint8_t ack[4] = { 0, TFTP_ACK, 0, 0 };
 
@@ -4213,30 +6515,12 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 		size = 0;
 		goto oack;
 	}
-	/* A read of a retained write owns a snapshot, since a later write can replace the entry. */
 	bzero(t, sizeof(*t));
 	file = NULL;
-	for (unsigned f = 0; f < 8 && file == NULL && (tftp_harden == 0 || readwrite); f++) {
-		if (tftp_files[f].data != NULL && strcmp(tftp_files[f].name, name) == 0) {
-			size = tftp_files[f].size;
-			uint8_t *copy = kalloc_data(size != 0 ? size : 1, Z_WAITOK);
+	const char *path = tftp_file_of(name);
 
-			if (copy == NULL) {
-				tftp_error(tftp_port, node, port, TFTP_ENOENT, "no transfer buffer");
-				tftp_refused++;
-				return;
-			}
-			memcpy(copy, tftp_files[f].data, size);
-			file = copy;
-		}
-	}
-	if (file == NULL) {
-		const char *path = tftp_file_of(name);
-
-		if (path != NULL && snprintf(fwname, sizeof(fwname), "image/%s", path) < (int)sizeof(fwname)) {
-			file = root_file(fwname, &size);
-			t->borrowed = true;
-		}
+	if (path != NULL && snprintf(fwname, sizeof(fwname), "image/%s", path) < (int)sizeof(fwname)) {
+		file = root_file(fwname, &size);
 	}
 	if (file == NULL) {
 		x55_say("munch-x55: tftp: read refused, file unavailable\n");
@@ -4259,7 +6543,6 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 	t->wsize = wsize;
 	t->rsize = rsize;
 	t->seek = seek;
-	strlcpy(t->name, name, sizeof(t->name));
 	if (tftp_requests <= 40) {
 		x55_say("munch-x55: tftp: read %llu bytes; blocks of %u, window %u, %u requested, offset %u\n", size, blksize,
 	        wsize, rsize, seek);
@@ -4309,7 +6592,7 @@ static struct {
 	uint64_t base[16], length[16], done, bytes;
 	unsigned logged;
 } efs;
-enum { EFS_IDLE, EFS_TABLE, EFS_REGION };
+enum { EFS_IDLE, EFS_TABLE, EFS_REGION, EFS_RESET };
 
 static void
 efs_send(const void *data, size_t length)
@@ -4356,7 +6639,7 @@ efs_next(void)
 		uint32_t reset[2] = { SAHARA_RESET, 8 };
 
 		x55_say("munch-x55: efs: memory debug done: %u regions, %llu KB read and thrown away\n", efs.entries, efs.bytes >> 10);
-		efs.state = EFS_IDLE;
+		efs.state = EFS_RESET;
 		efs_send(reset, 8);
 	}
 }
@@ -4367,14 +6650,18 @@ efs_packet(const uint8_t *p, uint32_t length)
 	const uint32_t *w = (const uint32_t *)p;
 
 	if (efs.state == EFS_TABLE || efs.state == EFS_REGION) {
-		uint32_t take = length < efs.want - efs.got ? length : efs.want - efs.got;
+		if (length == 0 || length > efs.want - efs.got) {
+			x55_say("munch-x55: efs: invalid memory read length\n");
+			efs.state = EFS_IDLE;
+			return;
+		}
 
 		if (efs.state == EFS_TABLE) {
-			memcpy(efs.table + efs.got, p, take < sizeof(efs.table) - efs.got ? take : sizeof(efs.table) - efs.got);
+			memcpy(efs.table + efs.got, p, length);
 		} else {
-			efs.bytes += take;
+			efs.bytes += length;
 		}
-		efs.got += take;
+		efs.got += length;
 		if (efs.got < efs.want) {
 			return;
 		}
@@ -4382,7 +6669,6 @@ efs_packet(const uint8_t *p, uint32_t length)
 			uint32_t entry_size = efs.is64 ? 64 : 52;
 
 			efs.entries = efs.table_length / entry_size;
-			efs.entries = efs.entries > 16 ? 16 : efs.entries;
 			for (uint32_t i = 0; i < efs.entries; i++) {
 				const uint8_t *e = efs.table + i * entry_size;
 
@@ -4397,6 +6683,13 @@ efs_packet(const uint8_t *p, uint32_t length)
 					efs.base[i] = b;
 					efs.length[i] = l;
 				}
+				if (efs.length[i] > X55_EMPTY_EFS_SIZE ||
+				    (efs.length[i] != 0 && efs.length[i] - 1 >
+				    (efs.is64 ? UINT64_MAX : UINT32_MAX) - efs.base[i])) {
+					x55_say("munch-x55: efs: invalid memory region\n");
+					efs.state = EFS_IDLE;
+					return;
+				}
 			}
 			x55_say("munch-x55: efs: memory debug: %u regions\n", efs.entries);
 			efs.entry = 0;
@@ -4407,7 +6700,7 @@ efs_packet(const uint8_t *p, uint32_t length)
 		efs_next();
 		return;
 	}
-	if (length < 8) {
+	if (length < 8 || w[1] != length) {
 		return;
 	}
 	if (efs.logged++ < 20) {
@@ -4415,8 +6708,12 @@ efs_packet(const uint8_t *p, uint32_t length)
 	}
 	switch (w[0]) {
 	case SAHARA_HELLO: {
+		if (length != 48) {
+			break;
+		}
 		uint32_t reply[12] = { SAHARA_HELLO_RESP, 0x30, 2, 1, 0, w[5], 0, 0, 0, 0, 0, 0 };
 
+		efs.state = EFS_IDLE;
 		efs_send(reply, 0x30);
 		break;
 	}
@@ -4424,16 +6721,25 @@ efs_packet(const uint8_t *p, uint32_t length)
 	case SAHARA_64BIT_MEM_DEBUG: {
 		uint64_t address, table_length;
 
-		if (manifest_enabled) {
+		if (manifest_enabled && !x55_sim_profile) {
 			const uint32_t reset[2] = { SAHARA_RESET, 8 };
 
 			efs_send(reset, sizeof(reset));
 			break;
 		}
 		efs.is64 = w[0] == SAHARA_64BIT_MEM_DEBUG;
+		if (length != (efs.is64 ? 24u : 16u)) {
+			break;
+		}
 		address = efs.is64 ? ((uint64_t)w[3] << 32 | w[2]) : w[2];
 		table_length = efs.is64 ? ((uint64_t)w[5] << 32 | w[4]) : w[3];
-		efs.table_length = table_length > sizeof(efs.table) ? (uint32_t)sizeof(efs.table) : (uint32_t)table_length;
+		uint32_t entry_size = efs.is64 ? 64 : 52;
+		if (table_length == 0 || table_length > entry_size * 16u || table_length % entry_size ||
+		    table_length - 1 > (efs.is64 ? UINT64_MAX : UINT32_MAX) - address) {
+			x55_say("munch-x55: efs: invalid memory table extent\n");
+			break;
+		}
+		efs.table_length = (uint32_t)table_length;
 		efs.want = efs.table_length;
 		efs.got = 0;
 		efs.bytes = 0;
@@ -4441,6 +6747,12 @@ efs_packet(const uint8_t *p, uint32_t length)
 		efs_read(address, efs.table_length);
 		break;
 	}
+	case SAHARA_RESET_RESP:
+		if (efs.state == EFS_RESET && length == 8) {
+			efs.state = EFS_IDLE;
+			x55_say("munch-x55: efs: sync complete (RESET_RESP)\n");
+		}
+		break;
 	default:
 		break;
 	}
@@ -4465,11 +6777,723 @@ x55_nas_changed(void *context, const struct hakios_nas_state *state)
 	    state->has_signal ? "" : "none read, ", state->has_signal ? state->dbm : 0, state->radio_interface, state->bars);
 }
 
+/* UMI's UIM/GW selection and NAS refresh on Thyme's separate NAS clients. */
+#include <sys/hakios.munch_sim_wire.h>
+
+static LCK_MTX_DECLARE(x55_sim_lock, &x55_lck_grp);
+static struct x55_sim_status x55_sim_status = { .version = X55_SIM_STATUS_VERSION };
+
+struct x55_sim_endpoint {
+	struct hakios_qrtr_port *client;
+	uint32_t node, port, service;
+	uint64_t next, expires;
+	uint16_t txn, waiting;
+};
+
+static struct {
+	struct x55_sim_endpoint endpoint;
+	struct sdx55_cell_status cards;
+	uint64_t sampled_at;
+	unsigned provisioned, provision_subscription, provision_attempted;
+	bool sampled;
+} x55_uim;
+
+static struct x55_sim_dsd {
+	struct x55_sim_endpoint endpoint;
+	uint16_t query;
+} x55_sim_dsd[X55_SIM_LINES];
+
+static uint32_t x55_secondary_gw, x55_dsd_probe;
+
+static struct x55_sim_nas {
+	struct x55_sim_endpoint endpoint;
+	struct x55_sim_line state;
+	struct x55_sim_rssi rssi;
+	uint64_t indication_at;
+	uint16_t query;
+	uint32_t radios;
+	uint8_t lte_domain, nr_domain;
+	uint8_t roaming, lte_roaming, nr_roaming;
+	bool lte_full, nr_full, auto_registration;
+	char serving_plmn[7], lte_plmn[7], nr_plmn[7], named_plmn[7];
+	char serving_name[64], plmn_name[64];
+} x55_sim_nas[X55_SIM_LINES];
+
+static uint64_t x55_sim_log_at;
+static uint64_t x55_sim_signal_log_at[X55_SIM_LINES][2];
+
+static int
+x55_sim_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	struct x55_sim_status status;
+
+	lck_mtx_lock(&x55_sim_lock);
+	status = x55_sim_status;
+	lck_mtx_unlock(&x55_sim_lock);
+	return SYSCTL_OUT(req, &status, sizeof(status));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_sim_status, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, x55_sim_sysctl, "S,x55_sim_status", "X55 per-SIM state and NAS measurements");
+
+static const char *
+x55_sim_network(const struct x55_sim_nas *nas, uint8_t radio)
+{
+	if (radio == 12 && nas->nr_full && (nas->nr_domain == 2 || nas->nr_domain == 3) &&
+	    nas->nr_plmn[0]) return nas->nr_plmn;
+	if (radio == 8 && nas->lte_full && nas->lte_domain >= 1 && nas->lte_domain <= 3 &&
+	    nas->lte_plmn[0]) return nas->lte_plmn;
+	if (nas->state.registration != 1 || (radio && !(nas->radios & (1u << radio)))) return "";
+	return nas->serving_plmn;
+}
+
+static uint8_t
+x55_sim_nas_radio(const struct x55_sim_nas *nas, bool nr, bool lte)
+{
+	if (nr || (nas->radios & (1u << 12))) return 12;
+	if (lte || (nas->radios & (1u << 8))) return 8;
+	if (nas->radios & (1u << 5)) return 5;
+	if (nas->radios & (1u << 4)) return 4;
+	return 0;
+}
+
+static const struct x55_sim_signal *
+x55_sim_radio_signal(const struct x55_sim_line *line, uint8_t radio)
+{
+	return radio == 12 ? &line->nr : radio == 8 ? &line->lte : NULL;
+}
+
+static void
+x55_sim_publish(bool active)
+{
+	struct x55_sim_status status = {.version = X55_SIM_STATUS_VERSION, .active = active};
+	int16_t dbm = 0;
+	uint64_t now = x55_op_nanoseconds(NULL);
+	bool show_sample = now >= x55_sim_log_at;
+
+	if (active) {
+		for (unsigned i = 0; i < X55_SIM_LINES; i++) {
+			status.card[i] = x55_sim_slot_state(&x55_uim.cards, i);
+			if (x55_uim.sampled && x55_uim.cards.slots[i].card_state == 1)
+				status.present_mask |= 1u << i;
+		}
+	}
+	for (unsigned i = 0; active && i < X55_SIM_LINES; i++) {
+		struct x55_sim_nas *nas = &x55_sim_nas[i];
+		struct x55_sim_line *line = &status.line[i];
+		const struct sdx55_gw_app *app = &x55_uim.cards.gw[i];
+		bool mapped = x55_uim.sampled && app->slot < X55_SIM_LINES &&
+		    app->slot != x55_uim.cards.gw[1 - i].slot &&
+		    app->card_state == 1 && (app->app_type == 1 || app->app_type == 2);
+		bool nr = nas->nr_full && (nas->nr_domain == 2 || nas->nr_domain == 3);
+		bool lte = nas->lte_full && nas->lte_domain >= 1 && nas->lte_domain <= 3;
+
+		*line = nas->state;
+		line->slot = mapped ? app->slot + 1 : 0;
+		line->registered = mapped && status.card[app->slot] == X55_SIM_READY &&
+		    dms_mode == 0 && line->nas_bound && (line->registration == 1 || nr || lte);
+		const char *name_source = "none";
+		const char *serving_code = mapped && line->nas_bound && dms_mode == 0 ? nas->serving_plmn : "";
+		if (line->registered) {
+			line->radio = x55_sim_nas_radio(nas, nr, lte);
+			uint8_t roaming = line->radio == 12 ? nas->nr_roaming :
+			    line->radio == 8 ? nas->lte_roaming : X55_SIM_ROAM_UNKNOWN;
+			const char *plmn = x55_sim_network(nas, line->radio);
+			bool serving_matches = plmn[0] && strcmp(plmn, nas->serving_plmn) == 0;
+			status.roaming[i] = roaming ? roaming : serving_matches ? nas->roaming : X55_SIM_ROAM_UNKNOWN;
+			const struct x55_sim_signal *signal = x55_sim_radio_signal(line, line->radio);
+			int16_t signal_dbm = 0;
+			if (signal != NULL && (signal->valid & X55_SIM_RSRP)) {
+				signal_dbm = signal->rsrp;
+				line->bars = bars_for(signal_dbm);
+			} else if (nas->rssi.radio && line->radio == nas->rssi.radio) {
+				signal_dbm = nas->rssi.dbm;
+				line->bars = x55_sim_rssi_bars(nas->rssi.dbm);
+				status.coarse_mask |= 1u << i;
+			}
+			serving_code = plmn;
+			if (plmn[0] && strcmp(plmn, nas->serving_plmn) == 0 && nas->serving_name[0]) {
+				strlcpy(line->operator_name, nas->serving_name, sizeof(line->operator_name));
+				name_source = "serving";
+			} else if (plmn[0] && strcmp(plmn, nas->named_plmn) == 0 && nas->plmn_name[0]) {
+				strlcpy(line->operator_name, nas->plmn_name, sizeof(line->operator_name));
+				name_source = "PLMN-name";
+			} else if (plmn[0]) {
+				strlcpy(line->operator_name, plmn, sizeof(line->operator_name));
+				name_source = "PLMN";
+			}
+			if (status.selected == 0) {
+				status.selected = i + 1;
+				dbm = signal_dbm;
+			}
+		}
+		const struct x55_sim_line *previous = &x55_sim_status.line[i];
+		bool coarse = (status.coarse_mask & (1u << i)) != 0;
+		if (line->nas_bound && (show_sample || line->registered != previous->registered ||
+		    line->registration != previous->registration || line->radio != previous->radio ||
+		    line->bars != previous->bars || status.roaming[i] != x55_sim_status.roaming[i] ||
+		    ((status.coarse_mask ^ x55_sim_status.coarse_mask) & (1u << i)) ||
+		    strcmp(line->operator_name, previous->operator_name) != 0)) {
+			const char *mnc = serving_code[0] ? serving_code + 3 : "";
+			x55_say("munch-x55: NAS line %u slot %u registration %u CS %u PS %u RAT %u bars %u (%s) "
+			    "PLMN %.3s%s%.3s operator %s source %s roam %u; "
+			    "LTE mask %#x RSRP %d RSRQ %d SINR (0.1 dB) %d; NR mask %#x RSRP %d RSRQ %d SINR (0.1 dB) %d\n",
+			    i + 1, line->slot, line->registration, line->cs_attach, line->ps_attach, line->radio, line->bars,
+			    coarse ? "coarse NAS 0x20 RSSI" : line->bars ? "RSRP" : "unavailable",
+			    serving_code[0] ? serving_code : "---", *mnc ? "-" : "", mnc,
+			    line->operator_name[0] ? "present" : "unavailable", name_source, status.roaming[i],
+			    line->lte.valid, line->lte.rsrp, line->lte.rsrq, line->lte.sinr_tenth,
+			    line->nr.valid, line->nr.rsrp, line->nr.rsrq, line->nr.sinr_tenth);
+			if (show_sample && mapped) {
+				x55_say("munch-x55: NAS subscription %u PLMN candidates 0x24 %.3s/%.3s 0x4d LTE %.3s/%.3s NR %.3s/%.3s\n",
+				    i + 1, nas->serving_plmn, nas->serving_plmn[0] ? nas->serving_plmn + 3 : "",
+				    nas->lte_plmn, nas->lte_plmn[0] ? nas->lte_plmn + 3 : "",
+				    nas->nr_plmn, nas->nr_plmn[0] ? nas->nr_plmn + 3 : "");
+			}
+		}
+	}
+	if (show_sample) x55_sim_log_at = now + 20 * NSEC_PER_SEC;
+
+	lck_mtx_lock(&x55_sim_lock);
+	x55_sim_status = status;
+	const struct x55_sim_line *selected = status.selected ? &status.line[status.selected - 1] : NULL;
+	cellular_up = active && dms_mode == 0;
+	cellular_registered = selected != NULL;
+	cellular_bars = selected != NULL ? selected->bars : 0;
+	cellular_dbm = dbm;
+	cellular_radio = selected != NULL ? selected->radio : 0;
+	strlcpy(cellular_operator, selected != NULL ? selected->operator_name : "", sizeof(cellular_operator));
+	lck_mtx_unlock(&x55_sim_lock);
+}
+
+static bool
+x55_uim_reply(const uint8_t *body, size_t length)
+{
+	const uint8_t *card = NULL;
+	unsigned bytes = 0;
+
+	for (size_t at = 0; at < length;) {
+		unsigned n = sdx55_cell_le16(body + at + 1);
+		if (body[at] == 0x10) {
+			if (card != NULL) return false;
+			card = body + at + 3;
+			bytes = n;
+		}
+		at += n + 3; /* sdx55_cell_body already validated the complete TLV list. */
+	}
+	struct sdx55_cell_status cards;
+	if (card == NULL || x55_sim_decode_cards(card, bytes, &cards) != 0) return false;
+
+	for (unsigned i = 0; i < X55_SIM_LINES; i++) {
+		enum x55_sim_card state = x55_sim_slot_state(&cards, i);
+		if (!x55_uim.sampled || state != x55_sim_slot_state(&x55_uim.cards, i)) {
+			static const char *const states[] = {"unknown", "absent", "initializing", "ready", "PIN required",
+			    "PUK required", "card error"};
+			x55_say("munch-x55: UIM slot %u %s\n", i + 1, states[state]);
+		}
+		const struct sdx55_gw_app *old = &x55_uim.cards.gw[i], *new = &cards.gw[i];
+		struct x55_sim_nas *nas = &x55_sim_nas[i];
+		if (!x55_uim.sampled || old->slot != new->slot || old->app_type != new->app_type ||
+		    old->app_index != new->app_index || old->app_state != new->app_state || old->card_state != new->card_state) {
+			x55_say("munch-x55: UIM subscription %u GW slot %u state %u\n",
+			    i + 1, new->slot < X55_SIM_LINES ? new->slot + 1u : 0, new->app_state);
+			/* Discard measurements and any reply for a previous UIM app. */
+			struct x55_sim_endpoint endpoint = nas->endpoint;
+			*nas = (struct x55_sim_nas){.endpoint = endpoint};
+			nas->endpoint.waiting = 0;
+			nas->endpoint.next = 0;
+			nas->state.registration = UINT8_MAX;
+		}
+	}
+	if (cards.present_cards == 0 || (x55_uim.sampled && cards.present_cards < x55_uim.cards.present_cards)) {
+		x55_uim.provisioned = 0;
+		x55_uim.provision_attempted = 0;
+	}
+	x55_uim.cards = cards;
+	x55_uim.sampled = true;
+	x55_uim.sampled_at = x55_op_nanoseconds(NULL);
+	return true;
+}
+
+static bool
+x55_sim_nas_reply(struct x55_sim_nas *nas, uint16_t message, const uint8_t *body, size_t length)
+{
+	if (message == SDX55_NAS_GET_SIGNAL_INFO) {
+		return x55_sim_decode_signal(body, length, &nas->state.lte, &nas->state.nr) == 0;
+	}
+	if (message == SDX55_NAS_GET_SIGNAL_STRENGTH) {
+		return x55_sim_decode_strength(body, length, &nas->state.lte, &nas->rssi) == 0;
+	}
+	if (message == SDX55_NAS_GET_PLMN_NAME) {
+		for (size_t at = 0; at < length;) {
+			unsigned n = sdx55_cell_le16(body + at + 1);
+			if (body[at] == 0x10) {
+				sdx55_cell_eons(nas->plmn_name, body + at + 3, n);
+				return nas->plmn_name[0] != 0;
+			}
+			at += n + 3;
+		}
+		return false;
+	}
+
+	struct x55_sim_nas next = *nas;
+	bool serving = message == SDX55_NAS_GET_SERVING_SYSTEM;
+	bool status_seen = false;
+	unsigned mcc = 0, mnc = 0, pcs_mcc = 0, pcs_mnc = 0, pcs_digits = 0;
+	if (serving) {
+		next.serving_name[0] = 0;
+		next.serving_plmn[0] = 0;
+		next.radios = 0;
+		next.roaming = X55_SIM_ROAM_UNKNOWN;
+	} else {
+		next.lte_full = next.nr_full = false;
+		next.lte_domain = next.nr_domain = 0;
+		next.lte_roaming = next.nr_roaming = X55_SIM_ROAM_UNKNOWN;
+		bzero(next.lte_plmn, sizeof(next.lte_plmn));
+		bzero(next.nr_plmn, sizeof(next.nr_plmn));
+	}
+	for (size_t at = 0; at < length;) {
+		unsigned tag = body[at], n = sdx55_cell_le16(body + at + 1);
+		const uint8_t *p = body + at + 3;
+		at += n + 3;
+		if (serving) {
+			if (tag == 1) {
+				if (status_seen || n < 5 || p[0] > 4 || p[1] > 2 || p[2] > 2 ||
+				    sdx55_cell_enum_mask(p + 4, n - 4, &next.radios) != 0) return false;
+				next.state.registration = p[0];
+				next.state.cs_attach = p[1];
+				next.state.ps_attach = p[2];
+				status_seen = true;
+			} else if (tag == 0x10 && n == 1 && p[0] <= 1) {
+				next.roaming = p[0] ? X55_SIM_ROAM_HOME : X55_SIM_ROAM_AWAY;
+			} else if (tag == 0x12 && n >= 5 && p[4] == n - 5) {
+				mcc = sdx55_cell_le16(p);
+				mnc = sdx55_cell_le16(p + 2);
+				if (p[4] != 0 && !sdx55_cell_name(next.serving_name, 0, 0, p + 5, p[4]))
+					next.serving_name[0] = 0;
+			} else if (tag == 0x27 && n == 5 && p[4] <= 1) {
+				pcs_mcc = sdx55_cell_le16(p);
+				pcs_mnc = sdx55_cell_le16(p + 2);
+				pcs_digits = 2 + p[4];
+			}
+		} else if ((tag == 0x14 || tag == 0x4a) && n == 3) {
+			if (tag == 0x14) next.lte_full = p[0] == 2;
+			else next.nr_full = p[0] == 2;
+		} else if ((tag == 0x19 || tag == 0x4b) && n >= 29) {
+			uint8_t domain = p[0] == 1 && !(p[6] == 1 && p[7]) ? p[1] : 0;
+			uint8_t roaming = p[4] == 1 && p[5] <= 1 ?
+			    (p[5] ? X55_SIM_ROAM_AWAY : X55_SIM_ROAM_HOME) : X55_SIM_ROAM_UNKNOWN;
+			if (tag == 0x19) {
+				next.lte_domain = domain;
+				next.lte_roaming = roaming;
+				sdx55_cell_system_plmn(next.lte_plmn, p);
+			} else {
+				next.nr_domain = domain;
+				next.nr_roaming = roaming;
+				sdx55_cell_system_plmn(next.nr_plmn, p);
+			}
+		}
+	}
+	if (serving && !status_seen) return false;
+	if (mcc != 0) {
+		sdx55_cell_plmn(next.serving_plmn, mcc, mnc,
+		    mcc == pcs_mcc && mnc == pcs_mnc && pcs_digits ? pcs_digits : mnc > 99 ? 3 : 2);
+	}
+	*nas = next;
+	return true;
+}
+
+static void
+x55_sim_after(struct x55_sim_endpoint *q, struct x55_sim_nas *nas, uint16_t message, bool ok)
+{
+	uint64_t now = x55_op_nanoseconds(NULL);
+
+	q->waiting = 0;
+	q->next = now;
+	switch (message) {
+	case SDX55_UIM_GET_CARD_STATUS:
+		q->next = now + 3 * NSEC_PER_SEC;
+		break;
+	case SDX55_UIM_PROVISION:
+		if (!ok) x55_uim.provisioned = 0;
+		q->next = now + NSEC_PER_SEC;
+		break;
+	case SDX55_NAS_BIND_SUBSCRIPTION:
+		nas->state.nas_bound = ok;
+		nas->query = SDX55_NAS_GET_SERVING_SYSTEM;
+		if (!ok) q->next = now + 5 * NSEC_PER_SEC;
+		break;
+	case SDX55_NAS_GET_SERVING_SYSTEM:
+		if (!ok) {
+			nas->state.registration = UINT8_MAX;
+			nas->radios = 0;
+			nas->roaming = X55_SIM_ROAM_UNKNOWN;
+			nas->serving_plmn[0] = nas->serving_name[0] = 0;
+		}
+		nas->query = SDX55_NAS_GET_SYSTEM_INFO;
+		break;
+	case SDX55_NAS_GET_SYSTEM_INFO:
+		if (!ok) {
+			nas->lte_full = nas->nr_full = false;
+			nas->lte_roaming = nas->nr_roaming = X55_SIM_ROAM_UNKNOWN;
+			nas->lte_plmn[0] = nas->nr_plmn[0] = 0;
+		}
+		nas->query = SDX55_NAS_GET_SIGNAL_INFO;
+		break;
+	case SDX55_NAS_GET_SIGNAL_INFO: {
+		if (!ok) {
+			nas->state.lte = (struct x55_sim_signal){0};
+			nas->state.nr = (struct x55_sim_signal){0};
+		}
+		unsigned index = (unsigned)(nas - x55_sim_nas);
+		const struct sdx55_gw_app *app = &x55_uim.cards.gw[index];
+		bool nr = nas->nr_full && (nas->nr_domain == 2 || nas->nr_domain == 3);
+		bool lte = nas->lte_full && nas->lte_domain >= 1 && nas->lte_domain <= 3;
+		uint8_t radio = x55_sim_nas_radio(nas, nr, lte);
+		const struct x55_sim_signal *signal = x55_sim_radio_signal(&nas->state, radio);
+
+		nas->query = SDX55_NAS_GET_PLMN_NAME;
+		if (radio && (!signal || !(signal->valid & X55_SIM_RSRP)) &&
+		    x55_uim.sampled && app->slot < X55_SIM_LINES &&
+		    x55_sim_slot_state(&x55_uim.cards, app->slot) == X55_SIM_READY &&
+		    (nas->state.registration == 1 || nr || lte)) {
+			nas->query = SDX55_NAS_GET_SIGNAL_STRENGTH;
+		} else {
+			nas->rssi = (struct x55_sim_rssi){0};
+		}
+		break;
+	}
+	case SDX55_NAS_GET_SIGNAL_STRENGTH:
+		if (!ok) nas->rssi = (struct x55_sim_rssi){0};
+		nas->query = SDX55_NAS_GET_PLMN_NAME;
+		break;
+	case SDX55_NAS_GET_PLMN_NAME:
+	case SDX55_NAS_REGISTER_AUTO:
+		nas->query = SDX55_NAS_GET_SERVING_SYSTEM;
+		q->next = now + 3 * NSEC_PER_SEC;
+		break;
+	}
+}
+
+static void
+x55_sim_signal_log(struct x55_sim_nas *nas, uint16_t message, const uint8_t *body, size_t length,
+    int result, unsigned error)
+{
+	unsigned line = (unsigned)(nas - x55_sim_nas);
+	uint64_t now = x55_op_nanoseconds(NULL);
+	uint64_t *log_at = &x55_sim_signal_log_at[line][message == SDX55_NAS_GET_SIGNAL_STRENGTH];
+	if (now < *log_at) return;
+	*log_at = now + 20 * NSEC_PER_SEC;
+
+	char tags[180] = "";
+	size_t used = 0;
+	for (size_t at = 0; length - at >= 3;) {
+		unsigned n = sdx55_cell_le16(body + at + 1);
+		int count = snprintf(tags + used, sizeof(tags) - used, " %02x/%u", body[at], n);
+		if (count < 0 || (size_t)count >= sizeof(tags) - used) {
+			strlcpy(tags + used, " ...", sizeof(tags) - used);
+			break;
+		}
+		used += count;
+		if (n > length - at - 3) break;
+		at += n + 3;
+	}
+	x55_say("munch-x55: NAS signal line %u message %#x result %s error %u body %zu TLVs%s\n",
+	    line + 1, message, result == 0 ? "success" : result == EINVAL ? "invalid" : "refused",
+	    error, length, tags);
+}
+
+static void
+x55_sim_dsd_finish(struct x55_sim_dsd *dsd, const char *result, unsigned error)
+{
+	struct x55_sim_endpoint *q = &dsd->endpoint;
+	x55_say("munch-x55: DSD subscription %u message %#x result %s error %u\n",
+	    (unsigned)(dsd - x55_sim_dsd) + 1, q->waiting, result, error);
+	dsd->query = q->waiting == SDX55_DSD_BIND_SUBSCRIPTION && error == 0 ? SDX55_DSD_GET_SYSTEM_STATUS : 0;
+	q->waiting = 0;
+}
+
+static void
+x55_sim_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	struct x55_sim_endpoint *q = context;
+	uint16_t message = q->waiting, error = 0;
+	struct x55_sim_nas *nas = q->service == 3 ? (struct x55_sim_nas *)q : NULL;
+
+	if (node != q->node || port != q->port) return;
+	if (nas != NULL && nas->state.nas_bound && dms_mode == 0 && message == 0 &&
+	    nas->query == SDX55_NAS_GET_SERVING_SYSTEM && sdx55_nas_network_indication(data, length)) {
+		uint64_t now = x55_op_nanoseconds(NULL);
+		if (now >= nas->indication_at) {
+			nas->indication_at = now + 3 * NSEC_PER_SEC;
+			q->next = now;
+		}
+		return;
+	}
+	if (message == 0) return;
+	int result = sdx55_cell_body(message, q->txn, data, length, &error);
+	if (q->service == SDX55_DSD_SERVICE) {
+		if (result != EINVAL) {
+			x55_sim_dsd_finish((struct x55_sim_dsd *)q, result == 0 ? "success" : "refused", error);
+		}
+		return;
+	}
+	const uint8_t *packet = data;
+	if (nas != NULL && (message == SDX55_NAS_GET_SIGNAL_INFO || message == SDX55_NAS_GET_SIGNAL_STRENGTH) &&
+	    length >= 7 && packet[0] == 2 &&
+	    sdx55_cell_le16(packet + 1) == q->txn && sdx55_cell_le16(packet + 3) == message) {
+		x55_sim_signal_log(nas, message, packet + 7, length - 7, result, error);
+	}
+	if (result == EINVAL) return;
+	const uint8_t *body = packet + 7;
+	bool ok = result == 0;
+	if (ok && message == SDX55_UIM_GET_CARD_STATUS) {
+		ok = x55_uim_reply(body, length - 7);
+	} else if (ok && nas != NULL && message != SDX55_NAS_BIND_SUBSCRIPTION && message != SDX55_NAS_REGISTER_AUTO) {
+		ok = x55_sim_nas_reply(nas, message, body, length - 7);
+	}
+	if (message == SDX55_UIM_PROVISION) {
+		x55_say("munch-x55: UIM GW activation subscription %u slot %u result %s error %u\n",
+		    x55_uim.provision_subscription, x55_uim.provisioned, ok ? "success" : "refused", error);
+	} else if (message == SDX55_NAS_BIND_SUBSCRIPTION || message == SDX55_NAS_REGISTER_AUTO) {
+		x55_say("munch-x55: SIM profile QMI service %u message %#x subscription %u result %s error %u\n",
+		    q->service, message, (unsigned)(nas - x55_sim_nas) + 1,
+		    ok ? "success" : "refused", error);
+	}
+	x55_sim_after(q, nas, message, ok);
+}
+
+static void
+x55_sim_server(void *context, bool arrived, __unused uint32_t service, __unused uint32_t version,
+    uint32_t instance, uint32_t node, uint32_t port)
+{
+	struct x55_sim_endpoint *q = context;
+	/* The qcrild DSD bind and system-status exchange uses instance 1. */
+	if (q->service == SDX55_DSD_SERVICE && instance != 1) return;
+	if (arrived && q->port == 0) {
+		q->node = node;
+		q->port = port;
+		q->next = 0;
+		if (q->service == SDX55_DSD_SERVICE) {
+			((struct x55_sim_dsd *)q)->query = SDX55_DSD_BIND_SUBSCRIPTION;
+		}
+	} else if (!arrived && q->node == node && q->port == port) {
+		struct x55_sim_endpoint endpoint = *q;
+		endpoint.port = endpoint.waiting = 0;
+		if (q->service == 11) {
+			bzero(&x55_uim, sizeof(x55_uim));
+			x55_uim.endpoint = endpoint;
+		} else if (q->service == SDX55_DSD_SERVICE) {
+			*(struct x55_sim_dsd *)q = (struct x55_sim_dsd){.endpoint = endpoint};
+		} else {
+			struct x55_sim_nas *nas = (struct x55_sim_nas *)q;
+			*nas = (struct x55_sim_nas){.endpoint = endpoint};
+			nas->state.registration = UINT8_MAX;
+		}
+	}
+}
+
+static void
+x55_sim_endpoint_open(struct x55_sim_endpoint *q, unsigned service)
+{
+	q->service = service;
+	q->client = x55_qrtr_open(x55_sim_receive, x55_sim_server, q);
+	if (q->client != NULL) {
+		(void)x55_qrtr_lookup(q->client, service, 0, 0);
+	}
+}
+
+static bool
+x55_sim_due(struct x55_sim_endpoint *q, struct x55_sim_nas *nas, uint64_t now)
+{
+	if (q->port == 0) return false;
+	if (q->waiting != 0 && now >= q->expires) {
+		if (q->waiting == SDX55_UIM_PROVISION) {
+			x55_say("munch-x55: UIM GW activation subscription %u slot %u timed out\n",
+			    x55_uim.provision_subscription, x55_uim.provisioned);
+		} else if (nas != NULL && q->waiting == SDX55_NAS_BIND_SUBSCRIPTION) {
+			x55_say("munch-x55: NAS bind subscription %u timed out\n", (unsigned)(nas - x55_sim_nas) + 1);
+		}
+		x55_sim_after(q, nas, q->waiting, false);
+	}
+	return q->waiting == 0 && now >= q->next;
+}
+
+static bool
+x55_sim_send(struct x55_sim_endpoint *q, uint16_t message, unsigned argument, uint64_t now)
+{
+	uint8_t request[64];
+	size_t n;
+
+	if (++q->txn == 0) ++q->txn;
+	switch (message) {
+	case SDX55_UIM_PROVISION: {
+		unsigned slot = 0;
+		const struct sdx55_uim_app *app = sdx55_uim_secondary_app(&x55_uim.cards, &slot);
+		n = app && slot == argument ? sdx55_uim_activate_gw(q->txn, 2, slot, app, request, sizeof(request)) :
+		    sdx55_uim_provision_request(q->txn, argument, &x55_uim.cards, request, sizeof(request));
+		break;
+	}
+	case SDX55_DSD_BIND_SUBSCRIPTION:
+		n = sdx55_dsd_bind_request(q->txn, argument, request, sizeof(request));
+		break;
+	case SDX55_NAS_BIND_SUBSCRIPTION:
+		n = sdx55_cell_bind_request(message, q->txn, argument, request, sizeof(request));
+		break;
+	case SDX55_NAS_GET_SIGNAL_STRENGTH:
+		n = x55_sim_strength_request(q->txn, request, sizeof(request));
+		break;
+	case SDX55_NAS_GET_PLMN_NAME:
+		n = sdx55_cell_plmn_request(q->txn, argument, request, sizeof(request));
+		break;
+	case SDX55_NAS_REGISTER_AUTO: {
+		const uint8_t automatic[] = {1, 1, 0, 1, 0x11, 1, 0, 0};
+		n = sdx55_cell_empty_request(message, q->txn, request, sizeof(request));
+		request[5] = sizeof(automatic);
+		memcpy(request + n, automatic, sizeof(automatic));
+		n += sizeof(automatic);
+		break;
+	}
+	default:
+		n = sdx55_cell_empty_request(message, q->txn, request, sizeof(request));
+		break;
+	}
+	if (n == 0 || x55_qrtr_send(q->client, q->node, q->port, request, n) != 0) {
+		q->next = now + NSEC_PER_SEC;
+		return false;
+	}
+	q->waiting = message;
+	q->expires = now + 3 * NSEC_PER_SEC;
+	return true;
+}
+
+static void
+x55_sim_open(void)
+{
+	x55_secondary_gw = x55_dsd_probe = 1;
+	/* munch_modem_secondary_gw=0  Skip activation of an unmapped secondary GW session. */
+	PE_parse_boot_argn("munch_modem_secondary_gw", &x55_secondary_gw, sizeof(x55_secondary_gw));
+	/* munch_modem_dsd_probe=0  Skip DSD client bind and status probes for the two GW subscriptions. */
+	PE_parse_boot_argn("munch_modem_dsd_probe", &x55_dsd_probe, sizeof(x55_dsd_probe));
+	x55_sim_endpoint_open(&x55_uim.endpoint, 11);
+	for (unsigned i = 0; i < X55_SIM_LINES; i++) {
+		x55_sim_nas[i].state.registration = UINT8_MAX;
+		x55_sim_endpoint_open(&x55_sim_nas[i].endpoint, 3);
+		if (x55_dsd_probe == 1) x55_sim_endpoint_open(&x55_sim_dsd[i].endpoint, SDX55_DSD_SERVICE);
+	}
+	x55_sim_publish(true);
+}
+
+static void
+x55_sim_tick(uint64_t now)
+{
+	struct x55_sim_endpoint *uim = &x55_uim.endpoint;
+	if (x55_uim.sampled && now >= x55_uim.sampled_at &&
+	    now - x55_uim.sampled_at >= 15 * NSEC_PER_SEC) {
+		bzero(&x55_uim.cards, sizeof(x55_uim.cards));
+		x55_uim.sampled = false;
+		x55_say("munch-x55: UIM card status expired\n");
+	}
+	if (x55_sim_due(uim, NULL, now)) {
+		unsigned slot = 0, subscription = 0, attempt = 0;
+		if (!(hakios_munch_alt_modem() && dms_target < 0) && dms_mode == 0 && x55_uim.sampled) {
+			if (!(x55_uim.provision_attempted & 1u)) {
+				slot = sdx55_uim_provision_slot(&x55_uim.cards);
+				subscription = slot;
+				attempt = 1;
+			}
+			if (!slot && x55_secondary_gw == 1 && !(x55_uim.provision_attempted & 2u) &&
+			    sdx55_uim_secondary_app(&x55_uim.cards, &slot)) {
+				subscription = 2;
+				attempt = 2;
+			}
+		}
+		if (slot) {
+			if (x55_sim_send(uim, SDX55_UIM_PROVISION, slot, now)) {
+				x55_uim.provisioned = slot;
+				x55_uim.provision_subscription = subscription;
+				x55_uim.provision_attempted |= attempt;
+			}
+		} else {
+			(void)x55_sim_send(uim, SDX55_UIM_GET_CARD_STATUS, 0, now);
+		}
+	}
+	for (unsigned i = 0; dms_mode == 0 && i < X55_SIM_LINES; i++) {
+		struct x55_sim_nas *nas = &x55_sim_nas[i];
+		struct x55_sim_dsd *dsd = &x55_sim_dsd[i];
+		struct x55_sim_endpoint *dsd_endpoint = &dsd->endpoint;
+		if (dsd_endpoint->waiting && now >= dsd_endpoint->expires) {
+			x55_sim_dsd_finish(dsd, "timed out", ETIMEDOUT);
+		}
+		if (dsd->query && !dsd_endpoint->waiting && now >= dsd_endpoint->next &&
+		    x55_uim.sampled && x55_uim.cards.gw[i].slot < X55_SIM_LINES &&
+		    x55_uim.cards.gw[1 - i].slot < X55_SIM_LINES &&
+		    x55_uim.cards.gw[i].slot != x55_uim.cards.gw[1 - i].slot) {
+			(void)x55_sim_send(dsd_endpoint, dsd->query, i + 1, now);
+		}
+		if (!x55_sim_due(&nas->endpoint, nas, now)) continue;
+		unsigned message = nas->state.nas_bound ? nas->query : SDX55_NAS_BIND_SUBSCRIPTION;
+		unsigned argument = i + 1;
+		if (message == SDX55_NAS_GET_PLMN_NAME) {
+			const struct sdx55_gw_app *app = &x55_uim.cards.gw[i];
+			if (!nas->auto_registration && x55_uim.sampled && x55_uim.cards.present_cards == 1 &&
+			    app->slot < X55_SIM_LINES &&
+			    x55_uim.provisioned == app->slot + 1u && x55_sim_slot_state(&x55_uim.cards, app->slot) == X55_SIM_READY &&
+			    nas->state.registration != 1 && !nas->nr_full && !nas->lte_full) {
+				nas->auto_registration = x55_sim_send(&nas->endpoint, SDX55_NAS_REGISTER_AUTO, 0, now);
+				continue;
+			}
+			bool nr = nas->nr_full && (nas->nr_domain == 2 || nas->nr_domain == 3);
+			bool lte = nas->lte_full && nas->lte_domain >= 1 && nas->lte_domain <= 3;
+			uint8_t radio = x55_sim_nas_radio(nas, nr, lte);
+			const char *plmn = x55_sim_network(nas, radio);
+			if (!plmn[0] || (strcmp(plmn, nas->serving_plmn) == 0 && nas->serving_name[0]) ||
+			    (strcmp(plmn, nas->named_plmn) == 0 && nas->plmn_name[0])) {
+				x55_sim_after(&nas->endpoint, nas, message, true);
+				continue;
+			}
+			unsigned mcc = (plmn[0] - '0') * 100 + (plmn[1] - '0') * 10 + (plmn[2] - '0');
+			unsigned mnc = (plmn[3] - '0') * 10 + (plmn[4] - '0');
+			if (plmn[5]) mnc = mnc * 10 + (plmn[5] - '0');
+			argument = mcc | (mnc << 10) | ((plmn[5] != 0) << 20);
+			strlcpy(nas->named_plmn, plmn, sizeof(nas->named_plmn));
+			nas->plmn_name[0] = 0;
+		}
+		if (!x55_sim_send(&nas->endpoint, (uint16_t)message, argument, now) &&
+		    message == SDX55_NAS_GET_SIGNAL_STRENGTH) {
+			nas->rssi = (struct x55_sim_rssi){0};
+		}
+	}
+	x55_sim_publish(true);
+}
+
 /*
  * dekefake/hackios-op8pro befec8d / 37f3812 (APSL 2.0): WDA/WDS over QRTR, raw IPv4 or IPv6 over
  * QMAP/IP_HW0. Only the mission thread touches MHI. Network output queues a copy,
  * so closing the queue fences the BSD interface before the PCIe link goes down.
  */
+/* UMI 4b09a24: the threaded loader return gives the worker a chance to
+ * close its bearers before the fallback quiesce resets PCIe2. */
+void hakios_munch_x55_stop(void);
+
+void
+hakios_munch_x55_stop(void)
+{
+	if (hakios_munch_alt_modem()) {
+		hakios_munch_pcie2_stop();
+		return;
+	}
+	if (!__atomic_load_n(&x55_cellular_running, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	__atomic_store_n(&x55_stop_requested, true, __ATOMIC_RELEASE);
+	for (unsigned i = 0; i < 400 && __atomic_load_n(&x55_cellular_running, __ATOMIC_ACQUIRE); i++) {
+		delay_for_interval(20, NSEC_PER_MSEC);
+	}
+}
+
+static bool x55_tearing_down;
+
 static bool x55_mission_failed(void);
 
 #define X55_DATA_MUX4 1
@@ -4478,7 +7502,7 @@ static bool x55_mission_failed(void);
 #define X55_IP_MAX 1500
 static LCK_MTX_DECLARE(x55_tx_lock, &x55_lck_grp);
 static struct {
-	uint8_t packet[X55_TX_SLOTS][4 + X55_IP_MAX + 3];
+	uint8_t packet[X55_TX_SLOTS][8 + X55_IP_MAX];
 	uint16_t length[X55_TX_SLOTS];
 	unsigned head, tail;
 	uint32_t mtu;
@@ -4486,24 +7510,165 @@ static struct {
 	bool up;
 } x55_tx;
 
+/* The mission thread owns flow-control state and every MHI operation. */
+static struct {
+	uint8_t ack[8][20];
+	unsigned head, count;
+	bool paused, failed;
+} x55_flow;
+static unsigned x55_data_rx, x55_data_tx;
+static bool x55_data_formatted;
+static int x55_data_status, x55_data_requested;
+static uint8_t x55_data_subscription;
+
+/* The mission worker retires packets. A hold during a send drops the
+ * remaining IPv4 packets at the next drain. */
+static unsigned x55_pdp_holds;
+static bool x55_pdp_discard;
+
+void
+munch_commcenter_hold_tx(bool hold)
+{
+	lck_mtx_lock(&x55_tx_lock);
+	if (hold) {
+		x55_pdp_holds++;
+		x55_pdp_discard |= x55_tx.family == 4;
+	} else if (x55_pdp_holds) {
+		x55_pdp_holds--;
+	}
+	lck_mtx_unlock(&x55_tx_lock);
+}
+
+int
+munch_commcenter_report_throughput(const struct munch_pdp_throughput *rates)
+{
+	struct if_bandwidths output = {
+		.eff_bw = rates->output_effective, .max_bw = rates->output_max,
+	};
+	struct if_bandwidths input = {
+		.eff_bw = rates->input_effective, .max_bw = rates->input_max,
+	};
+	lck_mtx_lock(&x55_tx_lock);
+	bool up = x55_tx.up && x55_tx.family == 4;
+	lck_mtx_unlock(&x55_tx_lock);
+	ifnet_t interface = NULL;
+	int error = up ? ifnet_find_by_name("en1", &interface) : ENETDOWN;
+	if (!error) {
+		error = ifnet_set_bandwidths(interface, &output, &input);
+		ifnet_release(interface);
+	}
+	return error;
+}
+
+static int
+x55_commcenter_online_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	int online = __atomic_load_n(&x55_commcenter_online, __ATOMIC_ACQUIRE);
+	return SYSCTL_OUT(req, &online, sizeof(online));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_commcenter_online, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, x55_commcenter_online_sysctl, "I", "Native CommCenter services published");
+
+static int
+x55_commcenter_pdp_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	struct munch_commcenter_pdp pdp = {0};
+
+	lck_mtx_lock(&x55_tx_lock);
+	if (x55_tx.up && __atomic_load_n(&x55_commcenter_online, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&x55_data_status, __ATOMIC_ACQUIRE) == MUNCH_DATA_ON &&
+	    __atomic_load_n(&x55_data_requested, __ATOMIC_ACQUIRE)) {
+		pdp.subscription = x55_data_subscription;
+		pdp.family = x55_tx.family;
+	}
+	lck_mtx_unlock(&x55_tx_lock);
+	return SYSCTL_OUT(req, &pdp, sizeof(pdp));
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_commcenter_pdp, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, x55_commcenter_pdp_sysctl, "S,munch_commcenter_pdp", "Native CommCenter bearer state");
+
+
+static void
+x55_data_state(enum munch_data_state state)
+{
+	int previous = __atomic_exchange_n(&x55_data_status, state, __ATOMIC_ACQ_REL);
+
+	if (previous != (int)state) {
+		x55_say("munch-x55: data state %d, packets TX %u RX %u\n", state, x55_data_tx, x55_data_rx);
+	}
+}
+
+static int
+x55_data_request(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = __atomic_load_n(&x55_data_requested, __ATOMIC_ACQUIRE);
+	int error = SYSCTL_OUT(req, &value, sizeof(value));
+
+	if (error || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (kauth_cred_getuid(kauth_cred_get()) != 0) {
+		const char *identity = cs_identity_get(req->p);
+
+		if (identity == NULL || !csproc_get_platform_binary(req->p) ||
+		    (strcmp(identity, "com.apple.Preferences") != 0 && strcmp(identity, "com.apple.springboard") != 0)) {
+			return EPERM;
+		}
+	}
+	if (req->newlen != sizeof(value)) {
+		return EINVAL;
+	}
+	error = SYSCTL_IN(req, &value, sizeof(value));
+	if (error || (value != 0 && value != 1)) {
+		return error ? error : EINVAL;
+	}
+	if (__atomic_load_n(&x55_data_status, __ATOMIC_ACQUIRE) == MUNCH_DATA_UNAVAILABLE) {
+		return ENXIO;
+	}
+	__atomic_store_n(&x55_data_requested, value, __ATOMIC_RELEASE);
+	return 0;
+}
+
+static int
+x55_data_status_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int state = __atomic_load_n(&x55_data_status, __ATOMIC_ACQUIRE);
+
+	return SYSCTL_OUT(req, &state, sizeof(state));
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_data_request, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, x55_data_request, "I", "Request an X55 data bearer");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_data_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, x55_data_status_sysctl, "I", "X55 data bearer state");
+
+static uint8_t
+x55_packet_subscription(void)
+{
+	/* Use the registered SIM already chosen by the SIM/signal profile. */
+	uint8_t line = x55_sim_status.selected;
+
+	if (line == 0 || dms_mode != 0) {
+		return 0;
+	}
+	const struct x55_sim_nas *nas = &x55_sim_nas[line - 1];
+	const struct x55_sim_line *status = &x55_sim_status.line[line - 1];
+	bool attached = status->registration == 1 && status->ps_attach == 1;
+	bool nr = nas->nr_full && (nas->nr_domain == 2 || nas->nr_domain == 3);
+
+	return attached || nr ? line : 0;
+}
+
 static size_t
 x55_ip_length(const uint8_t *ip, size_t available, uint8_t family)
 {
-	size_t size;
-
 	if (available < (family == 6 ? 40u : 20u) || (ip[0] >> 4) != family) {
 		return 0;
 	}
-	if (family == 6) {
-		size = 40u + (size_t)(ip[4] << 8 | ip[5]);
-	} else {
-		size = (size_t)(ip[2] << 8 | ip[3]);
-		size_t header = 4u * (ip[0] & 0xf);
+	size_t size = family == 6 ? 40u + sdx55_qmap_be16(ip + 4) : sdx55_qmap_be16(ip + 2);
 
-		if (header < 20 || size < header) {
-			return 0;
-		}
-	}
 	return size <= available ? size : 0;
 }
 
@@ -4520,19 +7685,16 @@ x55_data_transmit(uint8_t mux, const void *packet, size_t length)
 	size_t size = x55_ip_length(ip, length, mux == X55_DATA_MUX6 ? 6 : 4);
 	lck_mtx_lock(&x55_tx_lock);
 	if (x55_tx.up && mux == x55_tx.mux && size != 0 && size <= x55_tx.mtu &&
+	    (mux != X55_DATA_MUX4 || (!x55_pdp_holds && !x55_pdp_discard)) &&
 	    x55_tx.head - x55_tx.tail < X55_TX_SLOTS) {
-		unsigned at = x55_tx.head++ % X55_TX_SLOTS;
-		uint8_t *frame = x55_tx.packet[at];
-		size_t pad = (4 - size % 4) % 4;
+		unsigned at = x55_tx.head % X55_TX_SLOTS;
+		size_t bytes = sdx55_qmap_encode(mux, ip, size, x55_tx.packet[at], sizeof(x55_tx.packet[at]));
 
-		frame[0] = (uint8_t)pad;
-		frame[1] = mux;
-		frame[2] = (uint8_t)((size + pad) >> 8);
-		frame[3] = (uint8_t)(size + pad);
-		memcpy(frame + 4, ip, size);
-		memset(frame + 4 + size, 0, pad);
-		x55_tx.length[at] = (uint16_t)(4 + size + pad);
-		queued = true;
+		if (bytes != 0) {
+			x55_tx.length[at] = (uint16_t)bytes;
+			x55_tx.head++;
+			queued = true;
+		}
 	}
 	lck_mtx_unlock(&x55_tx_lock);
 	return queued;
@@ -4545,7 +7707,12 @@ x55_data_drain(void)
 		unsigned at;
 
 		lck_mtx_lock(&x55_tx_lock);
-		if (x55_tx.head == x55_tx.tail) {
+		if (x55_pdp_discard) {
+			if (x55_tx.family == 4) x55_tx.tail = x55_tx.head;
+			x55_pdp_discard = false;
+		}
+		if (x55_flow.paused || x55_flow.count != 0 || x55_tx.head == x55_tx.tail ||
+		    (x55_tx.family == 4 && x55_pdp_holds)) {
 			lck_mtx_unlock(&x55_tx_lock);
 			break;
 		}
@@ -4560,41 +7727,62 @@ x55_data_drain(void)
 		}
 		lck_mtx_lock(&x55_tx_lock);
 		x55_tx.tail++;
+		x55_data_tx++;
 		lck_mtx_unlock(&x55_tx_lock);
 	}
 }
 
 static void
-x55_data_input(const uint8_t *frame, size_t length)
+x55_data_input(const uint8_t *data, size_t length)
 {
-	while (length >= 4) {
-		size_t size = (size_t)(frame[2] << 8 | frame[3]), pad = frame[0] & 0x3f;
-		const uint8_t *ip = frame + 4;
+	while (length != 0) {
+		struct sdx55_qmap_frame frame;
+		size_t used = sdx55_qmap_next(x55_tx.mux, data, length, &frame);
 
-		if (size > length - 4) {
+		if (used == 0) {
 			return;
 		}
-		if ((frame[0] & 0xc0) == 0 && frame[1] == x55_tx.mux && size >= pad) {
-			size_t ip_length = x55_ip_length(ip, size - pad, x55_tx.family);
-
-			if (ip_length != 0 && ip_length <= x55_tx.mtu) {
-				hakios_cell_receive(x55_tx.mux, ip, ip_length);
+		if (frame.kind == SDX55_QMAP_FLOW_ENABLE || frame.kind == SDX55_QMAP_FLOW_DISABLE) {
+			if (x55_flow.count == sizeof(x55_flow.ack) / sizeof(x55_flow.ack[0])) {
+				x55_flow.failed = true;
+				return;
 			}
+			unsigned at = (x55_flow.head + x55_flow.count++) % (sizeof(x55_flow.ack) / sizeof(x55_flow.ack[0]));
+			memcpy(x55_flow.ack[at], frame.ack, sizeof(frame.ack));
+			x55_flow.paused = frame.kind == SDX55_QMAP_FLOW_DISABLE;
+		} else if (frame.kind == (x55_tx.family == 6 ? SDX55_QMAP_IPV6 : SDX55_QMAP_IPV4) &&
+		    frame.ip_length <= x55_tx.mtu) {
+			hakios_cell_receive(x55_tx.mux, frame.ip, frame.ip_length);
+			x55_data_rx++;
 		}
-		length -= 4 + size;
-		frame += 4 + size;
+		length -= used;
+		data += used;
+	}
+}
+
+static void
+x55_data_ack(void)
+{
+	for (unsigned i = 0; i < 4 && x55_flow.count != 0 && !x55_mission_failed(); i++) {
+		uint8_t *ack = x55_flow.ack[x55_flow.head];
+
+		if (mhi_send(&x55_mhi, 100, ack, sizeof(x55_flow.ack[0]), true) != 0) {
+			break;
+		}
+		x55_flow.head = (x55_flow.head + 1) % (sizeof(x55_flow.ack) / sizeof(x55_flow.ack[0]));
+		x55_flow.count--;
 	}
 }
 
 /* what came on the mission's channels, to the router */
-static void
+static bool
 x55_pump(unsigned budget)
 {
-	if (budget == 0 || !x55_mhi.allocated) {
-		hk_mhi_interrupt(&x55_mhi, -1);
-	} else {
+	bool saturated = false;
+
+	if (x55_mhi.allocated) {
 		x55_mhi.ops->lock(x55_mhi.context);
-		service_all(&x55_mhi, budget);
+		saturated = service_all(&x55_mhi, budget == 0 ? 8 : budget);
 		x55_mhi.ops->unlock(x55_mhi.context);
 	}
 	while (sahara_in.tail != sahara_in.head) {
@@ -4603,14 +7791,18 @@ x55_pump(unsigned budget)
 		__asm__ volatile ("dmb ish" ::: "memory");
 		if (sahara_in.channel[at] == 21 || sahara_in.channel[at] == 33) {
 			qrtr_input(sahara_in.channel[at], sahara_in.data[at], sahara_in.length[at]);
+			bzero(sahara_in.data[at], sahara_in.length[at]);
 		} else if (sahara_in.channel[at] == 11) {
 			efs_packet(sahara_in.data[at], sahara_in.length[at]);
+			bzero(sahara_in.data[at], sahara_in.length[at]);
 		} else if (sahara_in.channel[at] == 101 && x55_tx.up) {
 			x55_data_input(sahara_in.data[at], sahara_in.length[at]);
+			bzero(sahara_in.data[at], sahara_in.length[at]);
 		}
 		sahara_in.tail++;
 	}
 	qrtr_fresh();
+	return saturated;
 }
 
 /* dekefake/hackios-op8pro 37f3812 (APSL 2.0): satellite messages pair
@@ -4824,9 +8016,9 @@ sat_reset(void)
 	sat_map_count = sat_contexts = 0;
 }
 
-/* dekefake/hackios-op8pro 37f3812 (APSL 2.0): the shared voice mailbox
- * and passive MVM/CVS plus CVP setup for CS calls. Munch's AFE workers
- * retain ownership of the existing microphone and loudspeaker ports.
+/* dekefake/hackios-op8pro 37f3812 and JopangJovan/hackios-xnu-kernel-umi
+ * 127bf44 (APSL 2.0): satellite mailbox, passive MVM/CVS, CVP calibration
+ * and the CVS downlink tap. Munch's AFE workers own its physical ports.
  */
 #define VOICE_MVM 9u
 #define VOICE_CVS 10u
@@ -4840,20 +8032,30 @@ extern bool hakios_sound_voice_format(uint32_t *, uint16_t *) __attribute__((wea
 extern bool hakios_sound_voice_hold(bool) __attribute__((weak));
 extern bool hakios_mic_voice_hold(bool) __attribute__((weak));
 
+extern bool hakios_adsp_apr_ports(uint8_t, uint16_t, uint16_t, uint32_t, uint32_t,
+    const void *, uint32_t, uint32_t, struct hakios_apr_answer *) __attribute__((weak));
+extern void hakios_adsp_apr_events_voice(hakios_apr_events_t) __attribute__((weak));
+extern bool hakios_audio_voice_work_memory(uintptr_t *, uint64_t *) __attribute__((weak));
+extern uint32_t hakios_audio_voice_play(const int16_t *, uint32_t) __attribute__((weak));
+extern void hakios_audio_voice_flush(void) __attribute__((weak));
+
 static struct {
 	uint64_t adsp, modem;
 	uint32_t bytes;
 } __attribute__((packed)) voice_mailbox_config;
+static uintptr_t voice_mailbox_memory;
 
 static struct {
 	bool running, stop, ready, wanted, mute;
+	uint8_t subscription;
 } voice_dsp;
+static uint16_t voice_source;
 
 static bool
-voice_apr(uint8_t service, uint16_t port, uint32_t opcode, const void *data, uint32_t len, uint16_t *handle)
+voice_command(uint8_t service, uint16_t source, uint16_t port, uint32_t opcode, const void *data, uint32_t len, uint16_t *handle)
 {
 	struct hakios_apr_answer answer = {0};
-	bool ok = hakios_adsp_apr(service, port, 0, opcode, data, len, 1000, &answer) &&
+	bool ok = hakios_adsp_apr_ports(service, source, port, 0, opcode, data, len, 600, &answer) &&
 	    answer.opcode == 0x000110e8 && answer.length >= 8 && answer.words[0] == opcode && answer.words[1] == 0;
 
 	if (ok && handle != NULL) {
@@ -4867,17 +8069,46 @@ voice_apr(uint8_t service, uint16_t port, uint32_t opcode, const void *data, uin
 }
 
 static bool
-voice_parameter(uint16_t cvp, uint32_t parameter, const void *data, uint16_t bytes)
+voice_apr(uint8_t service, uint16_t port, uint32_t opcode, const void *data, uint32_t len, uint16_t *handle)
 {
-	struct {
-		uint32_t address[2], mapping, payload_size;
-		uint32_t module, parameter;
-		uint16_t bytes, reserved;
-		uint8_t data[20];
-	} command = { .payload_size = 12u + bytes, .module = 0x0001316e, .parameter = parameter, .bytes = bytes };
+	return voice_command(service, voice_source, port, opcode, data, len, handle);
+}
 
-	memcpy(command.data, data, bytes);
-	return voice_apr(VOICE_CVP, cvp, 0x0001133d, &command, 28u + bytes, NULL);
+#include <sys/hakios.munch_sdx55_voice_pcm.h>
+#include <sys/hakios.munch_sdx55_voice_cal.h>
+
+static bool
+voice_channel_info(uint16_t cvp, uint32_t parameter, uint32_t format, uint8_t channel)
+{
+	const struct {
+		uint32_t address[2], mapping, payload_size, module, parameter;
+		uint16_t bytes, reserved;
+		uint32_t channels, format;
+		uint8_t map[32];
+	} command = { .payload_size = 52, .module = 0x1316e, .parameter = parameter,
+		.bytes = 40, .channels = 1, .format = format, .map = { channel } };
+
+	return voice_apr(VOICE_CVP, cvp, 0x1133d, &command, sizeof(command), NULL);
+}
+
+static bool
+voice_media(uint16_t cvp, uint32_t parameter, uint32_t port, uint32_t rate, uint16_t format, uint8_t channel)
+{
+	const struct {
+		uint32_t mapping;
+		uint64_t address;
+		uint32_t payload_size, module;
+		uint16_t instance, reserved;
+		uint32_t parameter, bytes, port;
+		uint16_t channels, format;
+		uint32_t rate;
+		uint8_t map[32];
+	} __attribute__((packed)) command = {
+		.payload_size = 60, .module = 0x1316e, .parameter = parameter, .bytes = 44,
+		.port = port, .channels = 1, .format = format, .rate = rate, .map = { channel }
+	};
+
+	return voice_apr(VOICE_CVP, cvp, 0x13245, &command, sizeof(command), NULL);
 }
 
 static bool
@@ -4891,8 +8122,11 @@ voice_mute(uint16_t cvs, bool mute)
 static bool
 voice_path_start(uint16_t *mvm, uint16_t *cvs, uint16_t *cvp, bool muted)
 {
-	static const char session[20] = "11C05000";
-	const uint16_t dual = 1;
+	static const char sessions[][20] = { "11C05000", "11DC5000" };
+	uint8_t subscription = __atomic_load_n(&voice_dsp.subscription, __ATOMIC_ACQUIRE);
+	const uint8_t dual = 1;
+	voice_source = subscription == 2 ? 7 : 6;
+	const char *session = sessions[subscription == 2];
 	struct {
 		uint16_t direction, tx_port;
 		uint32_t tx_topology;
@@ -4917,27 +8151,35 @@ voice_path_start(uint16_t *mvm, uint16_t *cvs, uint16_t *cvp, bool muted)
 		}
 		delay_for_interval(20, NSEC_PER_MSEC);
 	}
-	if (!voice_apr(VOICE_MVM, 0, 0x000110ff, session, sizeof(session), mvm) ||
-	    (*cvs == 0 && !voice_apr(VOICE_CVS, 0, 0x00011140, session, sizeof(session), cvs)) ||
-	    !voice_apr(VOICE_MVM, *mvm, 0x00011327, &dual, sizeof(dual), NULL) ||
-	    !voice_apr(VOICE_CVP, 0, 0x00013169, &create, sizeof(create), cvp)) {
+	struct hakios_apr_answer version = {0};
+	bool modern = hakios_adsp_apr_ports(VOICE_MVM, voice_source, 0, 0, 0x11378, NULL, 0, 400, &version) &&
+	    version.opcode == 0x11379 && version.length >= 3 &&
+	    ((const uint8_t *)version.words)[0] == '2' && ((const uint8_t *)version.words)[1] == '.' &&
+	    ((const uint8_t *)version.words)[2] >= '2' && ((const uint8_t *)version.words)[2] <= '9';
+	bool media = modern && ((const uint8_t *)version.words)[2] >= '3';
+	if (*cvs != 0 || !voice_apr(VOICE_MVM, 0, 0x110ff, session, sizeof(sessions[0]), mvm) ||
+	    !voice_apr(VOICE_CVS, 0, 0x11140, session, sizeof(sessions[0]), cvs) ||
+	    !voice_apr(VOICE_MVM, *mvm, 0x11327, &dual, sizeof(dual), NULL) ||
+	    !voice_apr(VOICE_CVP, 0, modern ? 0x13169 : 0x112bf, &create, sizeof(create), cvp)) {
 		return false;
 	}
+	if (modern) {
+		const uint16_t channels[] = { 1, 1 };
+		bool detailed = media && voice_channel_info(*cvp, 0x1328f, format, 3) &&
+		    voice_channel_info(*cvp, 0x1328e, 2, 3) && voice_channel_info(*cvp, 0x13290, format, 3);
 
-	const struct { uint32_t channels, format; uint8_t map[8]; } rx = { 1, format, {3} }, tx = { 1, 2, {1} };
-	const struct { uint32_t port; uint16_t channels, format; uint32_t rate; uint8_t map[8]; }
-	    rx_media = { 0x1004, 1, format, rate, {3} }, tx_media = { 0xb037, 1, 2, 48000, {1} };
-	if (!voice_parameter(*cvp, 0x0001328f, &rx, sizeof(rx)) ||
-	    !voice_parameter(*cvp, 0x0001328e, &tx, sizeof(tx)) ||
-	    !voice_parameter(*cvp, 0x00013290, &rx, sizeof(rx)) ||
-	    !voice_parameter(*cvp, 0x00013254, &rx_media, sizeof(rx_media)) ||
-	    !voice_parameter(*cvp, 0x00013253, &tx_media, sizeof(tx_media)) ||
-	    !voice_apr(VOICE_CVP, *cvp, 0x00013198, NULL, 0, NULL) ||
-	    !voice_apr(VOICE_CVP, *cvp, 0x000100c6, NULL, 0, NULL) ||
-	    !voice_apr(VOICE_MVM, *mvm, 0x0001123e, cvp, sizeof(*cvp), NULL) ||
-	    !voice_mute(*cvs, muted) ||
-	    !__atomic_load_n(&voice_dsp.wanted, __ATOMIC_ACQUIRE) ||
-	    !voice_apr(VOICE_MVM, *mvm, 0x00011190, NULL, 0, NULL)) {
+		if ((!detailed && !voice_apr(VOICE_CVP, *cvp, 0x13199, channels, sizeof(channels), NULL)) ||
+		    (media && (!voice_media(*cvp, 0x13254, 0x1004, rate, format, 3) ||
+		    !voice_media(*cvp, 0x13253, 0xb037, 48000, 2, 3))) ||
+		    !voice_apr(VOICE_CVP, *cvp, 0x13198, NULL, 0, NULL) ||
+		    !voice_cal_start(*mvm, *cvs, *cvp)) {
+			return false;
+		}
+	}
+	if (!voice_apr(VOICE_CVP, *cvp, 0x100c6, NULL, 0, NULL) ||
+	    !voice_apr(VOICE_MVM, *mvm, 0x1123e, cvp, sizeof(*cvp), NULL) ||
+	    !voice_mute(*cvs, muted) || !__atomic_load_n(&voice_dsp.wanted, __ATOMIC_ACQUIRE) ||
+	    !voice_apr(VOICE_MVM, *mvm, 0x11190, NULL, 0, NULL)) {
 		return false;
 	}
 	for (unsigned wait = 0; !hakios_sound_voice_hold(true); wait++) {
@@ -4959,6 +8201,7 @@ voice_path_stop(uint16_t *mvm, uint16_t *cvs, uint16_t *cvp)
 			(void)voice_apr(VOICE_MVM, *mvm, 0x0001123f, cvp, sizeof(*cvp), NULL);
 		}
 	}
+	voice_cal_stop(*mvm, *cvs, *cvp);
 	if (*cvp != 0) {
 		(void)voice_apr(VOICE_CVP, *cvp, 0x000110e1, NULL, 0, NULL);
 		(void)voice_apr(VOICE_CVP, *cvp, 0x0001003c, NULL, 0, NULL);
@@ -4978,9 +8221,11 @@ static void
 voice_thread(__unused void *arg, __unused wait_result_t result)
 {
 	uint16_t mvm = 0, cvs = 0, cvp = 0;
-	bool attempted = false, active = false, muted = true;
+	bool attempted = false, active = false, pcm_active = false, muted = true;
+	struct sdx55_voice_pcm pcm = {0};
 
-	bool mailbox_ready = voice_apr(VOICE_MVM, 0, 0x0001333b, &voice_mailbox_config, sizeof(voice_mailbox_config), NULL);
+	bool mailbox_ready = voice_command(VOICE_MVM, 0x103, 0, 0x1333b, &voice_mailbox_config,
+	    sizeof(voice_mailbox_config), NULL);
 	x55_say("munch-x55: voice mailbox APR status %d\n", mailbox_ready ? 0 : EIO);
 	if (mailbox_ready) {
 		__atomic_store_n(&voice_dsp.ready, true, __ATOMIC_RELEASE);
@@ -4995,19 +8240,38 @@ voice_thread(__unused void *arg, __unused wait_result_t result)
 				x55_say("munch-x55: voice audio setup status %d\n", active ? 0 : EIO);
 				if (!active) {
 					voice_path_stop(&mvm, &cvs, &cvp);
+				} else {
+					const uint16_t mute_rx[] = { 1, 1, 20 };
+					pcm.cvs = cvs;
+					hakios_adsp_apr_events_voice(sdx55_voice_pcm_event);
+					pcm_active = sdx55_voice_pcm_setup(&pcm) &&
+					    voice_apr(VOICE_CVP, cvp, 0x1138b, mute_rx, sizeof(mute_rx), NULL);
+					x55_say("munch-x55: voice downlink path %s\n", pcm_active ? "CVS PCM" : "direct CVP");
+					if (!pcm_active) sdx55_voice_pcm_close(&pcm);
 				}
 			} else if (active && wanted && muted != mute && voice_mute(cvs, mute)) {
 				muted = mute;
 			} else if (!wanted && attempted) {
 				attempted = false;
-				if (active) {
+				if (pcm_active) sdx55_voice_pcm_close(&pcm);
+				pcm_active = false;
+				pcm = (struct sdx55_voice_pcm){0};
+				if (active || cvs != 0) {
 					voice_path_stop(&mvm, &cvs, &cvp);
 					active = false;
 				}
 			}
-			delay_for_interval(30, NSEC_PER_MSEC);
+			if (pcm_active && !sdx55_voice_pcm_step(&pcm)) {
+				const uint16_t unmute_rx[] = { 1, 0, 20 };
+				sdx55_voice_pcm_close(&pcm);
+				pcm_active = false;
+				(void)voice_apr(VOICE_CVP, cvp, 0x1138b, unmute_rx, sizeof(unmute_rx), NULL);
+				x55_say("munch-x55: voice PCM stopped, restoring direct CVP\n");
+			}
+			delay_for_interval(pcm_active ? 5 : 20, NSEC_PER_MSEC);
 		}
 	}
+	if (pcm_active) sdx55_voice_pcm_close(&pcm);
 	if (active || cvs != 0) {
 		voice_path_stop(&mvm, &cvs, &cvp);
 	}
@@ -5024,14 +8288,20 @@ voice_start_dsp(void)
 	uint64_t adsp, modem;
 	thread_t thread;
 
-	if (hakios_adsp_apr == NULL || hakios_audio_voice_mailbox == NULL || hakios_audio_voice_mailbox_put == NULL ||
+	if (hakios_adsp_apr == NULL || hakios_adsp_apr_ports == NULL || hakios_adsp_apr_events_voice == NULL ||
+	    hakios_audio_voice_work_memory == NULL || hakios_audio_voice_play == NULL || hakios_audio_voice_flush == NULL ||
+	    hakios_audio_voice_mailbox == NULL || hakios_audio_voice_mailbox_put == NULL ||
 	    hakios_sound_voice_format == NULL || hakios_sound_voice_hold == NULL || hakios_mic_voice_hold == NULL ||
 	    !hakios_audio_voice_mailbox(&memory, &adsp)) {
 		return false;
 	}
-	if (!hakios_munch_modem_map(memory, HAKIOS_VOICE_MAILBOX_BYTES, HAKIOS_VOICE_MAILBOX_BYTES, &modem)) {
-		hakios_audio_voice_mailbox_put();
-		return false;
+	modem = voice_mailbox_config.modem;
+	if (voice_mailbox_memory != memory || modem == 0) {
+		if (!hakios_munch_modem_map(memory, HAKIOS_VOICE_MAILBOX_BYTES, HAKIOS_VOICE_MAILBOX_BYTES, &modem)) {
+			hakios_audio_voice_mailbox_put();
+			return false;
+		}
+		voice_mailbox_memory = memory;
 	}
 	for (uintptr_t line = memory; line < memory + HAKIOS_VOICE_MAILBOX_BYTES; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
@@ -5062,34 +8332,56 @@ static struct {
 	size_t length;
 	int result;
 	bool done;
-	bool voice_details;
+	bool voice_details, ims_client;
 } x55_rpc;
 
 /* dekefake/hackios-op8pro befec8d (APSL 2.0): 3GPP WMS event reports, raw read,
  * raw send and transport acknowledgement. PDUs only cross the imagent boundary.
+ * JopangJovan/hackios-xnu-kernel-umi (APSL 2.0): bind WMS, lease primary
+ * reception to the live consumer, and restore the original message routes.
  */
 #define WMS_SERVICE 5
 #define WMS_EVENT 0x01
 #define WMS_RAW_SEND 0x20
 #define WMS_RAW_READ 0x22
+#define WMS_SET_ROUTES 0x32
+#define WMS_GET_ROUTES 0x33
 #define WMS_ACK 0x37
+#define WMS_PRIMARY 0x45
+#define WMS_TRANSPORT 0x4a
+#define WMS_BIND 0x4c
 #define WMS_SLOTS 8
+#define WMS_ROUTE_MAX 12
+
+struct x55_sms_entry {
+	struct hakios_sms_delivery delivery;
+	uint8_t transaction[4];
+	bool acknowledge, ims;
+	uint8_t result;
+};
 
 static LCK_MTX_DECLARE(x55_sms_lock, &x55_lck_grp);
 static struct {
-	struct hakios_sms_pdu rx[WMS_SLOTS], tx;
-	unsigned head, tail, sequence;
+	struct x55_sms_entry rx[WMS_SLOTS];
+	struct hakios_sms_pdu tx;
+	unsigned head, tail, cookie;
 	int result;
 	uint64_t consumer_until;
-	bool enabled, ready, waiter, sending, fetching;
+	uint8_t subscription;
+	bool enabled, ready, waiter, sending;
 } x55_sms;
 
 /* Written by the mission thread, including the receive callback it pumps. */
 static struct {
 	uint32_t node, port;
-	uint8_t ack[WMS_SLOTS][5], stored[WMS_SLOTS][5];
-	unsigned ack_head, ack_tail, stored_head, stored_tail;
+	uint8_t stored[WMS_SLOTS][5];
+	unsigned stored_head, stored_tail;
 	uint64_t retry_at;
+	uint8_t subscription;
+	uint8_t saved_routes[9 + 4 * WMS_ROUTE_MAX];
+	uint16_t saved_length, send_id, send_bytes;
+	uint64_t send_until;
+	bool reporting, primary, changed_routes;
 } x55_wms;
 
 static bool
@@ -5101,33 +8393,55 @@ x55_sms_allowed(void)
 	return strcmp(name, "imagent") == 0 && IOCurrentTaskHasEntitlement("com.apple.CommCenter.Messages-send");
 }
 
+/* The native imagent bridge follows JopangJovan/hackios-xnu-kernel-umi.
+ * Expose only readiness to the same entitled consumer as the PDU methods. */
 static int
-x55_sms_submit(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+x55_sms_ready_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
 {
-	struct hakios_sms_pdu pdu;
+	if (!x55_sms_allowed()) return EPERM;
+	lck_mtx_lock(&x55_sms_lock);
+	int subscription = x55_sms.ready ? x55_sms.subscription : 0;
+	lck_mtx_unlock(&x55_sms_lock);
+	return SYSCTL_OUT(req, &subscription, sizeof(subscription));
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_sms_ready, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, x55_sms_ready_sysctl, "I", "WMS subscription ready for imagent");
+
+static int
+x55_sms_submit(__unused struct sysctl_oid *oid, __unused void *arg1, int bound, struct sysctl_req *req)
+{
+	struct hakios_sms_submit_on submit = {0};
+	struct hakios_sms_pdu *pdu = &submit.pdu;
+	size_t bytes = bound ? sizeof(submit) : sizeof(*pdu);
 	int error;
 
 	if (!x55_sms_allowed()) {
 		return EPERM;
 	}
-	if (req->newptr == USER_ADDR_NULL || req->oldptr != USER_ADDR_NULL || req->newlen != sizeof(pdu)) {
+	if (req->newptr == USER_ADDR_NULL || req->oldptr != USER_ADDR_NULL || req->newlen != bytes) {
 		return EINVAL;
 	}
-	error = SYSCTL_IN(req, &pdu, sizeof(pdu));
-	if (error != 0) {
+	error = SYSCTL_IN(req, bound ? (void *)&submit : (void *)pdu, bytes);
+	if (error == 0 && (pdu->length < 3 || pdu->length > sizeof(pdu->bytes) ||
+	    pdu->bytes[0] != 0 || (pdu->bytes[1] & 3) != 1 ||
+	    (bound && (submit.subscription == 0 || submit.subscription > X55_SIM_LINES)))) {
+		error = EINVAL;
+	}
+	if (error) {
+		bzero(&submit, sizeof(submit));
 		return error;
 	}
-	if (pdu.length < 3 || pdu.length > sizeof(pdu.bytes) || pdu.bytes[0] != 0 || (pdu.bytes[1] & 3) != 1) {
-		bzero(&pdu, sizeof(pdu));
-		return EINVAL;
-	}
 	lck_mtx_lock(&x55_sms_lock);
-	if (!x55_sms.ready || x55_sms.waiter || x55_sms.sending || x55_sms.tx.length != 0) {
-		error = x55_sms.ready ? EBUSY : ENOTCONN;
+	if (!x55_sms.ready || (bound && x55_sms.subscription != submit.subscription)) {
+		error = ENOTCONN;
+	} else if (x55_sms.waiter || x55_sms.sending || x55_sms.tx.length != 0) {
+		error = EBUSY;
 	} else {
 		const struct timespec timeout = { .tv_sec = 33 };
 
-		x55_sms.tx = pdu;
+		x55_sms.tx = *pdu;
 		x55_sms.result = EINPROGRESS;
 		x55_sms.waiter = true;
 		do {
@@ -5143,47 +8457,51 @@ x55_sms_submit(__unused struct sysctl_oid *oid, __unused void *arg1, __unused in
 		bzero(&x55_sms.tx, sizeof(x55_sms.tx));
 	}
 	lck_mtx_unlock(&x55_sms_lock);
-	bzero(&pdu, sizeof(pdu));
+	bzero(&submit, sizeof(submit));
 	return error;
 }
 
 static int
 x55_sms_fetch(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	struct hakios_sms_pdu pdu;
-	unsigned sequence, tail;
-	int error;
+	struct hakios_sms_delivery delivery;
 
-	if (!x55_sms_allowed() || req->newptr != USER_ADDR_NULL) {
-		return EPERM;
-	}
+	if (!x55_sms_allowed() || req->newptr != USER_ADDR_NULL) return EPERM;
 	lck_mtx_lock(&x55_sms_lock);
 	if (!x55_sms.enabled) {
 		lck_mtx_unlock(&x55_sms_lock);
 		return ENOTCONN;
 	}
 	x55_sms.consumer_until = x55_op_nanoseconds(NULL) + 5 * NSEC_PER_SEC;
-	if (x55_sms.fetching) {
-		lck_mtx_unlock(&x55_sms_lock);
-		return EBUSY;
-	}
-	if (x55_sms.head == x55_sms.tail) {
+	const struct x55_sms_entry *entry = &x55_sms.rx[x55_sms.tail % WMS_SLOTS];
+	if (x55_sms.head == x55_sms.tail || entry->result != 0) {
 		lck_mtx_unlock(&x55_sms_lock);
 		return ENOENT;
 	}
-	x55_sms.fetching = true;
-	sequence = x55_sms.sequence;
-	tail = x55_sms.tail;
-	pdu = x55_sms.rx[tail % WMS_SLOTS];
+	delivery = entry->delivery;
 	lck_mtx_unlock(&x55_sms_lock);
-	error = SYSCTL_OUT(req, &pdu, sizeof(pdu));
-	bzero(&pdu, sizeof(pdu));
+	int error = SYSCTL_OUT(req, &delivery, sizeof(delivery));
+	bzero(&delivery, sizeof(delivery));
+	return error;
+}
+
+static int
+x55_sms_disposition(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	struct hakios_sms_disposition disposition;
+
+	if (!x55_sms_allowed()) return EPERM;
+	if (req->newptr == USER_ADDR_NULL || req->oldptr != USER_ADDR_NULL || req->newlen != sizeof(disposition)) return EINVAL;
+	int error = SYSCTL_IN(req, &disposition, sizeof(disposition));
+	if (error != 0) return error;
+	if (disposition.result != HAKIOS_SMS_DELIVERED && disposition.result != HAKIOS_SMS_REJECTED) return EINVAL;
 	lck_mtx_lock(&x55_sms_lock);
-	if (error == 0 && req->oldptr != USER_ADDR_NULL && x55_sms.sequence == sequence && x55_sms.tail == tail) {
-		bzero(&x55_sms.rx[tail % WMS_SLOTS], sizeof(pdu));
-		x55_sms.tail++;
+	struct x55_sms_entry *entry = &x55_sms.rx[x55_sms.tail % WMS_SLOTS];
+	if (x55_sms.head == x55_sms.tail || entry->delivery.cookie != disposition.cookie || entry->result != 0) {
+		error = ESTALE;
+	} else {
+		entry->result = (uint8_t)disposition.result;
 	}
-	x55_sms.fetching = false;
 	lck_mtx_unlock(&x55_sms_lock);
 	return error;
 }
@@ -5191,26 +8509,47 @@ x55_sms_fetch(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int
 SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_sms_submit,
     CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_MASKED,
     NULL, 0, x55_sms_submit, "S,hakios_sms_pdu", "submit one 3GPP SMS PDU from imagent");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_sms_submit_on,
+    CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+    NULL, 1, x55_sms_submit, "S,hakios_sms_submit_on", "submit one 3GPP SMS PDU on the given subscription");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_sms_fetch,
     CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
-    NULL, 0, x55_sms_fetch, "S,hakios_sms_pdu", "receive one 3GPP SMS PDU in imagent");
+    NULL, 0, x55_sms_fetch, "S,hakios_sms_delivery", "read one 3GPP SMS delivery in imagent");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_sms_disposition,
+    CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+    NULL, 0, x55_sms_disposition, "S,hakios_sms_disposition", "complete one 3GPP SMS delivery in imagent");
 
 static bool
-x55_sms_enqueue(const uint8_t *pdu, size_t length, bool missing_smsc)
+x55_sms_enqueue(const uint8_t *pdu, size_t length, bool missing_smsc, const uint8_t *transaction, bool ims)
 {
 	size_t total = length + missing_smsc;
 	bool queued = false;
 
-	if (length == 0 || total > HAKIOS_SMS_MAX_PDU) {
-		return false;
-	}
+	if (length == 0 || total > HAKIOS_SMS_MAX_PDU) return false;
 	lck_mtx_lock(&x55_sms_lock);
-	if (x55_sms.consumer_until > x55_op_nanoseconds(NULL) && x55_sms.head - x55_sms.tail < WMS_SLOTS) {
-		struct hakios_sms_pdu *slot = &x55_sms.rx[x55_sms.head++ % WMS_SLOTS];
+	if (transaction != NULL) {
+		for (unsigned at = x55_sms.tail; at != x55_sms.head; at++) {
+			const struct x55_sms_entry *entry = &x55_sms.rx[at % WMS_SLOTS];
 
-		slot->length = (uint16_t)total;
-		slot->bytes[0] = 0;
-		memcpy(slot->bytes + missing_smsc, pdu, length);
+			if (entry->acknowledge && entry->ims == ims &&
+			    memcmp(entry->transaction, transaction, sizeof(entry->transaction)) == 0) {
+				lck_mtx_unlock(&x55_sms_lock);
+				return true;
+			}
+		}
+	}
+	if (x55_sms.consumer_until > x55_op_nanoseconds(NULL) && x55_sms.head - x55_sms.tail < WMS_SLOTS) {
+		struct x55_sms_entry *slot = &x55_sms.rx[x55_sms.head++ % WMS_SLOTS];
+
+		bzero(slot, sizeof(*slot));
+		if (++x55_sms.cookie == 0) ++x55_sms.cookie;
+		slot->delivery.cookie = x55_sms.cookie;
+		slot->delivery.subscription = x55_wms.subscription;
+		slot->delivery.pdu.length = (uint16_t)total;
+		memcpy(slot->delivery.pdu.bytes + missing_smsc, pdu, length);
+		slot->acknowledge = transaction != NULL;
+		slot->ims = ims;
+		if (transaction != NULL) memcpy(slot->transaction, transaction, sizeof(slot->transaction));
 		queued = true;
 	}
 	lck_mtx_unlock(&x55_sms_lock);
@@ -5239,14 +8578,7 @@ x55_sms_event(const uint8_t *tlv, size_t length)
 		if (tlv[at] == 0x10 && size == 5 && x55_wms.stored_head - x55_wms.stored_tail < WMS_SLOTS) {
 			memcpy(x55_wms.stored[x55_wms.stored_head++ % WMS_SLOTS], value, 5);
 		} else if (tlv[at] == 0x11 && size >= 8 && value[5] == 6 && le16(value + 6) == size - 8) {
-			bool acknowledge = value[0] == 0;
-			bool ack_room = x55_wms.ack_head - x55_wms.ack_tail < WMS_SLOTS;
-
-			if ((!acknowledge || ack_room) && x55_sms_enqueue(value + 8, size - 8, true) && acknowledge) {
-				uint8_t *ack = x55_wms.ack[x55_wms.ack_head++ % WMS_SLOTS];
-				memcpy(ack, value + 1, 4);
-				ack[4] = ims;
-			}
+			(void)x55_sms_enqueue(value + 8, size - 8, true, value[0] == 0 ? value + 1 : NULL, ims);
 		}
 		at += 3u + size;
 	}
@@ -5258,15 +8590,45 @@ x55_sms_reset(void)
 	bzero(&x55_wms, sizeof(x55_wms));
 	lck_mtx_lock(&x55_sms_lock);
 	x55_sms.ready = false;
+	x55_sms.subscription = 0;
+	x55_sms.sending = false;
 	bzero(&x55_sms.tx, sizeof(x55_sms.tx));
 	bzero(x55_sms.rx, sizeof(x55_sms.rx));
 	x55_sms.head = x55_sms.tail = 0;
-	x55_sms.sequence++;
 	if (x55_sms.waiter) {
 		x55_sms.result = ENOTCONN;
 		wakeup(&x55_sms);
 	}
 	lck_mtx_unlock(&x55_sms_lock);
+}
+
+static void
+x55_sms_send_complete(int status)
+{
+	x55_say("munch-x55: WMS submit bytes %u, status %d\n", x55_wms.send_bytes, status);
+	x55_wms.send_until = 0;
+	lck_mtx_lock(&x55_sms_lock);
+	x55_sms.sending = false;
+	x55_sms.result = status;
+	wakeup(&x55_sms);
+	lck_mtx_unlock(&x55_sms_lock);
+}
+
+static void
+x55_sms_send_response(const uint8_t *message, size_t length)
+{
+	int status = EPROTO;
+
+	for (size_t at = 7; at < length;) {
+		if (length - at < 3) return;
+		uint16_t size = le16(message + at + 1);
+		if (size > length - at - 3) return;
+		if (message[at] == 2 && size == 4) {
+			status = le16(message + at + 3) == 0 ? 0 : EIO;
+		}
+		at += 3u + size;
+	}
+	x55_sms_send_complete(status);
 }
 
 static const uint8_t *
@@ -5294,6 +8656,7 @@ x55_rpc_tlv(uint8_t type, uint16_t minimum)
 static bool
 x55_mission_failed(void)
 {
+	if (hakios_munch_alt_modem()) return !x55_up;
 	int pins = dms_target == 0 ? hakios_munch_modem_inputs() : -1;
 
 	if ((pins >= 0 && (pins & 1) != 0) || x55_mhi.failed ||
@@ -5305,6 +8668,8 @@ x55_mission_failed(void)
 
 static uint32_t x55_wds_handle, x55_wds_node, x55_wds_port;
 static bool x55_wds_lost;
+static uint32_t x55_ims_wds_node, x55_ims_wds_port;
+static bool x55_ims_wds_lost, x55_voice_service_lost, x55_imsa_service_lost;
 
 static void
 x55_rpc_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance,
@@ -5316,10 +8681,20 @@ x55_rpc_server(__unused void *context, bool arrived, uint32_t service, __unused 
 	if (!arrived && service == 1 && x55_wds_handle != 0 && node == x55_wds_node && port == x55_wds_port) {
 		x55_wds_lost = true;
 	}
+	if (!arrived && service == 1 && node == x55_ims_wds_node && port == x55_ims_wds_port) {
+		x55_ims_wds_lost = true;
+	}
+	if (!arrived && x55_rpc.voice_details && node == dms_node) {
+		x55_voice_service_lost |= service == 9;
+		x55_imsa_service_lost |= service == 33;
+	}
+	if (!arrived && service == 0x1a && node == dms_node) {
+		x55_data_formatted = false;
+	}
 }
 
 static void
-x55_rpc_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+x55_rpc_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
 	const uint8_t *m = data;
 	const uint8_t *result = NULL;
@@ -5328,13 +8703,20 @@ x55_rpc_receive(__unused void *context, uint32_t node, uint32_t port, const void
 	if (length < 7 || le16(m + 5) != length - 7) {
 		return;
 	}
-	if (m[0] == 4 && le16(m + 3) == WMS_EVENT && node == x55_wms.node && port == x55_wms.port && port != 0) {
+	bool ims_client = context != NULL;
+	if (!ims_client && m[0] == 4 && x55_wms.reporting && le16(m + 3) == WMS_EVENT && node == x55_wms.node && port == x55_wms.port && port != 0) {
 		x55_sms_event(m + 7, length - 7);
 		return;
 	}
+	if (!ims_client && m[0] == 2 && le16(m + 3) == WMS_RAW_SEND && x55_wms.send_until != 0 &&
+	    node == x55_wms.node && port == x55_wms.port && le16(m + 1) == x55_wms.send_id) {
+		x55_sms_send_response(m, length);
+		return;
+	}
 	bool indication = m[0] == 4 && le16(m + 3) == 0x22 &&
-	    x55_wds_handle != 0 && node == x55_wds_node && port == x55_wds_port;
-	if (!indication && (x55_rpc.done || node != x55_rpc.node || port != x55_rpc.port || m[0] != 2 ||
+	    (ims_client ? port != 0 && node == x55_ims_wds_node && port == x55_ims_wds_port :
+	    x55_wds_handle != 0 && node == x55_wds_node && port == x55_wds_port);
+	if (!indication && (x55_rpc.done || ims_client != x55_rpc.ims_client || node != x55_rpc.node || port != x55_rpc.port || m[0] != 2 ||
 	    le16(m + 1) != x55_rpc.id || le16(m + 3) != x55_rpc.message ||
 	    (x55_rpc.message != 0x2f && length - 7 > sizeof(x55_rpc.tlv)))) {
 		return;
@@ -5353,7 +8735,8 @@ x55_rpc_receive(__unused void *context, uint32_t node, uint32_t port, const void
 		at += 3u + size;
 	}
 	if (indication) {
-		x55_wds_lost |= disconnected;
+		if (ims_client) x55_ims_wds_lost |= disconnected;
+		else x55_wds_lost |= disconnected;
 		return;
 	}
 	if (result == NULL) {
@@ -5379,19 +8762,26 @@ x55_rpc_receive(__unused void *context, uint32_t node, uint32_t port, const void
 }
 
 static int
-x55_rpc_call(uint32_t service, uint16_t message, const uint8_t *tlv, uint16_t bytes, uint64_t until, uint32_t timeout)
+x55_rpc_call_client(struct hakios_qrtr_port *client, uint32_t service, uint16_t message,
+    const uint8_t *tlv, uint16_t bytes, uint64_t until, uint32_t timeout)
 {
 	uint8_t frame[7 + 6 + HAKIOS_SMS_MAX_PDU] = { 0 };
 
-	if (x55_rpc.client == NULL || bytes > sizeof(frame) - 7 || x55_op_nanoseconds(NULL) >= until ||
+	if (!x55_tearing_down && __atomic_load_n(&x55_stop_requested, __ATOMIC_ACQUIRE)) {
+		return ECANCELED;
+	}
+	if (client == NULL || bytes > sizeof(frame) - 7 || x55_op_nanoseconds(NULL) >= until ||
 	    x55_mission_failed()) {
 		return ENOTCONN;
 	}
 	x55_rpc.port = 0;
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		if (qrtr_servers[i].there && qrtr_servers[i].service == service &&
-		    (service != 1 || x55_wds_port == 0 ||
-		    (qrtr_servers[i].node == x55_wds_node && qrtr_servers[i].port == x55_wds_port)) &&
+		    (dms_node == 0 || qrtr_servers[i].node == dms_node) &&
+		    (service != 1 || (client == x55_rpc.client ?
+		    x55_wds_port == 0 || (qrtr_servers[i].node == x55_wds_node && qrtr_servers[i].port == x55_wds_port) :
+		    x55_ims_wds_port == 0 || (qrtr_servers[i].node == x55_ims_wds_node && qrtr_servers[i].port == x55_ims_wds_port))) &&
+		    (service != 9 || !x55_rpc.voice_details || qrtr_servers[i].instance == 2) &&
 		    (service != WMS_SERVICE || x55_wms.port == 0 ||
 		    (qrtr_servers[i].node == x55_wms.node && qrtr_servers[i].port == x55_wms.port))) {
 			x55_rpc.node = qrtr_servers[i].node;
@@ -5405,6 +8795,7 @@ x55_rpc_call(uint32_t service, uint16_t message, const uint8_t *tlv, uint16_t by
 	x55_rpc.id++;
 	x55_rpc.message = message;
 	x55_rpc.done = false;
+	x55_rpc.ims_client = client != x55_rpc.client;
 	x55_rpc.length = 0;
 	frame[1] = (uint8_t)x55_rpc.id;
 	frame[2] = (uint8_t)(x55_rpc.id >> 8);
@@ -5415,19 +8806,37 @@ x55_rpc_call(uint32_t service, uint16_t message, const uint8_t *tlv, uint16_t by
 	if (bytes != 0) {
 		memcpy(frame + 7, tlv, bytes);
 	}
-	int error = x55_qrtr_send(x55_rpc.client, x55_rpc.node, x55_rpc.port, frame, 7u + bytes);
+	int error = x55_qrtr_send(client, x55_rpc.node, x55_rpc.port, frame, 7u + bytes);
 	bzero(frame, sizeof(frame));
 	if (error != 0) {
 		return error;
 	}
 	until = MIN(until, x55_op_nanoseconds(NULL) + (uint64_t)timeout * NSEC_PER_MSEC);
-	while (!x55_rpc.done && x55_op_nanoseconds(NULL) < until && !x55_mission_failed()) {
-		x55_pump(0);
+	while (!x55_rpc.done && x55_op_nanoseconds(NULL) < until && !x55_mission_failed() &&
+	    (x55_tearing_down || !__atomic_load_n(&x55_stop_requested, __ATOMIC_ACQUIRE))) {
+		if (hakios_munch_alt_modem()) {
+			if (munch_alt_transport_pump() != 0) {
+				x55_up = false;
+				return ENOTCONN;
+			}
+		} else {
+			x55_pump(x55_tx.up ? 8 : 0);
+		}
+		if (!hakios_munch_alt_modem() && x55_tx.up && !x55_wds_lost && !x55_flow.failed) {
+			x55_data_ack();
+			x55_data_drain();
+		}
 		if (!x55_rpc.done) {
 			delay_for_interval(2, NSEC_PER_MSEC);
 		}
 	}
 	return x55_rpc.done ? x55_rpc.result : ETIMEDOUT;
+}
+
+static int
+x55_rpc_call(uint32_t service, uint16_t message, const uint8_t *tlv, uint16_t bytes, uint64_t until, uint32_t timeout)
+{
+	return x55_rpc_call_client(x55_rpc.client, service, message, tlv, bytes, until, timeout);
 }
 
 /*
@@ -5436,6 +8845,10 @@ x55_rpc_call(uint32_t service, uint16_t message, const uint8_t *tlv, uint16_t by
  */
 #define VOICE_SERVICE 9
 #define VOICE_INFO 0x2f
+#define VOICE_BIND 0x44
+#define IMSA_SERVICE 33
+#define IMSS_SERVICE 18
+#define IMS_UNKNOWN UINT8_MAX
 static LCK_MTX_DECLARE(x55_voice_lock, &x55_lck_grp);
 static struct {
 	struct hakios_voice_request request;
@@ -5447,7 +8860,10 @@ static uint64_t voice_next_poll, voice_dial_until;
 static bool voice_audio_wanted, voice_audio_muted;
 static unsigned voice_poll_failures;
 static bool voice_end_pending;
-static uint8_t voice_end_id;
+static uint8_t voice_end_id, voice_subscription;
+static uint8_t voice_ims_registration, voice_ims_service, voice_ims_technology;
+static uint64_t voice_ims_again;
+static bool voice_ims_bound, voice_user_muted;
 
 static bool
 x55_voice_allowed(void)
@@ -5455,7 +8871,9 @@ x55_voice_allowed(void)
 	char name[32];
 
 	proc_selfname(name, sizeof(name));
-	return strcmp(name, "hk_telephony") == 0 && IOCurrentTaskHasEntitlement("com.hakios.modem.voice");
+	bool provider = strcmp(name, "hk_telephony") == 0 ||
+	    (__atomic_load_n(&x55_commcenter_online, __ATOMIC_ACQUIRE) && strcmp(name, "munch_voice") == 0);
+	return provider && IOCurrentTaskHasEntitlement("com.hakios.modem.voice");
 }
 
 static int
@@ -5494,8 +8912,9 @@ x55_voice_request_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1, _
 					break;
 				}
 			}
-		} else if (request.length != 0 ||
-		    (request.operation != HAKIOS_VOICE_ANSWER && request.operation != HAKIOS_VOICE_END)) {
+		} else if ((request.operation == HAKIOS_VOICE_MUTE && request.length != 1) ||
+		    (request.operation != HAKIOS_VOICE_MUTE && (request.length != 0 ||
+		    (request.operation != HAKIOS_VOICE_ANSWER && request.operation != HAKIOS_VOICE_END)))) {
 			error = EINVAL;
 		}
 	}
@@ -5528,9 +8947,9 @@ x55_voice_request_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1, _
 }
 
 SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_voice_status, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
-    NULL, 0, x55_voice_status_sysctl, "S,hakios_voice_status", "CS call state for the telephony provider");
+    NULL, 0, x55_voice_status_sysctl, "S,hakios_voice_status", "Call state for the telephony provider");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_voice_request, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_MASKED,
-    NULL, 0, x55_voice_request_sysctl, "S,hakios_voice_request", "CS call control for the telephony provider");
+    NULL, 0, x55_voice_request_sysctl, "S,hakios_voice_request", "Call control for the telephony provider");
 
 static void
 x55_voice_reset(void)
@@ -5548,6 +8967,65 @@ x55_voice_reset(void)
 	voice_next_poll = voice_dial_until = 0;
 	voice_poll_failures = 0;
 	voice_end_pending = false;
+	voice_subscription = 0;
+	voice_ims_bound = voice_user_muted = false;
+	voice_ims_again = 0;
+	voice_ims_registration = voice_ims_service = voice_ims_technology = IMS_UNKNOWN;
+}
+
+static bool
+x55_voice_bind(uint8_t subscription, uint64_t until)
+{
+	if (subscription == 0 || voice_subscription == subscription) return voice_subscription != 0;
+	const uint8_t bind[] = { 1, 1, 0, subscription - 1 };
+	int error = x55_rpc_call(VOICE_SERVICE, VOICE_BIND, bind, sizeof(bind), until, 1000);
+
+	if (error != 0) return false;
+	voice_subscription = subscription;
+	voice_ims_bound = false;
+	voice_ims_again = 0;
+	voice_ims_registration = voice_ims_service = voice_ims_technology = IMS_UNKNOWN;
+	__atomic_store_n(&voice_dsp.subscription, subscription, __ATOMIC_RELEASE);
+	x55_say("munch-x55: VOICE bound subscription %u\n", subscription);
+	return true;
+}
+
+static void
+x55_voice_ims(uint64_t now, uint64_t until)
+{
+	if (voice_subscription == 0 || now < voice_ims_again) return;
+	voice_ims_again = now + 12 * NSEC_PER_SEC;
+	if (!voice_ims_bound) {
+		const uint8_t imss[] = { 1, 4, 0, voice_subscription - 1, 0, 0, 0 };
+		const uint8_t imsa[] = { 0x10, 4, 0, voice_subscription - 1, 0, 0, 0 };
+
+		if (x55_rpc_call(IMSS_SERVICE, 0x98, imss, sizeof(imss), until, 400) == 0 &&
+		    x55_rpc_call(IMSS_SERVICE, 0x90, NULL, 0, until, 400) == 0) {
+			const uint8_t *enabled = x55_rpc_tlv(0x11, 1);
+			if (enabled != NULL) x55_say("munch-x55: IMS settings VoLTE %u\n", *enabled);
+		}
+		voice_ims_bound = x55_rpc_call(IMSA_SERVICE, 0x33, imsa, sizeof(imsa), until, 400) == 0;
+	}
+	uint8_t registration = IMS_UNKNOWN, service = IMS_UNKNOWN, technology = IMS_UNKNOWN;
+	if (voice_ims_bound && x55_rpc_call(IMSA_SERVICE, 0x20, NULL, 0, until, 400) == 0) {
+		const uint8_t *modern = x55_rpc_tlv(0x12, 4), *legacy = x55_rpc_tlv(0x10, 1);
+
+		if (modern != NULL && le16(modern) <= 2) registration = (uint8_t)le16(modern);
+		else if (legacy != NULL && *legacy <= 1) registration = *legacy ? 2 : 0;
+	}
+	if (voice_ims_bound && x55_rpc_call(IMSA_SERVICE, 0x21, NULL, 0, until, 400) == 0) {
+		const uint8_t *available = x55_rpc_tlv(0x11, 4), *rat = x55_rpc_tlv(0x14, 4);
+
+		if (available != NULL && le16(available) <= 2) service = (uint8_t)le16(available);
+		if (rat != NULL && le16(rat) < IMS_UNKNOWN) technology = (uint8_t)le16(rat);
+	}
+	if (registration != voice_ims_registration || service != voice_ims_service || technology != voice_ims_technology) {
+		x55_say("munch-x55: IMS registration %u, voice availability %u, technology %u\n",
+		    registration, service, technology);
+	}
+	voice_ims_registration = registration;
+	voice_ims_service = service;
+	voice_ims_technology = technology;
 }
 
 static void
@@ -5565,12 +9043,30 @@ x55_voice_tick(uint64_t now, uint64_t until, bool ready)
 	lck_mtx_unlock(&x55_voice_lock);
 	if (request.operation != 0) {
 		int result = EINVAL;
-		uint8_t tlv[3 + HAKIOS_VOICE_NUMBER_MAX] = { 1, 1, 0, request.id };
+		static const uint8_t automatic[] = {
+			0x16, 4, 0, 1, 0, 0, 0,
+			0x18, 8, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+			0x19, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+			0x22, 1, 0, 0, 0x23, 4, 0, 0, 0, 0, 0
+		};
+		uint8_t tlv[7 + HAKIOS_VOICE_NUMBER_MAX + sizeof(automatic)] = { 1, 1, 0, request.id };
 
 		if (request.operation == HAKIOS_VOICE_DIAL && ready && status.state == HAKIOS_VOICE_IDLE && now >= voice_dial_until) {
 			tlv[1] = request.length;
 			memcpy(tlv + 3, request.number, request.length);
-			result = x55_rpc_call(VOICE_SERVICE, 0x20, tlv, 3u + request.length, until, 6000);
+			unsigned bytes = 3u + request.length;
+			const uint8_t type[] = { 0x10, 1, 0, 0 };
+			memcpy(tlv + bytes, type, sizeof(type));
+			bytes += sizeof(type);
+			bool ims = voice_ims_registration == 2 && voice_ims_service == 2 &&
+			    voice_ims_technology != 0 && voice_ims_technology != 2;
+			if (ims) {
+				memcpy(tlv + bytes, automatic, sizeof(automatic));
+				bytes += sizeof(automatic);
+			}
+			result = x55_rpc_call(VOICE_SERVICE, 0x20, tlv, (uint16_t)bytes, until, 6000);
+			x55_say("munch-x55: VOICE dial format %s, status %d\n",
+			    ims ? "automatic" : "CS", result);
 			const uint8_t *id = result == 0 ? x55_rpc_tlv(0x10, 1) : NULL;
 			if (id != NULL) {
 				status.id = *id;
@@ -5589,13 +9085,17 @@ x55_voice_tick(uint64_t now, uint64_t until, bool ready)
 				if (result == 0) {
 					voice_end_pending = true;
 					voice_end_id = status.id;
-					status.state = HAKIOS_VOICE_DIALING;    /* wait for the modem to drop the call */
+					status.state = HAKIOS_VOICE_ENDING;
 					voice_audio_wanted = false;
 					voice_audio_muted = true;
 				}
 			} else if (request.operation == HAKIOS_VOICE_ANSWER && ready && status.state == HAKIOS_VOICE_RINGING) {
 				result = x55_rpc_call(VOICE_SERVICE, 0x22, tlv, 4, until, 6000);
+			} else if (request.operation == HAKIOS_VOICE_MUTE && status.state == HAKIOS_VOICE_CONNECTED) {
+				voice_user_muted = request.number[0] != 0;
+				result = 0;
 			}
+			x55_say("munch-x55: VOICE operation %u status %d\n", request.operation, result);
 		}
 		bzero(tlv, sizeof(tlv));
 		lck_mtx_lock(&x55_voice_lock);
@@ -5608,6 +9108,7 @@ x55_voice_tick(uint64_t now, uint64_t until, bool ready)
 	bzero(&request, sizeof(request));
 
 	if (now < voice_next_poll) {
+		if (status.state == HAKIOS_VOICE_CONNECTED) voice_audio_muted = voice_user_muted;
 		return;
 	}
 	voice_next_poll = now + NSEC_PER_SEC;
@@ -5627,23 +9128,25 @@ x55_voice_tick(uint64_t now, uint64_t until, bool ready)
 		}
 		for (unsigned i = 1; i < length; i += 7) {
 			const uint8_t *c = calls + i;
-			if (c[2] != 0 || c[5] != 0 || c[1] == 0 || c[1] >= 8 ||
+			if ((c[2] != 0 && c[2] != 2) || c[5] != 0 || c[1] == 0 || c[1] >= 8 ||
 			    (status.state != HAKIOS_VOICE_IDLE && status.id != c[0])) {
 				continue;
 			}
 			next.id = c[0];
+			next.type = c[2];
+			next.mode = c[4];
 			next.incoming = c[3] == 2;
 			next.state = c[1] == 3 ? HAKIOS_VOICE_CONNECTED :
 			    next.incoming && c[1] == 2 ? HAKIOS_VOICE_RINGING : HAKIOS_VOICE_DIALING;
-			if ((c[4] == 2 || c[4] == 3) && (c[1] == 3 || (!next.incoming && c[1] == 5))) {
+			if (c[1] == 3 || (!next.incoming && c[1] == 5)) {
 				audio_wanted = true;
-				audio_muted = c[1] != 3;
+				audio_muted = c[1] != 3 || voice_user_muted;
 			}
 			break;
 		}
 		if (voice_end_pending) {
 			if (next.state != HAKIOS_VOICE_IDLE && next.id == voice_end_id) {
-				next.state = HAKIOS_VOICE_DIALING;
+				next.state = HAKIOS_VOICE_ENDING;
 				audio_wanted = false;
 				audio_muted = true;
 			} else {
@@ -5658,10 +9161,18 @@ x55_voice_tick(uint64_t now, uint64_t until, bool ready)
 	if (voice_poll_failures >= 3) {
 		bzero(&status, sizeof(status));
 	}
+	if (status.state == HAKIOS_VOICE_IDLE) voice_user_muted = false;
 	status.ready = ready;
+	status.ims_registration = voice_ims_registration;
+	status.ims_voice = voice_ims_service;
 	lck_mtx_lock(&x55_voice_lock);
+	bool changed = status.state != x55_voice.status.state || status.mode != x55_voice.status.mode;
 	x55_voice.status = status;
 	lck_mtx_unlock(&x55_voice_lock);
+	if (changed) {
+		x55_say("munch-x55: VOICE state %u, incoming %u, type %u, mode %u\n",
+		    status.state, status.incoming, status.type, status.mode);
+	}
 	voice_audio_wanted = audio_wanted;
 	voice_audio_muted = audio_muted;
 }
@@ -5679,38 +9190,152 @@ x55_voice_hangup(uint64_t until)
 }
 
 static void
+x55_sms_finish(bool remote, uint64_t until)
+{
+	/* A reset callback can clear x55_wms while a command is in flight. */
+	if (remote && x55_wms.port != 0) {
+		if (x55_wms.changed_routes) {
+			int status = x55_rpc_call(WMS_SERVICE, WMS_SET_ROUTES, x55_wms.saved_routes,
+			    x55_wms.saved_length, until, 1000);
+
+			x55_say("munch-x55: WMS restore routes status %d\n", status);
+		}
+		if (x55_wms.primary && x55_wms.port != 0) {
+			const uint8_t primary[] = { 1, 1, 0, 0 };
+			(void)x55_rpc_call(WMS_SERVICE, WMS_PRIMARY, primary, sizeof(primary), until, 1000);
+		}
+		if (x55_wms.reporting && x55_wms.port != 0) {
+			const uint8_t report[] = { 0x10, 1, 0, 0 };
+			(void)x55_rpc_call(WMS_SERVICE, WMS_EVENT, report, sizeof(report), until, 1000);
+		}
+	}
+	x55_sms_reset();
+}
+
+static int
+x55_sms_setup(uint8_t subscription, uint64_t until)
+{
+	const uint8_t bind[] = { 1, 1, 0, subscription - 1 };
+	const uint8_t report[] = { 0x10, 1, 0, 1 };
+	const uint8_t primary[] = { 1, 1, 0, 1 };
+	uint8_t routes[sizeof(x55_wms.saved_routes)];
+	uint16_t size = 0;
+
+	int status = x55_rpc_call(WMS_SERVICE, WMS_BIND, bind, sizeof(bind), until, 1000);
+	if (status != 0) {
+		return status;
+	}
+	x55_wms.node = x55_rpc.node;
+	x55_wms.port = x55_rpc.port;
+	x55_wms.subscription = subscription;
+	status = x55_rpc_call(WMS_SERVICE, WMS_GET_ROUTES, NULL, 0, until, 1000);
+	const uint8_t *source = status == 0 ? x55_rpc_value(1, 2, &size) : NULL;
+	if (source == NULL || le16(source) > WMS_ROUTE_MAX || size != 2u + 4u * le16(source)) {
+		return status != 0 ? status : EPROTO;
+	}
+	x55_wms.saved_routes[0] = 1;
+	x55_wms.saved_routes[1] = (uint8_t)size;
+	memcpy(x55_wms.saved_routes + 3, source, size);
+	x55_wms.saved_length = 3 + size;
+	const uint8_t *report_setting = x55_rpc_tlv(0x10, 1);
+	if (report_setting != NULL) {
+		const uint8_t setting[] = { 0x10, 1, 0, *report_setting };
+		memcpy(x55_wms.saved_routes + x55_wms.saved_length, setting, sizeof(setting));
+		x55_wms.saved_length += sizeof(setting);
+	}
+	memcpy(routes, x55_wms.saved_routes, x55_wms.saved_length);
+	bool have_default = false;
+	for (unsigned at = 5; at < 3u + size; at += 4) {
+		uint8_t *route = routes + at;
+
+		if (route[0] == 0 && route[1] != 2 && route[1] <= 4) {
+			have_default |= route[1] == 4;
+			route[2] = 0xff;
+			route[3] = 2;
+		}
+	}
+	if (!have_default) {
+		return ENOTSUP;
+	}
+	x55_wms.reporting = true;
+	status = x55_rpc_call(WMS_SERVICE, WMS_EVENT, report, sizeof(report), until, 1000);
+	if (status == 0 && x55_wms.port != 0) {
+		x55_wms.primary = true;
+		status = x55_rpc_call(WMS_SERVICE, WMS_PRIMARY, primary, sizeof(primary), until, 1000);
+	}
+	if (status == 0 && x55_wms.port != 0 &&
+	    memcmp(routes, x55_wms.saved_routes, x55_wms.saved_length) != 0) {
+		x55_wms.changed_routes = true;
+		status = x55_rpc_call(WMS_SERVICE, WMS_SET_ROUTES, routes, x55_wms.saved_length, until, 1000);
+	}
+	if (status != 0 || x55_wms.port == 0) {
+		return status != 0 ? status : ENOTCONN;
+	}
+	if (x55_rpc_call(WMS_SERVICE, WMS_TRANSPORT, NULL, 0, until, 1000) == 0) {
+		const uint8_t *registration = x55_rpc_tlv(0x10, 1);
+		if (registration != NULL) {
+			x55_say("munch-x55: WMS transport state %u\n", *registration);
+		}
+	}
+	if (x55_wms.port == 0) {
+		return ENOTCONN;
+	}
+	lck_mtx_lock(&x55_sms_lock);
+	x55_sms.ready = true;
+	x55_sms.subscription = subscription;
+	lck_mtx_unlock(&x55_sms_lock);
+	x55_say("munch-x55: WMS ready, subscription %u\n", subscription);
+	return 0;
+}
+
+static void
 x55_sms_tick(uint64_t now, uint64_t until)
 {
-	static const uint8_t report[] = { 0x10, 1, 0, 1 };
 	struct hakios_sms_pdu pdu;
+	uint8_t subscription = dms_mode == 0 ? x55_sim_status.selected : 0;
+	lck_mtx_lock(&x55_sms_lock);
+	bool consumer = x55_sms.consumer_until > now;
+	lck_mtx_unlock(&x55_sms_lock);
 
-	if (x55_wms.port == 0) {
-		lck_mtx_lock(&x55_sms_lock);
-		bool consumer = x55_sms.consumer_until > now;
-		lck_mtx_unlock(&x55_sms_lock);
-		if (!consumer || now < x55_wms.retry_at) {
-			return;
-		}
-		x55_wms.retry_at = now + 5 * NSEC_PER_SEC;
-		int status = x55_rpc_call(WMS_SERVICE, WMS_EVENT, report, sizeof(report), until, 1000);
-		x55_say("munch-x55: WMS event report status %d\n", status);
-		if (status != 0) {
-			return;
-		}
-		x55_wms.node = x55_rpc.node;
-		x55_wms.port = x55_rpc.port;
-		lck_mtx_lock(&x55_sms_lock);
-		x55_sms.ready = true;
-		lck_mtx_unlock(&x55_sms_lock);
+	if (x55_wms.port != 0 && (!consumer || subscription != x55_wms.subscription)) {
+		x55_sms_finish(true, until);
 	}
-	if (x55_wms.ack_head != x55_wms.ack_tail) {
-		uint8_t ack[] = { 1, 6, 0, 0, 0, 0, 0, 1, 1, 0x12, 1, 0, 1 };
-		const uint8_t *pending = x55_wms.ack[x55_wms.ack_tail++ % WMS_SLOTS];
-
-		memcpy(ack + 3, pending, 4);
-		(void)x55_rpc_call(WMS_SERVICE, WMS_ACK, ack, pending[4] ? sizeof(ack) : 9, until, 2000);
+	if (!consumer || subscription == 0) {
 		return;
 	}
+	if (x55_wms.port == 0) {
+		if (now < x55_wms.retry_at) {
+			return;
+		}
+		int status = x55_sms_setup(subscription, until);
+		if (status != 0) {
+			x55_sms_finish(true, until);
+			x55_wms.retry_at = x55_op_nanoseconds(NULL) + 5 * NSEC_PER_SEC;
+			x55_say("munch-x55: WMS setup status %d\n", status);
+			return;
+		}
+	}
+	if (x55_wms.send_until != 0 && now >= x55_wms.send_until) {
+		x55_sms_send_complete(ETIMEDOUT);
+	}
+	struct x55_sms_entry delivered = {0};
+	lck_mtx_lock(&x55_sms_lock);
+	struct x55_sms_entry *entry = &x55_sms.rx[x55_sms.tail % WMS_SLOTS];
+	if (x55_sms.tail != x55_sms.head && entry->result != 0) {
+		delivered = *entry;
+		bzero(entry, sizeof(*entry));
+		x55_sms.tail++;
+	}
+	lck_mtx_unlock(&x55_sms_lock);
+	if (delivered.acknowledge) {
+		bool accepted = delivered.result == HAKIOS_SMS_DELIVERED;
+		uint8_t ack[] = { 1, 6, 0, 0, 0, 0, 0, 1, accepted, 0x12, 1, 0, delivered.ims,
+			0x11, 2, 0, 0x6f, 0xff };
+		memcpy(ack + 3, delivered.transaction, sizeof(delivered.transaction));
+		int status = x55_rpc_call(WMS_SERVICE, WMS_ACK, ack, accepted ? 13 : sizeof(ack), until, 2000);
+		x55_say("munch-x55: WMS disposition %u, acknowledgement status %d\n", delivered.result, status);
+	}
+	bzero(&delivered, sizeof(delivered));
 	if (x55_wms.stored_head != x55_wms.stored_tail) {
 		uint8_t read[] = { 1, 5, 0, 0, 0, 0, 0, 0, 0x10, 1, 0, 1 };
 
@@ -5721,11 +9346,15 @@ x55_sms_tick(uint64_t now, uint64_t until)
 			const uint8_t *raw = x55_rpc_value(1, 4, &size);
 
 			if (raw != NULL && raw[1] == 6 && le16(raw + 2) == size - 4) {
-				(void)x55_sms_enqueue(raw + 4, size - 4, false);
+				bool queued = x55_sms_enqueue(raw + 4, size - 4, false, NULL, false);
+				x55_say("munch-x55: WMS stored PDU bytes %u, queued %u\n", size - 4, queued);
 			}
 		}
 		bzero(x55_rpc.tlv, sizeof(x55_rpc.tlv));
 		x55_rpc.length = 0;
+		return;
+	}
+	if (x55_wms.send_until != 0) {
 		return;
 	}
 	lck_mtx_lock(&x55_sms_lock);
@@ -5734,19 +9363,23 @@ x55_sms_tick(uint64_t now, uint64_t until)
 	bzero(&x55_sms.tx, sizeof(x55_sms.tx));
 	lck_mtx_unlock(&x55_sms_lock);
 	if (pdu.length != 0) {
-		uint8_t raw[6 + HAKIOS_SMS_MAX_PDU] = { 1, 0, 0, 6, (uint8_t)pdu.length, 0 };
+		uint16_t id = ++x55_rpc.id;
+		uint16_t bytes = pdu.length + 6;
+		uint8_t frame[7 + 6 + HAKIOS_SMS_MAX_PDU] = {
+			0, (uint8_t)id, (uint8_t)(id >> 8), WMS_RAW_SEND, 0, (uint8_t)bytes,
+			(uint8_t)(bytes >> 8), 1, (uint8_t)(pdu.length + 3), 0, 6,
+			(uint8_t)pdu.length, (uint8_t)(pdu.length >> 8)
+		};
 
-		raw[1] = (uint8_t)(pdu.length + 3);
-		memcpy(raw + 6, pdu.bytes, pdu.length);
-		int result = x55_rpc_call(WMS_SERVICE, WMS_RAW_SEND, raw, (uint16_t)(6 + pdu.length), until, 30000);
-
-		bzero(raw, sizeof(raw));
-		x55_say("munch-x55: WMS submit status %d\n", result);
-		lck_mtx_lock(&x55_sms_lock);
-		x55_sms.sending = false;
-		x55_sms.result = result;
-		wakeup(&x55_sms);
-		lck_mtx_unlock(&x55_sms_lock);
+		memcpy(frame + 13, pdu.bytes, pdu.length);
+		x55_wms.send_id = id;
+		x55_wms.send_bytes = pdu.length;
+		x55_wms.send_until = MIN(until, x55_op_nanoseconds(NULL) + 30 * NSEC_PER_SEC);
+		int result = x55_qrtr_send(x55_rpc.client, x55_wms.node, x55_wms.port, frame, 7u + bytes);
+		bzero(frame, sizeof(frame));
+		if (result != 0) {
+			x55_sms_send_complete(result);
+		}
 	}
 	bzero(&pdu, sizeof(pdu));
 }
@@ -5767,8 +9400,11 @@ x55_data_stop(bool remote, uint64_t until)
 	bool was_up = x55_tx.up;
 
 	x55_tx.up = false;
+	x55_data_subscription = 0;
 	x55_tx.tail = x55_tx.head;
+	bzero(x55_tx.packet, sizeof(x55_tx.packet));
 	lck_mtx_unlock(&x55_tx_lock);
+	bzero(&x55_flow, sizeof(x55_flow));
 	if (was_up && x55_tx.family == 6) {
 		hakios_cell_session6(NULL, NULL, NULL, 0);
 	} else if (was_up) {
@@ -5793,15 +9429,31 @@ x55_data_stop(bool remote, uint64_t until)
 }
 
 static int
-x55_data_start(uint64_t until, bool ipv6)
+x55_data_format(uint64_t until)
 {
-	/* Reference WDA raw-IP/QMAP and WDS bind on Munch PCIe endpoint 4. */
+	/* UMI QMAPv5 with aggregation bounded by Munch's DMA buffers. */
 	static const uint8_t format[] = {
-		0x11, 4, 0, 2, 0, 0, 0, 0x12, 4, 0, 5, 0, 0, 0, 0x13, 4, 0, 5, 0, 0, 0,
-		0x15, 4, 0, 4, 0, 0, 0, 0x16, 4, 0, 0, 0x1c, 0, 0, 0x17, 8, 0, 3, 0, 0, 0, 4, 0, 0, 0
+		0x11, 4, 0, 2, 0, 0, 0, 0x12, 4, 0, 9, 0, 0, 0, 0x13, 4, 0, 9, 0, 0, 0,
+		0x15, 4, 0, 4, 0, 0, 0, 0x16, 4, 0, 0, 0x1c, 0, 0, 0x17, 8, 0, 3, 0, 0, 0, 4, 0, 0, 0,
+		0x1b, 4, 0, 1, 0, 0, 0, 0x1c, 4, 0, 0, 0x20, 0, 0,
 	};
+	if (x55_data_formatted) return 0;
+	if (hakios_munch_alt_modem()) return EAGAIN; /* The alternate host negotiates WDA. */
+	int error = x55_rpc_call(0x1a, 0x20, format, sizeof(format), until, 3000);
+	x55_data_formatted = error == 0;
+	return error;
+}
+
+static int
+x55_data_start(uint64_t until, bool ipv6, uint8_t subscription)
+{
+	int format_error = x55_data_format(until);
+	if (format_error != 0) return format_error;
 	uint8_t version = ipv6 ? 6 : 4, mux = ipv6 ? X55_DATA_MUX6 : X55_DATA_MUX4;
-	const uint8_t bind[] = { 0x10, 8, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0x11, 1, 0, mux };
+	/* Native pdp_ip0..3 use wire muxes 1..4. en1 keeps its logical 1/2. */
+	uint8_t wire_mux = hakios_munch_alt_modem() ? mux + 4 : mux;
+	const uint8_t bind[] = { 0x10, 8, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0x11, 1, 0, wire_mux };
+	const uint8_t sub[] = { 1, 4, 0, subscription, 0, 0, 0 };
 	const uint8_t family[] = { 1, 1, 0, version }, start[] = { 0x19, 1, 0, version };
 	static const uint8_t settings[] = { 0x10, 4, 0, 0x10, 0xa3, 0, 0 };
 	const struct {
@@ -5809,7 +9461,9 @@ x55_data_start(uint64_t until, bool ipv6)
 		uint16_t message, length;
 		const uint8_t *tlv;
 	} steps[] = {
-		{ 0x1a, 0x20, sizeof(format), format }, { 1, 0xa2, sizeof(bind), bind },
+		{ 1, 0xa2, sizeof(bind), bind },
+		/* Reassert the explicit subscription after every mux bind. */
+		{ 1, 0xaf, sizeof(sub), sub }, { 1, 0x22, 0, NULL },
 		{ 1, 0x4d, sizeof(family), family }, { 1, 0x20, sizeof(start), start },
 		{ 1, 0x2d, sizeof(settings), settings }
 	};
@@ -5829,9 +9483,17 @@ x55_data_start(uint64_t until, bool ipv6)
 			x55_wds_node = x55_rpc.node;
 			x55_wds_port = x55_rpc.port;
 		}
+		if (steps[i].message == 0x22) {
+			const uint8_t *status = x55_rpc_tlv(1, 1);
+
+			if (status == NULL || status[0] != 1) {
+				return EBUSY;
+			}
+		}
 		if (steps[i].tlv == start) {
 			x55_wds_handle = x55_rpc_uint32(1);
-			if (x55_wds_handle == 0) {
+			if (x55_wds_handle == 0 || x55_wds_handle == UINT32_MAX) {
+				x55_wds_handle = 0;
 				return EINPROGRESS;
 			}
 		}
@@ -5841,7 +9503,7 @@ x55_data_start(uint64_t until, bool ipv6)
 
 	/* This transport advertises a /64 SLAAC prefix. Keep unsupported settings down. */
 	if (x55_wds_lost || (ipv6 ? (address6 == NULL || address6[16] != 64 ||
-	    (address6[0] & 0xe0) != 0x20 || (mtu != 0 && mtu < 1280)) : address == 0) ||
+	    (address6[0] & 0xe0) != 0x20 || (mtu != 0 && mtu < 1280)) : (address >> 24 == 0 || address >> 24 == 127 || address >> 24 >= 224)) ||
 	    !hakios_cell_attach_transport("the X55 through MHI IP_HW0", x55_data_transmit)) {
 		return EIO;
 	}
@@ -5851,7 +9513,10 @@ x55_data_start(uint64_t until, bool ipv6)
 	x55_tx.mux = mux;
 	x55_tx.family = version;
 	x55_tx.up = true;
+	x55_data_subscription = subscription;
 	lck_mtx_unlock(&x55_tx_lock);
+	x55_say("munch-x55: data: WDS connected, subscription %u mux %u IPv%u, MTU %u\n",
+	    subscription, mux, version, mtu);
 	if (ipv6) {
 		hakios_cell_session6(address6, x55_rpc_tlv(0x27, 16), x55_rpc_tlv(0x28, 16), mtu);
 	} else {
@@ -5861,7 +9526,294 @@ x55_data_start(uint64_t until, bool ipv6)
 	return 0;
 }
 
+#include <sys/hakios.munch_sdx55_ims.h>
+
+/*
+ * The public sysctls keep their original storage, permissions, completion and
+ * subscription semantics. Only the alternate mission thread calls these hooks.
+ * Its QRTR and IP_HW0 rings remain single-owner, including during an RPC wait.
+ */
+static struct {
+	bool native, online, link, internet_active, sms, voice, ipv6, bearer_uncertain;
+	uint64_t next_sim, next_data, next_voice, next_ra;
+} alt_clients;
+
+bool
+munch_alt_clients_native(void)
+{
+	uint32_t cc = 0, bb = 0, saved_var = 0;
+	char flash[32];
+
+	PE_parse_boot_argn("baseband", &bb, sizeof(bb));
+	PE_parse_boot_argn("munch_commcenter", &cc, sizeof(cc));
+	PE_parse_boot_argn("var_store", &saved_var, sizeof(saved_var));
+	if (saved_var || PE_parse_boot_arg_str("root_apfs", flash, sizeof(flash)) ||
+	    PE_parse_boot_arg_str("var_hfs", flash, sizeof(flash))) return false;
+
+	hakios_munch_x55_sim_init();
+	alt_clients.native = cc == 1 && bb == 1 && x55_sim_profile && munch_commcenter_configured();
+	return alt_clients.native;
+}
+
+void
+munch_alt_clients_server(bool arrived, uint32_t service, uint32_t instance, uint32_t node, uint32_t port)
+{
+	unsigned free_slot = UINT_MAX;
+	if (service != 1 && service != 2 && service != 3 && service != 11 && service != WMS_SERVICE &&
+	    service != VOICE_SERVICE && service != IMSS_SERVICE && service != IMSA_SERVICE && service != 0x1a &&
+	    service != SDX55_DSD_SERVICE)
+		return;
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		if (!qrtr_servers[i].there) {
+			if (free_slot == UINT_MAX) free_slot = i;
+		} else if (qrtr_servers[i].node == node && qrtr_servers[i].port == port && qrtr_servers[i].service == service) {
+			if (!arrived) {
+				qrtr_servers[i].there = false;
+				qrtr_tell(service, qrtr_servers[i].instance, node, port, false);
+			}
+			return;
+		}
+	}
+	if (arrived && free_slot != UINT_MAX) {
+		qrtr_servers[free_slot].service = service;
+		qrtr_servers[free_slot].instance = instance;
+		qrtr_servers[free_slot].node = node;
+		qrtr_servers[free_slot].port = port;
+		qrtr_servers[free_slot].there = true;
+		qrtr_tell(service, instance, node, port, true);
+	}
+}
+
+bool
+munch_alt_clients_receive(uint32_t local, uint32_t node, uint32_t port, const void *body, uint32_t bytes)
+{
+	if (!alt_clients.online || !body || !bytes) return false;
+	for (unsigned i = 0; i < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); i++) {
+		struct hakios_qrtr_port *q = &qrtr_ports[i];
+		if (q->number && q->number == local && q->receive) {
+			q->receive(q->context, node, port, body, bytes);
+			return true;
+		}
+	}
+	return false;
+}
+
+void
+munch_alt_clients_online(bool published)
+{
+	uint32_t sms = 0, voice = 0, ipv6 = 0;
+	__atomic_store_n(&x55_commcenter_online, published && alt_clients.native, __ATOMIC_RELEASE);
+	if (!x55_sim_profile || alt_clients.online) return;
+	alt_clients.online = x55_up = true;
+	/* Reserve a client range disjoint from the native QMUX bridge, host services and DSDS probes. */
+	qrtr_next_port = 0x4300;
+	dms_target = alt_clients.native ? -1 : 0;
+	dms_online_prep = false; /* Transport enters this loop only after its own ONLINE preparation. */
+	dms_identity_requested = !alt_clients.native;
+	dms_port = x55_qrtr_open(dms_receive, dms_server, NULL);
+	(void)x55_qrtr_lookup(dms_port, 2, 0, 0);
+	x55_sim_open();
+	PE_parse_boot_argn("munch_modem_data", &x55_data_enabled, sizeof(x55_data_enabled));
+	PE_parse_boot_argn("munch_modem_sms", &sms, sizeof(sms));
+	PE_parse_boot_argn("munch_modem_voice", &voice, sizeof(voice));
+	PE_parse_boot_argn("munch_modem_ipv6", &ipv6, sizeof(ipv6));
+	alt_clients.sms = x55_data_enabled == 1 && sms == 1;
+	alt_clients.voice = alt_clients.sms && voice == 1;
+	alt_clients.ipv6 = ipv6 == 1;
+	if (x55_data_enabled != 1) return;
+	x55_rpc.client = x55_qrtr_open(x55_rpc_receive, x55_rpc_server, NULL);
+	x55_rpc.voice_details = alt_clients.voice;
+	(void)x55_qrtr_lookup(x55_rpc.client, 1, 0, 0);
+	(void)x55_qrtr_lookup(x55_rpc.client, 0x1a, 0, 0);
+	if (alt_clients.sms) {
+		(void)x55_qrtr_lookup(x55_rpc.client, WMS_SERVICE, 0, 0);
+		lck_mtx_lock(&x55_sms_lock);
+		x55_sms.enabled = true;
+		lck_mtx_unlock(&x55_sms_lock);
+	}
+	if (alt_clients.voice) {
+		(void)x55_qrtr_lookup(x55_rpc.client, VOICE_SERVICE, 0, 0);
+		x55_voice_reset();
+	}
+	__atomic_store_n(&x55_data_requested, 1, __ATOMIC_RELEASE);
+	x55_data_state(MUNCH_DATA_WAITING);
+}
+
+void
+munch_alt_clients_link(bool available)
+{
+	alt_clients.link = available;
+	/* The reference transport negotiates QMAP and opens IP_HW0 once for all muxes. */
+	x55_data_formatted = available;
+}
+
+/* The Mav Internet bearer is pdp_ip0. Its activation owns the lifetime
+ * of the optional en1 session when stock CommCenter controls the radio. */
+bool
+munch_alt_clients_pdp(bool internet_active)
+{
+	alt_clients.internet_active = internet_active;
+	return x55_data_enabled != 1 || __atomic_load_n(&x55_data_requested, __ATOMIC_ACQUIRE);
+}
+
+void
+munch_alt_clients_lost(void)
+{
+	__atomic_store_n(&x55_commcenter_online, 0, __ATOMIC_RELEASE);
+	x55_up = alt_clients.online = alt_clients.link = alt_clients.internet_active = false;
+	x55_wds_lost = true;
+	(void)x55_data_stop(false, 0);
+	x55_data_state(MUNCH_DATA_UNAVAILABLE);
+	__atomic_store_n(&x55_data_requested, 0, __ATOMIC_RELEASE);
+	lck_mtx_lock(&x55_sms_lock);
+	x55_sms.enabled = false;
+	x55_sms.consumer_until = 0;
+	lck_mtx_unlock(&x55_sms_lock);
+	x55_sms_reset();
+	x55_voice_reset();
+	dms_leave();
+	dms_node = 0;
+	dms_port = NULL;
+	x55_rpc.client = NULL;
+	bzero(x55_rpc.tlv, sizeof(x55_rpc.tlv));
+	bzero(&x55_uim, sizeof(x55_uim));
+	bzero(x55_sim_nas, sizeof(x55_sim_nas));
+	bzero(x55_sim_dsd, sizeof(x55_sim_dsd));
+	x55_sim_publish(false);
+	bzero(qrtr_servers, sizeof(qrtr_servers));
+	bzero(qrtr_ports, sizeof(qrtr_ports));
+	alt_clients.next_sim = alt_clients.next_data = alt_clients.next_voice = alt_clients.next_ra = 0;
+	alt_clients.bearer_uncertain = false;
+}
+
+bool
+munch_alt_clients_input(uint32_t mux, const uint8_t *ip, uint32_t bytes)
+{
+	if (!alt_clients.online || !x55_tx.up || mux != (uint32_t)x55_tx.mux + 4u ||
+	    bytes > x55_tx.mtu || !bytes || ip[0] >> 4 != x55_tx.family ||
+	    x55_ip_length(ip, bytes, x55_tx.family) != bytes) return false;
+	hakios_cell_receive(x55_tx.mux, ip, bytes);
+	x55_data_rx++;
+	return true;
+}
+
+uint32_t
+munch_alt_clients_take(uint8_t *mux, uint8_t *ip, uint32_t capacity)
+{
+	uint32_t bytes = 0;
+	lck_mtx_lock(&x55_tx_lock);
+	if (x55_pdp_discard) {
+		if (x55_tx.family == 4) x55_tx.tail = x55_tx.head;
+		x55_pdp_discard = false;
+	}
+	if (x55_tx.up && x55_tx.tail != x55_tx.head && !(x55_tx.family == 4 && x55_pdp_holds)) {
+		unsigned at = x55_tx.tail++ % X55_TX_SLOTS;
+		/* en1 queues validated datagrams with the existing eight-byte QMAPv5 header.
+		 * The native transport owns the four-byte wire header negotiated by WDA. */
+		if (x55_tx.length[at] > 8 && x55_tx.length[at] - 8u <= capacity) {
+			bytes = x55_tx.length[at] - 8u;
+			memcpy(ip, x55_tx.packet[at] + 8, bytes);
+			*mux = x55_tx.mux + 4;
+			x55_data_tx++;
+		}
+	}
+	lck_mtx_unlock(&x55_tx_lock);
+	return bytes;
+}
+
+static void
+munch_alt_clients_data(uint64_t now)
+{
+	uint8_t sub = x55_packet_subscription();
+	bool requested = __atomic_load_n(&x55_data_requested, __ATOMIC_ACQUIRE) != 0;
+	bool active = requested && (!alt_clients.native || alt_clients.internet_active);
+	if (x55_tx.up && (!active || !alt_clients.link || x55_wds_lost || x55_data_subscription != sub)) {
+		x55_data_state(MUNCH_DATA_STOPPING);
+		alt_clients.bearer_uncertain = !x55_data_stop(true, UINT64_MAX);
+		alt_clients.next_data = now;
+	}
+	if (alt_clients.bearer_uncertain) {
+		x55_data_state(MUNCH_DATA_UNAVAILABLE);
+		return;
+	}
+	if (active && !x55_tx.up && sub && alt_clients.link && now >= alt_clients.next_data) {
+		x55_data_state(MUNCH_DATA_STARTING);
+		int e = x55_data_start(UINT64_MAX, alt_clients.ipv6, sub);
+		if (e == EINPROGRESS || (e && !x55_data_stop(true, UINT64_MAX))) {
+			alt_clients.bearer_uncertain = true;
+			x55_data_state(MUNCH_DATA_UNAVAILABLE);
+			return;
+		}
+		alt_clients.next_data = x55_op_nanoseconds(NULL) + 5 * NSEC_PER_SEC;
+		alt_clients.next_ra = 0;
+	}
+	x55_data_state(x55_tx.up ? MUNCH_DATA_ON : requested ? MUNCH_DATA_WAITING : MUNCH_DATA_OFF);
+	if (x55_tx.up && x55_tx.family == 6 && now >= alt_clients.next_ra) {
+		hakios_cell_announce6();
+		alt_clients.next_ra = now + 20 * NSEC_PER_SEC;
+	}
+}
+
+void
+munch_alt_clients_tick(void)
+{
+	if (!alt_clients.online || !x55_up) return;
+	uint64_t now = x55_op_nanoseconds(NULL);
+	qrtr_fresh();
+	dms_tick(now);
+	if (now >= alt_clients.next_sim) {
+		x55_sim_tick(now);
+		alt_clients.next_sim = now + 50 * NSEC_PER_MSEC;
+	}
+	if (!x55_rpc.client) return;
+	if (alt_clients.sms) x55_sms_tick(now, UINT64_MAX);
+	if (alt_clients.voice && dms_mode == 0) {
+		uint8_t sub = x55_sim_status.selected;
+		if (x55_voice_service_lost) {
+			x55_voice_service_lost = false;
+			x55_voice_reset();
+		}
+		if (sub && voice_subscription != sub && !voice_audio_wanted && now >= alt_clients.next_voice) {
+			(void)x55_voice_bind(sub, UINT64_MAX);
+			alt_clients.next_voice = now + 5 * NSEC_PER_SEC;
+		}
+		if (voice_subscription) {
+			x55_voice_ims(now, UINT64_MAX);
+			x55_voice_tick(now, UINT64_MAX, cellular_registered && voice_subscription == sub);
+		}
+	}
+	munch_alt_clients_data(now);
+}
+
 static uint8_t *sfr;
+
+static bool
+x55_mission_channels(void)
+{
+	extern bool hakios_munch_modem_mission_l0(void);
+
+	if (x55_mission_l0 && x55_sim_profile && !hakios_munch_modem_mission_l0()) {
+		return false;
+	}
+	/* Stale contexts are retired by recovery before this point. */
+	x55_mission_vote();
+	{
+		uint64_t sfr_iova = 0;
+
+		sfr = x55_op_alloc(NULL, 0x2000, 4096, &sfr_iova);
+		int error = sfr != NULL ? hk_mhi_sfr_config(&x55_mhi, sfr_iova, 0x2000) : ENOMEM;
+
+		hakios_munch_modem_progress("mission SFR buffer result %d", error);
+	}
+	hakios_munch_modem_progress("mission MHI channels setup");
+	if (hk_mhi_start_mission(&x55_mhi) != 0) {
+		x55_say("munch-x55: mission: the mission's channels did not start\n");
+		return false;
+	}
+	hakios_munch_modem_progress("mission MHI channels started: EE %u, MHISTATUS %#x",
+	    device_ee(&x55_mhi), x55_op_read(NULL, MHI_REG_MHISTATUS));
+	return true;
+}
 
 static void
 x55_sfr_say(void)
@@ -5873,6 +9825,13 @@ x55_sfr_say(void)
 		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
+	static const char remotefs[] = "remotefs_sahara.c";
+	for (unsigned i = 0; i <= 0x2000 - sizeof(remotefs) + 1; i++) {
+		if (memcmp(sfr + i, remotefs, sizeof(remotefs) - 1) == 0) {
+			x55_say("munch-x55: sfr: modem reported a remotefs Sahara failure\n");
+			return;
+		}
+	}
 	for (unsigned i = 0; i < 0x2000; i++) {
 		if (sfr[i] != 0) {
 			x55_say("munch-x55: sfr: modem supplied crash data\n");
@@ -5884,6 +9843,10 @@ x55_sfr_say(void)
 static bool
 x55_online_ready(void)
 {
+	if (x55_sim_profile) {
+		/* UMI starts RF after a responsive DMS and the ESOC run-state signal. */
+		return hakios_munch_modem_inputs() == 2;
+	}
 	if (hakios_munch_modem_inputs() != 2 || !x55_nas.connected || x55_nas.answers == 0 || tftp_reads_complete == 0) {
 		return false;
 	}
@@ -5901,29 +9864,6 @@ x55_online_ready(void)
 	return false;
 }
 
-static void
-x55_watch_inputs(int *last, uint64_t start)
-{
-	int pins = hakios_munch_modem_inputs();
-
-	if (pins < 0 || pins == *last) {
-		return;
-	}
-	uint64_t ms = (x55_op_nanoseconds(NULL) - start) / NSEC_PER_MSEC;
-
-	if (*last < 0) {
-		x55_say("munch-x55: gpio: %llu ms: MDM2AP_ERRFATAL %d, MDM2AP_STATUS %d (initial)\n", ms, pins & 1, pins >> 1);
-	} else {
-		if ((pins ^ *last) & 1) {
-			x55_say("munch-x55: gpio: %llu ms: MDM2AP_ERRFATAL %d -> %d\n", ms, *last & 1, pins & 1);
-		}
-		if ((pins ^ *last) & 2) {
-			x55_say("munch-x55: gpio: %llu ms: MDM2AP_STATUS %d -> %d\n", ms, *last >> 1, pins >> 1);
-		}
-	}
-	*last = pins;
-}
-
 bool hakios_munch_x55_mode_init(void);
 
 bool
@@ -5931,6 +9871,9 @@ hakios_munch_x55_mode_init(void)
 {
 	uint32_t mode = 1, online = 0, online_prep = 1;
 
+	if (x55_sim_profile) {
+		dms_target = 0;
+	}
 	if (PE_parse_boot_argn("munch_modem_opmode", &mode, sizeof(mode))) {
 		if (mode != 0 && mode != 1 && mode != 3) {
 			x55_say("munch-x55: dms: unsupported operating mode %u, using low power (1)\n", mode);
@@ -5943,39 +9886,55 @@ hakios_munch_x55_mode_init(void)
 	PE_parse_boot_argn("munch_modem_online_prep", &online_prep, sizeof(online_prep));
 	dms_online_prep = dms_target == 0 && online_prep != 0;
 	if (dms_online_prep) {
-		x55_say("munch-x55: dms: guarded ONLINE waits for DMS GET, healthy pins, NAS, LOC and a completed TFTP read\n");
+		x55_say("munch-x55: dms: guarded ONLINE waits for DMS GET and healthy pins%s\n",
+		    x55_sim_profile ? "" : ", NAS, LOC and a completed TFTP read");
 	}
 	return dms_online_prep;
 }
 
-static void
-x55_mission(vm_offset_t (*cycle)(void))
+static bool
+x55_mission(void)
 {
-	uint32_t seconds = 240, telephony = 0, loc_enabled = 0, seed_auth = 0, idle_ms = 0;
+	uint32_t seconds = x55_sim_profile ? 0 : 240;
+	uint32_t telephony = 0, loc_enabled = 0, seed_auth = 0, idle_ms = 0;
 	uint32_t assist = 0, use_xtra = 1, use_time = 1, part_size = XTRA_PART_MAX, xtra_msg = 0;
 	uint32_t ipv6 = 0, sms = 0, voice = 0, voice_audio = 0;
-	uint64_t until, next_poll = 0, data_again = 0, next_ra = 0;
-	unsigned data_attempts = 0;
-	bool voice_probed = false, voice_started = false, voice_audio_attempted = false;
+	uint32_t cc = 0, baseband = 0, mode = 0;
+	bool cc_attempted = false;
+	uint64_t until, next_poll = 0, data_again = 0, next_ra = 0, voice_bind_again = 0;
+	bool voice_probed = false, voice_started = false;
+	uint64_t voice_audio_again = 0;
 	uint64_t idle_after, last_event, serviced, report_at;
+	uint64_t irq_report_at, heartbeat_at = 0, repoll_until = 0;
+	uint32_t irq_first = 0, irq_waits = 0, irq_woken = 0;
+	bool irq_on = false;
 	unsigned budget = 0, naps = 0, looks = 0;
-	vm_offset_t again;
-	int e;
 	bool nas_open = false, link_lost = false;
-	uint64_t gpio_start = x55_op_nanoseconds(NULL);
 	int gpio_last = -1;
 
+	hakios_munch_modem_watch_stage("mission handoff");
+	hakios_munch_modem_progress("mission configuration");
+	PE_parse_boot_argn("munch_commcenter", &cc, sizeof(cc));
+	PE_parse_boot_argn("baseband", &baseband, sizeof(baseband));
+	PE_parse_boot_argn("munch_modem", &mode, sizeof(mode));
+	cc = cc == 1 && baseband == 1 && mode == 7 && x55_sim_profile &&
+	    munch_commcenter_configured();
 	PE_parse_boot_argn("munch_modem_sms", &sms, sizeof(sms));
 	PE_parse_boot_argn("munch_modem_voice", &voice, sizeof(voice));
 	PE_parse_boot_argn("munch_modem_voice_audio", &voice_audio, sizeof(voice_audio));
 	PE_parse_boot_argn("munch_modem_ipv6", &ipv6, sizeof(ipv6));
 	char flash_root[32];
-	if (PE_parse_boot_arg_str("root_apfs", flash_root, sizeof(flash_root))) {
-		if (ipv6 != 0) {
-			x55_data_enabled = 0;
-		}
-		sms = voice = voice_audio = ipv6 = 0;
+	uint32_t saved_var = 0;
+	PE_parse_boot_argn("var_store", &saved_var, sizeof(saved_var));
+	if (saved_var != 0 || PE_parse_boot_arg_str("root_apfs", flash_root, sizeof(flash_root)) ||
+	    PE_parse_boot_arg_str("var_hfs", flash_root, sizeof(flash_root))) {
+		x55_data_enabled = 0;
+		sms = voice = voice_audio = ipv6 = cc = 0;
 	}
+	x55_data_enabled = x55_data_enabled == 1 && x55_sim_profile;
+	sms = sms == 1 && x55_data_enabled != 0;
+	voice = voice == 1 && sms == 1;
+	voice_audio = voice_audio == 1 && voice == 1;
 	PE_parse_boot_argn("munch_modem_loc", &loc_enabled, sizeof(loc_enabled));
 	PE_parse_boot_argn("gnss_seed_auth", &seed_auth, sizeof(seed_auth));
 	/* munch_modem_assist=1  Enables XTRA and UTC injection with munch_modem_loc. */
@@ -5995,8 +9954,10 @@ x55_mission(vm_offset_t (*cycle)(void))
 	hakios_idle_arg("mdm_idle", &idle_ms, HAKIOS_IDLE_MDM);
 	idle_ms = MIN(idle_ms, 100u);
 	thread_set_thread_name(current_thread(), "x55-mission");
-	dms_identity_requested = telephony != 0;
-	x55_watch_inputs(&gpio_last, gpio_start);
+	/* The existing-modem bridge has no Apple PCI QMUX transport. Its
+	 * CommCenter and the replacement provider use the local DMS client. */
+	dms_identity_requested = x55_sim_profile || telephony != 0;
+	gpio_last = hakios_munch_modem_sample_inputs();
 	if (gpio_last < 0) {
 		x55_say("munch-x55: gpio: MDM2AP pins could not be sampled as inputs\n");
 	}
@@ -6005,74 +9966,12 @@ x55_mission(vm_offset_t (*cycle)(void))
 	PE_parse_boot_argn("munch_modem_qrtr_rehello", &qrtr_rehello, sizeof(qrtr_rehello));
 	bzero(qrtr_hello_sent, sizeof(qrtr_hello_sent));
 	tftp_port_number = 0;
-	for (unsigned ms = 0; ms < 10000 && !x55_mhi.mission; ms++) {
-		x55_watch_inputs(&gpio_last, gpio_start);
-		hk_mhi_interrupt(&x55_mhi, -1);
-		delay_for_interval(1, NSEC_PER_MSEC);
+	if (!x55_mission_channels()) {
+		return false;
 	}
-	x55_say("munch-x55: mission: the X55 reports its mission: %s\n", x55_mhi.mission ? "yes" : "NO");
-	/*
-	 * With the phone's own EFS the X55 is busy for a while after its mission: M3 timed out at once, or was taken and the
-	 * X55 then did not answer PME_Turn_Off and came back in its boot ROM (19 November). It is given munch_modem_m3_ms
-	 * (1500) first, its events served; then M3 is asked, up to five times.
-	 */
-	{
-		uint32_t wait_ms = 1500;
-
-		PE_parse_boot_argn("munch_modem_m3_ms", &wait_ms, sizeof(wait_ms));
-		for (uint32_t ms = 0; ms < wait_ms; ms++) {
-			x55_watch_inputs(&gpio_last, gpio_start);
-			hk_mhi_interrupt(&x55_mhi, -1);
-			delay_for_interval(1, NSEC_PER_MSEC);
-		}
-		x55_say("munch-x55: mission: %u ms after it: EE %u, MHISTATUS %#x; M3 asked\n", wait_ms,
-		    x55_op_read(NULL, x55_mhi.bhi + MHI_BHI_EXECENV), x55_op_read(NULL, MHI_REG_MHISTATUS));
+	if (x55_sim_profile && seconds == 0) {
+		x55_say("munch-x55: mission: SIM and signal for the RAM session\n");
 	}
-	e = ETIMEDOUT;
-	{
-		uint32_t do_cycle = 1;
-
-		PE_parse_boot_argn("munch_modem_cycle", &do_cycle, sizeof(do_cycle));
-		if (!do_cycle) {
-			x55_say("munch-x55: mission: no cycle (munch_modem_cycle=0): the channels at once\n");
-			goto channels;
-		}
-	}
-	for (unsigned tries = 0; tries < 5 && e != 0; tries++) {
-		for (unsigned ms = 0; ms < 500; ms++) {
-			x55_watch_inputs(&gpio_last, gpio_start);
-			hk_mhi_interrupt(&x55_mhi, -1);
-			delay_for_interval(1, NSEC_PER_MSEC);
-		}
-		e = hk_mhi_suspend(&x55_mhi);
-		x55_say("munch-x55: mission: MHI to M3 (try %u): %d (state %#x)\n", tries + 1, e, x55_mhi.state);
-	}
-	if (e == 0) {
-		x55_up = false;
-		again = cycle();                /* D3hot, PME_Turn_Off, the link down and up again, its MSI on */
-		if (again == 0) {
-			x55_say("munch-x55: mission: the link did not come back\n");
-			return;
-		}
-		x55_bar = again;
-		x55_up = true;
-		x55_watch_inputs(&gpio_last, gpio_start);
-		if (x55_op_read(NULL, x55_mhi.bhi + MHI_BHI_EXECENV) == HK_MHI_EE_PBL) {
-			x55_say("munch-x55: mission: THE X55 IS BACK IN ITS BOOT ROM after the cycle: it restarted (try munch_modem_m3_ms)\n");
-			return;
-		}
-	} else {
-		x55_say("munch-x55: mission: no M3: the link is not cycled (the X55 may reset itself in some seconds)\n");
-	}
-	e = hk_mhi_resume(&x55_mhi);
-channels:
-	x55_say("munch-x55: mission: MHI back to M0: %d (state %#x, MHISTATUS %#x)\n", e, x55_mhi.state, x55_op_read(NULL, MHI_REG_MHISTATUS));
-	if (hk_mhi_start_mission(&x55_mhi) != 0) {
-		x55_say("munch-x55: mission: the mission's channels did not start\n");
-		return;
-	}
-	x55_say("munch-x55: mission: channels 20/21 and 32/33 started; wake vote %d; QRTR, DMS and NAS for %u s\n",
-	    hk_mhi_wake_get(&x55_mhi), seconds);
 	if (x55_data_enabled != 0) {
 		x55_say("munch-x55: mission: IP_HW0 100/101 ready; WDS waits for confirmed ONLINE and registration\n");
 	}
@@ -6081,22 +9980,16 @@ channels:
 	} else {
 		x55_say("munch-x55: dms: target mode %d (0 online, 1 low power, 3 offline)\n", dms_target);
 	}
-	/* the X55's failure reason, written by it before it restarts (MHI_CMD_SFR_CFG), as the OnePlus 8 Pro port reads it */
-	{
-		uint64_t sfr_iova = 0;
-
-		sfr = x55_op_alloc(NULL, 0x2000, 4096, &sfr_iova);
-		if (sfr != NULL) {
-			x55_say("munch-x55: mission: failure reason buffer for the X55: %d\n", hk_mhi_sfr_config(&x55_mhi, sfr_iova, 0x2000));
-		}
-	}
 	{
 		tftp_port = x55_qrtr_open(tftp_receive, NULL, NULL);
 		tftp_port_number = tftp_port != NULL ? tftp_port->number : 0;
 	}
+	hakios_munch_modem_progress("mission QRTR service discovery");
 	dms_port = x55_qrtr_open(dms_receive, dms_server, NULL);
 	(void)x55_qrtr_lookup(dms_port, 2, 0, 0);
-	if (hakios_nas_client_open(&x55_nas, &x55_qrtr_ops, x55_nas_changed, NULL) == 0) {
+	if (x55_sim_profile) {
+		x55_sim_open();
+	} else if (hakios_nas_client_open(&x55_nas, &x55_qrtr_ops, x55_nas_changed, NULL) == 0) {
 		nas_open = true;
 	}
 	if (loc_enabled != 0) {
@@ -6123,6 +10016,16 @@ channels:
 	if (x55_data_enabled != 0 || telephony != 0 || sms == 1 || voice == 1) {
 		x55_rpc.client = x55_qrtr_open(x55_rpc_receive, x55_rpc_server, NULL);
 		x55_rpc.voice_details = voice == 1;
+		if (voice == 1 && x55_rpc.client != NULL) {
+			x55_voice_reset();
+			voice_mailbox_memory = 0;
+			voice_mailbox_config.modem = 0;
+			x55_voice_service_lost = x55_imsa_service_lost = false;
+			(void)x55_qrtr_lookup(x55_rpc.client, VOICE_SERVICE, 0, 0);
+			x55_ims.dcm = x55_qrtr_open(x55_ims_receive, NULL, NULL);
+			(void)x55_qrtr_lookup(x55_ims.dcm, IMSA_SERVICE, 0, 0);
+			(void)x55_qrtr_lookup(x55_ims.dcm, IMSS_SERVICE, 0, 0);
+		}
 		if (sms == 1 && dms_target == 0 && x55_rpc.client != NULL) {
 			lck_mtx_lock(&x55_sms_lock);
 			x55_sms.enabled = true;
@@ -6131,20 +10034,38 @@ channels:
 		}
 		if (x55_data_enabled != 0 && x55_rpc.client != NULL) {
 			(void)x55_qrtr_lookup(x55_rpc.client, 1, 0, 0);
+			(void)x55_qrtr_lookup(x55_rpc.client, 0x1a, 0, 0);
+			x55_data_rx = x55_data_tx = 0;
+			x55_data_formatted = false;
+			__atomic_store_n(&x55_data_requested, 1, __ATOMIC_RELEASE);
+			x55_data_state(MUNCH_DATA_WAITING);
 		}
 	}
 	last_event = x55_op_nanoseconds(NULL);
-	until = last_event + (uint64_t)seconds * NSEC_PER_SEC;
+	until = x55_sim_profile && seconds == 0 ? UINT64_MAX : last_event + (uint64_t)seconds * NSEC_PER_SEC;
 	idle_after = report_at = last_event + 60 * NSEC_PER_SEC;
+	irq_report_at = idle_after + 60 * NSEC_PER_SEC;
 	serviced = x55_mhi.serviced;
 	if (idle_ms != 0) {
+		irq_first = hakios_munch_modem_irq_count();
+		irq_on = hakios_munch_modem_irq_ready();
 		x55_say("munch-x55: mission: after 60 s, checks every %u ms once quiet for 20 ms (mdm_idle)\n", idle_ms);
 	}
-	while (x55_op_nanoseconds(NULL) < until) {
+	x55_tearing_down = false;
+	__atomic_store_n(&x55_stop_requested, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&x55_cellular_running, x55_data_enabled != 0, __ATOMIC_RELEASE);
+	hakios_munch_modem_watch_stage("mission service");
+	hakios_munch_modem_progress("mission service loop, DMS target %d", dms_target);
+	while (x55_op_nanoseconds(NULL) < until && !__atomic_load_n(&x55_stop_requested, __ATOMIC_ACQUIRE)) {
 		uint64_t now = x55_op_nanoseconds(NULL);
+		if (now >= heartbeat_at) {
+			hakios_munch_modem_heartbeat(x55_mhi.serviced);
+			heartbeat_at = now + NSEC_PER_SEC;
+		}
 		uint32_t received = sahara_in.head;
+		uint32_t irqs_before = 0;
 
-		x55_watch_inputs(&gpio_last, gpio_start);
+		gpio_last = hakios_munch_modem_sample_inputs();
 		if (dms_target == 0 && gpio_last >= 0 && (gpio_last & 1) != 0) {
 			link_lost = true;
 			x55_say("munch-x55: mission: MDM2AP_ERRFATAL asserted, ending service\n");
@@ -6155,46 +10076,66 @@ channels:
 			x55_say("munch-x55: mission: THE LINK WENT DOWN (the X55 restarted?)\n");
 			break;
 		}
-		x55_pump(x55_tx.up ? 8 : budget);
+		/* Snapshot before polling so an interrupt between the poll and sleep is observed. */
+		if (irq_on) {
+			irqs_before = hakios_munch_modem_irq_count();
+		}
+		bool saturated = x55_pump(x55_tx.up ? 8 : budget);
 		if (x55_mission_failed()) {
 			link_lost = true;
 			x55_say("munch-x55: mission: MHI failed, ending service\n");
 			break;
 		}
-		if (x55_wds_lost) {
-			(void)x55_data_stop(false, until);
-			data_again = now + 5 * NSEC_PER_SEC;
-			x55_say("munch-x55: data: WDS disconnected\n");
-		}
 		dms_tick(x55_op_nanoseconds(NULL));
+		if (cc && !cc_attempted && dms_mode == 0) {
+			cc_attempted = true;
+			hakios_munch_modem_progress("DMS ONLINE, publishing CommCenter services");
+			if (munch_commcenter_start()) {
+				__atomic_store_n(&x55_commcenter_online, 1, __ATOMIC_RELEASE);
+				hakios_munch_modem_progress("CommCenter readiness set");
+			}
+		}
 		if (loc.client != NULL) {
 			loc_tick(x55_op_nanoseconds(NULL));
 		}
-		if (nas_open && x55_nas.connected && now >= next_poll) {
+		if (x55_sim_profile && now >= next_poll) {
+			next_poll = now + 50 * NSEC_PER_MSEC;
+			x55_sim_tick(now);
+		} else if (nas_open && x55_nas.connected && now >= next_poll) {
 			next_poll = now + NSEC_PER_SEC;
 			cellular_up = 1;
 			(void)hakios_nas_client_poll(&x55_nas);
 		}
-		if (dms_target == 0 && dms_mode == 0 && cellular_registered && x55_rpc.client != NULL) {
-			if (x55_data_enabled != 0 && !x55_tx.up && data_attempts < 3 && now >= data_again) {
-				data_attempts++;
-				int status = x55_data_start(until, ipv6 != 0);
-				next_ra = 0;
-				if (status == EINPROGRESS) {
-					x55_say("munch-x55: data: WDS START outcome unknown, ending mission\n");
+		if (x55_data_enabled != 0 && x55_rpc.client != NULL) {
+			uint8_t subscription = x55_packet_subscription();
+			bool requested = __atomic_load_n(&x55_data_requested, __ATOMIC_ACQUIRE) != 0;
+
+			if (x55_tx.up && (!requested || x55_wds_lost || x55_flow.failed ||
+			    subscription != x55_data_subscription)) {
+				x55_data_state(MUNCH_DATA_STOPPING);
+				if (!x55_data_stop(true, until)) {
+					x55_say("munch-x55: data: WDS STOP could not be confirmed, ending mission\n");
 					break;
 				}
-				if (status != 0) {
-					if (!x55_data_stop(true, until)) {
-						x55_say("munch-x55: data: WDS STOP unconfirmed, ending mission\n");
-						break;
-					}
-					data_again = x55_op_nanoseconds(NULL) + 5 * NSEC_PER_SEC;
+				data_again = now + (requested ? 5 * NSEC_PER_SEC : 0);
+			}
+			if (!x55_tx.up && requested && subscription != 0 && now >= data_again) {
+				x55_data_state(MUNCH_DATA_STARTING);
+				int status = x55_data_start(until, ipv6 != 0, subscription);
+
+				next_ra = 0;
+				if (status == EINPROGRESS || (status != 0 && !x55_data_stop(true, until))) {
+					x55_say("munch-x55: data: WDS outcome unknown, ending mission\n");
+					break;
 				}
+				data_again = x55_op_nanoseconds(NULL) + 5 * NSEC_PER_SEC;
 			}
-			if (sms == 1) {
-				x55_sms_tick(now, until);
-			}
+			x55_data_state(x55_tx.up ? MUNCH_DATA_ON : requested ? MUNCH_DATA_WAITING : MUNCH_DATA_OFF);
+		}
+		if (sms == 1 && x55_rpc.client != NULL) {
+			x55_sms_tick(now, until);
+		}
+		if (dms_target == 0 && dms_mode == 0 && cellular_registered && x55_rpc.client != NULL) {
 			/* dekefake/hackios-op8pro 0ffc98e: read-only VOICE Get All Call Info.
 			 * Retain no call details. The Munch satellite audio transport is separate.
 			 */
@@ -6209,13 +10150,38 @@ channels:
 		}
 		if (voice == 1 && dms_target == 0 && dms_mode == 0 && x55_rpc.client != NULL) {
 			bool satellite = voice_audio == 1 && sat_poll();
-			if (satellite && !voice_audio_attempted) {
-				voice_audio_attempted = true;
+			if (satellite && now >= voice_audio_again && !__atomic_load_n(&voice_dsp.running, __ATOMIC_ACQUIRE)) {
+				voice_audio_again = now + 5 * NSEC_PER_SEC;
 				x55_say("munch-x55: voice worker start status %d\n", voice_start_dsp() ? 0 : ENXIO);
 			}
-			voice_started = true;
-			x55_voice_tick(now, until, cellular_registered &&
-			    (voice_audio != 1 || (satellite && __atomic_load_n(&voice_dsp.ready, __ATOMIC_ACQUIRE))));
+			if (x55_voice_service_lost) {
+				x55_voice_service_lost = false;
+				x55_voice_reset();
+				__atomic_store_n(&voice_dsp.wanted, false, __ATOMIC_RELEASE);
+			}
+			if (x55_imsa_service_lost) {
+				x55_imsa_service_lost = false;
+				voice_ims_bound = false;
+				voice_ims_again = 0;
+			}
+			uint8_t subscription = x55_sim_status.selected;
+			uint8_t packet_subscription = x55_packet_subscription();
+			if (packet_subscription != 0 && now >= data_again && !x55_data_formatted) {
+				(void)x55_data_format(until);
+				data_again = x55_op_nanoseconds(NULL) + 5 * NSEC_PER_SEC;
+			}
+			x55_ims_tick(packet_subscription, now, until);
+			if (subscription != 0 && voice_subscription != subscription &&
+			    !voice_audio_wanted && now >= voice_bind_again) {
+				(void)x55_voice_bind(subscription, until);
+				voice_bind_again = now + 5 * NSEC_PER_SEC;
+			}
+			if (voice_subscription != 0) {
+				voice_started = true;
+				x55_voice_ims(now, until);
+				x55_voice_tick(now, until, cellular_registered && voice_subscription == subscription &&
+				    (voice_audio != 1 || (satellite && __atomic_load_n(&voice_dsp.ready, __ATOMIC_ACQUIRE))));
+			}
 			__atomic_store_n(&voice_dsp.mute, voice_audio_muted, __ATOMIC_RELEASE);
 			__atomic_store_n(&voice_dsp.wanted, satellite && voice_audio_wanted, __ATOMIC_RELEASE);
 		} else if (voice_started) {
@@ -6224,14 +10190,28 @@ channels:
 			__atomic_store_n(&voice_dsp.wanted, false, __ATOMIC_RELEASE);
 		}
 		if (x55_tx.up) {
+			x55_data_ack();
 			x55_data_drain();
 			if (x55_tx.family == 6 && now >= next_ra) {
 				hakios_cell_announce6();
 				next_ra = now + 20 * NSEC_PER_SEC;
 			}
 		}
+		if (irq_on && now >= irq_report_at) {
+			uint32_t interrupts = hakios_munch_modem_irq_count() - irq_first;
+
+			x55_say("munch-x55: mission: mdm_irq: %u waits, %u interrupt wakes, %u interrupts total, %llu MHI events, %u dropped\n",
+			    irq_waits, irq_woken, interrupts, x55_mhi.serviced, __atomic_load_n(&sahara_in.dropped, __ATOMIC_RELAXED));
+			if (interrupts == 0) {
+				x55_say("munch-x55: mission: mdm_irq: no interrupt by the end of the first idle minute; keeping polling\n");
+				hakios_munch_modem_irq_stop();
+				irq_on = false;
+			}
+			irq_waits = irq_woken = 0;
+			irq_report_at = now + 60 * NSEC_PER_SEC;
+		}
 		if (idle_ms == 0 || x55_tx.up) {
-			delay_for_interval(2, NSEC_PER_MSEC);
+			x55_poll_pause(2);
 			continue;
 		}
 		bool busy = x55_mhi.serviced != serviced || sahara_in.head != received;
@@ -6252,8 +10232,75 @@ channels:
 			    idle_ms, naps, looks, serviced);
 			report_at = now + 60 * NSEC_PER_SEC;
 		}
-		delay_for_interval(pause_ms, NSEC_PER_MSEC);
+		/* Voice and SMS have locally queued work that does not generate modem interrupts. */
+		if (irq_on && now >= idle_after && !(dms_target == 0 && (voice == 1 || sms == 1))) {
+			budget = 4;
+			/* Cap continuous immediate repolls, including IRQs that wake before blocking. */
+			now = x55_op_nanoseconds(NULL);
+			if (repoll_until == 0) {
+				repoll_until = now + 8 * NSEC_PER_MSEC;
+			} else if (now >= repoll_until) {
+				x55_poll_pause(1);
+				repoll_until = x55_op_nanoseconds(NULL) + 8 * NSEC_PER_MSEC;
+				continue;
+			}
+			/* A partially drained coalesced completion may need a repoll
+			 * even though its event counter has yet to advance. */
+			if (saturated || sahara_in.head - received >= SAHARA_QUEUE) {
+				continue;
+			}
+			now = x55_op_nanoseconds(NULL);
+			uint64_t wake_at = MIN(now + NSEC_PER_SEC, MIN(until, MIN(report_at, irq_report_at)));
+
+			/* Bound the wait by work that needs servicing even if the modem goes quiet. */
+			if (x55_sim_profile || (nas_open && x55_nas.connected)) {
+				wake_at = MIN(wake_at, next_poll);
+			}
+			if (dms_waiting != 0) {
+				wake_at = MIN(wake_at, dms_deadline);
+			} else if (dms_port_number != 0 && !dms_set_due) {
+				if (dms_again > now && (dms_mode < 0 || (dms_target >= 0 && dms_mode != dms_target))) {
+					wake_at = MIN(wake_at, dms_again);
+				}
+				if (dms_identity_requested && !dms_imei_ready && dms_identity_attempts < 5 &&
+				    dms_identity_again > now) {
+					wake_at = MIN(wake_at, dms_identity_again);
+				}
+			}
+			if (loc.port != 0) {
+				if (loc.pending != 0) {
+					wake_at = MIN(wake_at, loc.deadline);
+				} else if (loc.restart) {
+					wake_at = MIN(wake_at, loc.next);
+				}
+			}
+			if (x55_data_enabled != 0 && data_again > now) {
+				wake_at = MIN(wake_at, data_again);
+			}
+			if (wake_at > now) {
+				uint32_t wait_ms = (uint32_t)((wake_at - now + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
+
+				irq_waits++;
+				irq_woken += hakios_munch_modem_irq_wait(irqs_before, wait_ms);
+				if (x55_op_nanoseconds(NULL) - now >= NSEC_PER_MSEC) {
+					repoll_until = 0;
+				}
+			}
+			continue;
+		}
+		repoll_until = 0;
+		x55_poll_pause(pause_ms);
 	}
+	hakios_munch_modem_watch_stage("mission teardown");
+	if (irq_on) {
+		hakios_munch_modem_irq_stop();
+	}
+	hakios_munch_modem_progress("mission teardown, link lost %u", link_lost);
+	if (cc_attempted) {
+		__atomic_store_n(&x55_commcenter_online, 0, __ATOMIC_RELEASE);
+		munch_commcenter_stop();
+	}
+	x55_tearing_down = true;
 	link_lost = link_lost || x55_mission_failed();
 	if (voice == 1) {
 		if (voice_started && !link_lost) {
@@ -6274,8 +10321,13 @@ channels:
 		if (voice_audio == 1) {
 			sat_reset();
 		}
+		x55_ims_stop(!link_lost, x55_op_nanoseconds(NULL) + 2 * NSEC_PER_SEC);
+		x55_qrtr_close(x55_ims.dcm);
+		bzero(&x55_ims, sizeof(x55_ims));
 	}
 	(void)x55_data_stop(!link_lost, x55_op_nanoseconds(NULL) + NSEC_PER_SEC);
+	x55_data_state(MUNCH_DATA_UNAVAILABLE);
+	__atomic_store_n(&x55_data_requested, 0, __ATOMIC_RELEASE);
 	if (link_lost || x55_mission_failed()) {
 		link_lost = true;
 		x55_up = false;
@@ -6285,7 +10337,11 @@ channels:
 		x55_sms.enabled = false;
 		x55_sms.consumer_until = 0;
 		lck_mtx_unlock(&x55_sms_lock);
-		x55_sms_reset();
+		x55_sms_finish(!link_lost, x55_op_nanoseconds(NULL) + 3 * NSEC_PER_SEC);
+	}
+	if (!link_lost && x55_data_enabled && x55_rpc.client != NULL && dms_node != 0) {
+		const uint32_t del[] = { 6, QRTR_US, x55_rpc.client->number, 0, 0 };
+		(void)qrtr_out_packet(6, x55_rpc.client->number, dms_node, QRTR_CONTROL, del, sizeof(del));
 	}
 	x55_qrtr_close(x55_rpc.client);
 	x55_rpc.client = NULL;
@@ -6312,13 +10368,26 @@ channels:
 	}
 	x55_sfr_say();
 	x55_say("munch-x55: mission: over: tftp %u requests, %u served, %u refused\n", tftp_requests, tftp_served, tftp_refused);
-	x55_say("munch-x55: mission: over: %u datagrams in, %u out, %u services; NAS %s, %u answers; registered %d, %d bars, %d dBm\n",
-	    qrtr_in, qrtr_out, qrtr_server_count, x55_nas.connected ? "connected" : "NOT FOUND", x55_nas.answers, cellular_registered,
-	    cellular_bars, cellular_dbm);
-	if (nas_open) {
-		hakios_nas_client_close(&x55_nas);
+	if (x55_sim_profile) {
+		x55_say("munch-x55: SIM profile ended: %u datagrams in, %u out; selected line %u, registered %d, %d bars\n",
+		    qrtr_in, qrtr_out, x55_sim_status.selected, cellular_registered, cellular_bars);
+		x55_sim_publish(false);
+		x55_qrtr_close(x55_uim.endpoint.client);
+		for (unsigned i = 0; i < X55_SIM_LINES; i++) {
+			x55_qrtr_close(x55_sim_nas[i].endpoint.client);
+			x55_qrtr_close(x55_sim_dsd[i].endpoint.client);
+		}
+		bzero(&x55_uim, sizeof(x55_uim));
+		bzero(x55_sim_nas, sizeof(x55_sim_nas));
+		bzero(x55_sim_dsd, sizeof(x55_sim_dsd));
+	} else {
+		x55_say("munch-x55: mission: over: %u datagrams in, %u out, %u services; NAS %s, %u answers; registered %d, %d bars, %d dBm\n",
+		    qrtr_in, qrtr_out, qrtr_server_count, x55_nas.connected ? "connected" : "NOT FOUND", x55_nas.answers, cellular_registered,
+		    cellular_bars, cellular_dbm);
+		if (nas_open) hakios_nas_client_close(&x55_nas);
 	}
 	x55_qrtr_close(dms_port);
+	if (x55_sim_profile) dms_leave();
 	x55_qrtr_close(tftp_port);
 	tftp_port = NULL;
 	tftp_port_number = 0;
@@ -6327,19 +10396,28 @@ channels:
 			tftp_transfer_end(&tftp_transfers[i]);
 		}
 	}
-	for (unsigned i = 0; i < sizeof(tftp_files) / sizeof(tftp_files[0]); i++) {
-		if (tftp_files[i].data != NULL) {
-			kfree_data(tftp_files[i].data, tftp_files[i].size != 0 ? tftp_files[i].size : 1);
-		}
-	}
 	cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
 	cellular_operator[0] = 0;
+	__atomic_store_n(&x55_cellular_running, false, __ATOMIC_RELEASE);
+	return !link_lost;
 }
 #else
-static void
-x55_mission(vm_offset_t (*cycle)(void))
+
+void
+munch_commcenter_hold_tx(__unused bool hold)
 {
-	(void)cycle;
+}
+
+int
+munch_commcenter_report_throughput(__unused const struct munch_pdp_throughput *rates)
+{
+	return ENODEV;
+}
+
+static bool
+x55_mission(void)
+{
 	x55_say("munch-x55: mission: hakios.mpss.c is built: its cellular sysctls are in the way\n");
+	return false;
 }
 #endif

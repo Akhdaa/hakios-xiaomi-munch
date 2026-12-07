@@ -1,5 +1,11 @@
 #!/bin/bash
+# Munch cellular integration follows JopangJovan/hackios-xnu-kernel-umi (MIT).
+# X55 RTP media staging follows printlndarling/hakios-thyme f5561db.
 # Build the user-space side of the bring-up.
+# RAM keybag setup follows JopangJovan/hackios-xnu-kernel-umi 0afc2bf.
+# USB volume mounting follows xiongnemo/hakios-alioth 63f25b7.
+# X55 RAM-image EFS staging follows JopangJovan/hackios-xnu-kernel-umi (MIT).
+# Wi-Fi file inclusion follows xiongnemo/hakios-alioth 3870751.
 #
 #   hello            one raw-syscall program; as a RAM disk on its own it boots through mockfs
 #   root.apfs        the small image: our init and test programs, etc/rc, and the launchd jobs
@@ -10,10 +16,15 @@
 #                                   after init's checks; rc.darwin runs a few Darwin programs and halts
 #                      GNSS=1        stage the X55 GNSS feeder, Location Services helper and locationd job
 #                      WIFI_AUTOJOIN=1 build the opt-in saved-network association helper
+#                      INCLUDE_WIFI_NETWORK=0 leave the saved Wi-Fi network out of this RAM image
 #                      WEATHER=1    build the opt-in local WeatherDaemon adapter
-#                      MUNCH_VOICE=1 stage the CallKit telephony provider (requires TELEPHONY=1)
-#                      MUNCH_SMS=1   stage the imagent SMS bridge (requires TELEPHONY=1)
+#                      MUNCH_DATA=1 include the Munch mobile data clients
+#                      MUNCH_VOICE=1 stage the CallKit provider and Phone hook (requires MUNCH_SMS=1)
+#                      MUNCH_VOICE_CAL_DIR=DIR stage private Munch speaker/mic calibration tables
+#                      MUNCH_SMS=1   stage the imagent SMS bridge (requires a telephony profile)
 #                      MUNCH_TEL_OLD=1 register the legacy service for tel_old=1 on RAM boots
+#                      MUNCH_PASSCODE=1 stage stock keybagd for munch_passcode=1 RAM boots
+#                      MUNCH_COMMCENTER=1 stage the stock 20F66 CommCenter for the Munch RAM SIM profile
 #                      TELEPHONY=1   build the X55 CoreTelephony replacement and stage its launch job
 #                      JOBS="..."   labels of the stock Darwin launchd jobs to load (default: DARWIN_JOBS)
 #                      REST=1       ... and the rest of them, started only when asked for (see mkjobs.py)
@@ -125,8 +136,8 @@ DARWIN_JOBS=${JOBS-"
 	com.apple.SpringBoard
 "}
 # Darwin's own Wi-Fi daemon, for Settings to have a Wi-Fi to show: the kernel answers it in
-# drivers/wifi/hakios.apple80211.c. With the radio (wifi=1) Settings then shows Wi-Fi on, the network joined and the
-# networks the radio hears. NOT FINISHED: a network cannot be joined from Settings yet.
+# drivers/wifi/hakios.apple80211.c. With the radio (wifi=1) and wifi_settings=1, Settings scans and can
+# join or switch networks through the station queue.
 # It is in by default now, because it costs nothing where there is no radio at all: in QEMU it comes up, talks
 # to itself about country codes and sits there -- 114 processes started against 119 without it, no crash, never
 # restarted -- and it answers what the rest of the system keeps asking for anyway. com.apple.wifi.manager, which
@@ -189,13 +200,32 @@ if [ "$USB_IPHONE" = 1 ]; then
 fi
 
 if [ -z "$PREBUILT" ] && ! command -v ld64 >/dev/null; then PREBUILT=1; fi
+if [ "${MUNCH_PASSCODE:-0}" = 1 ]; then
+	if ! is_munch || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
+	    [ ! -x "$DARWIN/rootfs/usr/libexec/keybagd" ] ||
+	    [ ! -x "$DARWIN/rootfs/usr/libexec/profiled" ] ||
+	    [ ! -x "$DARWIN/rootfs/usr/libexec/securityd" ]; then
+		echo "build.sh: MUNCH_PASSCODE=1 needs a Munch RAM SDK build with stock 20F66 keybagd, profiled and securityd" >&2
+		exit 1
+	fi
+	if ! awk '$1 == "/redwood/lib/libhakios.sb.dylib" {
+		for (i = 2; i <= NF; i++) if ($i == "SpringBoard") found = 1
+	} END { exit !found }' <<< "$INJECT"; then
+		echo "build.sh: MUNCH_PASSCODE=1 needs the standard SpringBoard injection mapping" >&2
+		exit 1
+	fi
+fi
 if [ -z "${METAL+x}" ] && [ -z "$PREBUILT" ] && [ "$GL" = 1 ] && [ "$REST" = 1 ] &&
 	grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; then
 	METAL=1
 fi
+MRUI_EXEC=
+if is_munch && [ -z "$FLASHBOOT" ]; then
+	MRUI_EXEC=" MediaRemoteUI"
+fi
 if [ "${METAL:-0}" = 1 ] && [ -z "$INJECT_SET" ]; then
 	INJECT="$INJECT
-/redwood/lib/libhakios.alioth-app.dylib *.app"
+/redwood/lib/libhakios.alioth-app.dylib *.app$MRUI_EXEC"
 fi
 if [ "$GL" = 1 ] && [ -z "$INJECT_SET" ]; then
 	INJECT="$INJECT
@@ -221,7 +251,12 @@ fi
 
 if [ -z "$INJECT_SET" ] && is_munch; then
 	INJECT="$INJECT
-/redwood/lib/libhakios.ui.dylib *.app *.appex"
+/redwood/lib/libhakios.ui.dylib *.app *.appex$MRUI_EXEC"
+	if [ -n "$MRUI_EXEC" ]; then
+		# MediaRemoteUI compatibility from xiongnemo/hakios-alioth 62a484f and abaad16, MIT.
+		INJECT="$INJECT
+/redwood/lib/libhakios.np.dylib SpringBoard"
+	fi
 fi
 
 if [ "${WEATHER:-0}" = 1 ] && [ -z "$INJECT_SET" ]; then
@@ -229,16 +264,72 @@ if [ "${WEATHER:-0}" = 1 ] && [ -z "$INJECT_SET" ]; then
 /redwood/lib/libhakios.weather.dylib Weather WeatherWidget"
 fi
 
+# Native daemon and injection layout from JopangJovan/hackios-xnu-kernel-umi (MIT).
+if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
+	commcenter=System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter
+	commcenter_job=System/Library/LaunchDaemons/com.apple.CommCenter.plist
+	commcenter_helpers=(MobileHelper RootHelper)
+	if ! is_munch || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
+	    [ "${TELEPHONY:-0}" = 1 ] || [ "${MUNCH_TEL_OLD:-0}" = 1 ] ||
+	    [ ! -x "$DARWIN/rootfs/$commcenter" ] || [ ! -f "$DARWIN/rootfs/$commcenter_job" ]; then
+		echo "build.sh: MUNCH_COMMCENTER=1 requires a Munch RAM SDK build with the stock 20F66 daemon and job, and TELEPHONY=0" >&2
+		exit 1
+	fi
+	for helper in "${commcenter_helpers[@]}"; do
+		if [ ! -x "$DARWIN/rootfs/$commcenter$helper" ] ||
+		    [ ! -f "$DARWIN/rootfs/${commcenter_job%.plist}$helper.plist" ]; then
+			echo "build.sh: MUNCH_COMMCENTER=1 requires the stock CommCenter$helper executable and job" >&2
+			exit 1
+		fi
+	done
+	python3 - "$DARWIN/rootfs/System/Library/CoreServices/SystemVersion.plist" <<'PYTHON'
+import plistlib
+import sys
+from pathlib import Path
+
+version = Path(sys.argv[1])
+if not version.is_file() or plistlib.loads(version.read_bytes()).get("ProductBuildVersion") != "20F66":
+    raise SystemExit("build.sh: MUNCH_COMMCENTER=1 requires an iOS 16.5 (20F66) system extraction")
+PYTHON
+	SYSTEM=1
+	INJECT="$INJECT
+/redwood/lib/libhakios.munch-commcenter.dylib CommCenter"
+fi
+
+# The Settings and Control Center clients use the UMI data-control design (MIT).
+if [ "${MUNCH_DATA:-0}" = 1 ]; then
+	if { [ "${TELEPHONY:-0}" != 1 ] && [ "${MUNCH_COMMCENTER:-0}" != 1 ]; } ||
+	    [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] || ! is_munch; then
+		echo "build.sh: MUNCH_DATA=1 requires HAKIOS_DEVICE=munch, a telephony profile and a RAM SDK build" >&2
+		exit 1
+	fi
+fi
+
+MUNCH_CELL_CONTROLS=0
+if { [ "${TELEPHONY:-0}" = 1 ] || [ "${MUNCH_COMMCENTER:-0}" = 1 ]; } &&
+    [ -z "$FLASHBOOT" ] && [ -z "$PREBUILT" ] && is_munch; then
+	MUNCH_CELL_CONTROLS=1
+	if [ -z "$INJECT_SET" ] || [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
+		INJECT="$INJECT
+/redwood/lib/libhakios.munch-cell.dylib SpringBoard Preferences"
+	fi
+fi
+
 if [ "${MUNCH_SMS:-0}" = 1 ]; then
-	if [ "${TELEPHONY:-0}" != 1 ] || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
+	sms_job=com.apple.imagent
+	if [ "${MUNCH_DATA:-0}" != 1 ] || { [ "${TELEPHONY:-0}" != 1 ] && [ "${MUNCH_COMMCENTER:-0}" != 1 ]; } || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
+	    [ ! -f "$DARWIN/rootfs/System/Library/LaunchDaemons/$sms_job.plist" ] ||
 	    [ ! -x "$DARWIN/rootfs/System/Library/PrivateFrameworks/IMCore.framework/imagent.app/imagent" ]; then
-		echo "build.sh: MUNCH_SMS=1 requires TELEPHONY=1, the SDK and imagent in the RAM system extraction" >&2
+		echo "build.sh: MUNCH_SMS=1 requires MUNCH_DATA=1, a telephony profile, the SDK and the stock imagent job and executable" >&2
 		exit 1
 	fi
 	if [[ " $DARWIN_JOBS " != *[[:space:]]com.apple.imagent[[:space:]]* ]]; then
 		DARWIN_JOBS="$DARWIN_JOBS com.apple.imagent"
 	fi
-	if [ -z "$INJECT_SET" ]; then
+	if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
+		INJECT="$INJECT
+/redwood/lib/libhakios.munch-sms.dylib imagent"
+	elif [ -z "$INJECT_SET" ]; then
 		INJECT="$INJECT
 /redwood/lib/libhakios.sms.dylib imagent"
 	fi
@@ -249,28 +340,93 @@ if [ "${MUNCH_TEL_OLD:-0}" = 1 ] &&
 	echo "build.sh: MUNCH_TEL_OLD=1 requires TELEPHONY=1 and a RAM build from source" >&2
 	exit 1
 fi
+STAGED_JOBS=()
 if [ "${MUNCH_VOICE:-0}" = 1 ]; then
-	if [ "${TELEPHONY:-0}" != 1 ] || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
-	    [ ! -f "$DARWIN/rootfs/System/Library/LaunchDaemons/com.apple.telephonyutilities.callservicesd.plist" ] ||
-	    [ ! -s "$DARWIN/rootfs.dmg" ]; then
-		echo "build.sh: MUNCH_VOICE=1 requires TELEPHONY=1, the SDK and callservicesd in the RAM system extraction" >&2
+	voice_job=com.apple.telephonyutilities.callservicesd
+	callservicesd=System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd
+	if [ "${MUNCH_SMS:-0}" != 1 ] ||
+	    { [ "${TELEPHONY:-0}" != 1 ] && [ "${MUNCH_COMMCENTER:-0}" != 1 ]; } || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
+	    [ ! -f "$DARWIN/rootfs/System/Library/LaunchDaemons/$voice_job.plist" ] ||
+	    { [ ! -x "$DARWIN/rootfs/$callservicesd" ] && [ ! -s "$DARWIN/rootfs.dmg" ]; } ||
+	    [ ! -s "$DARWIN/system.manifest" ] || [ ! -s "$CACHE/dyld_shared_cache_arm64" ]; then
+		echo "build.sh: MUNCH_VOICE=1 requires MUNCH_SMS=1, a telephony SDK profile and the stock callservicesd job, system image inputs and binary or rootfs.dmg" >&2
 		exit 1
+	fi
+	# Stage the original signed binary at its stock path. The thinned
+	# extraction may omit it because of its framework executable size limit.
+	if [ ! -x "$DARWIN/rootfs/$callservicesd" ]; then
+		mkdir -p "obj/munch-voice/${callservicesd%/*}"
+		if ! 7z x -so "$DARWIN/rootfs.dmg" "$callservicesd" > "obj/munch-voice/$callservicesd" ||
+		    [ ! -s "obj/munch-voice/$callservicesd" ]; then
+			rm -f "obj/munch-voice/$callservicesd"
+			echo "build.sh: could not extract $callservicesd from $DARWIN/rootfs.dmg" >&2
+			exit 1
+		fi
+		chmod 0755 "obj/munch-voice/$callservicesd"
+		STAGED_JOBS=(--staged-root obj/munch-voice)
 	fi
 	if [[ " $DARWIN_JOBS " != *[[:space:]]com.apple.telephonyutilities.callservicesd[[:space:]]* ]]; then
 		DARWIN_JOBS="$DARWIN_JOBS com.apple.telephonyutilities.callservicesd"
+	fi
+	if [ -z "$INJECT_SET" ] || [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
+		INJECT="$INJECT
+/redwood/lib/libhakios.munch-phone.dylib MobilePhone"
 	fi
 fi
 
 # --- the small image ------------------------------------------------------------------------------
 rm -rf root
 mkdir -p root/sbin root/bin root/etc root/share root/LaunchDaemons
+if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
+	mkdir -p root/lib
+	$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -dynamiclib -fobjc-arc \
+	    -I../xnu/files/bsd -framework CoreFoundation -framework Foundation -framework CoreTelephony -framework IOKit \
+	    -install_name /redwood/lib/libhakios.munch-commcenter.dylib \
+	    src/munch_commcenter_boot.c src/munch_commcenter_state.m src/munch_commcenter_dsds.c -lMobileGestalt \
+	    -o root/lib/libhakios.munch-commcenter.dylib
+	printf '1\n' > root/etc/munch-commcenter
+fi
+if [ "$MUNCH_CELL_CONTROLS" = 1 ]; then
+	mkdir -p root/lib
+	$DYN -dynamiclib -fobjc-arc -framework UIKit -framework Foundation \
+	    -install_name /redwood/lib/libhakios.munch-cell.dylib -o root/lib/libhakios.munch-cell.dylib src/munch_cell_settings.m
+fi
+if [ "${MUNCH_VOICE:-0}" = 1 ]; then
+	mkdir -p root/lib
+	$DYN -dynamiclib -fobjc-arc -framework UIKit -framework Foundation \
+	    -install_name /redwood/lib/libhakios.munch-phone.dylib -o root/lib/libhakios.munch-phone.dylib src/munch_voice_phone.m
+	if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
+		$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -fobjc-arc -framework Foundation -framework CallKit -framework Security \
+		    -Wl,-sectcreate,__TEXT,__info_plist,src/hk_telephony.voice-info.plist -o root/bin/munch_voice src/munch_voice.m
+		"${LDID:-ldid}" -Icom.apple.coretelephony -Ssrc/munch_voice.entitlements root/bin/munch_voice
+		amr=obj/amr-arm64
+		if [ -f "$amr/lib/libopencore-amrnb.a" ] && [ -f "$amr/lib/libopencore-amrwb.a" ] &&
+		    [ -f "$amr/lib/libvo-amrwbenc.a" ]; then
+			$DYN -Os -Wl,-dead_strip -Wl,-x -I"$amr/include" -o root/bin/volte_rtp src/volte_rtp.c \
+			    "$amr/lib/libopencore-amrnb.a" "$amr/lib/libopencore-amrwb.a" "$amr/lib/libvo-amrwbenc.a" -lc++ -lpthread
+		fi
+	fi
+	if [ -n "${MUNCH_VOICE_CAL_DIR:-}" ]; then
+		mkdir -p root/fw
+		for table in cvs-static cvp-device cvp-static cvp-dynamic columns-7 columns-8 columns-9; do
+			test -s "$MUNCH_VOICE_CAL_DIR/$table.bin" || { echo "build.sh: missing Munch voice table $table" >&2; exit 1; }
+			install -m 0600 "$MUNCH_VOICE_CAL_DIR/$table.bin" "root/fw/munch-voice-$table.bin"
+		done
+	fi
+fi
 if [ "${MUNCH_SMS:-0}" = 1 ]; then
 	mkdir -p root/lib
-	$DYN -dynamiclib -fobjc-arc -framework Foundation -framework CoreTelephony \
-	    -install_name /redwood/lib/libhakios.sms.dylib -o root/lib/libhakios.sms.dylib src/inject_sms.m
+	if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
+		$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -I../xnu/files/bsd \
+		    -framework Foundation -framework CoreTelephony \
+		    -install_name /redwood/lib/libhakios.munch-sms.dylib -o root/lib/libhakios.munch-sms.dylib src/munch_commcenter_sms.m
+	else
+		$DYN -dynamiclib -fobjc-arc -framework Foundation -framework CoreTelephony \
+		    -install_name /redwood/lib/libhakios.sms.dylib -o root/lib/libhakios.sms.dylib src/inject_sms.m
+	fi
 fi
 if [ "$USB_IPHONE" = 1 ]; then
-	$DYN -o obj/usbmux src/usbmux.c
+	$DYN -iwithsysroot /usr/include/libxml2 -lxml2 -o obj/usbmux src/usbmux.c src/usb_plist.c
 	$DYN -o obj/usbsh src/usbsh.c
 	$DYN -dynamiclib -framework CoreFoundation -lMobileGestalt -install_name /redwood/lib/libhakios.usbid.dylib \
 	    -o obj/libhakios.usbid.dylib src/usb_lockdown_id.c
@@ -279,6 +435,18 @@ if [ "$USB_IPHONE" = 1 ]; then
 	cp obj/libhakios.usbid.dylib root/lib/
 	install -m 0644 com.hakios.usbmux.plist com.hakios.usbsh.plist root/LaunchDaemons/
 	python3 mkusb-udid.py ../fw-usb/udid root/fw/usb-udid
+fi
+if [ "${MUNCH_PASSCODE:-0}" = 1 ]; then
+	mkdir -p root/lib
+	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -framework IOKit -o root/bin/munch_keybag_boot src/munch_keybag_boot.c
+	$DYN -miphoneos-version-min=16.5 -Wall -Wextra -Werror -fblocks -dynamiclib -framework CoreFoundation -lobjc \
+	    -install_name /redwood/lib/libhakios.munch-passcode.dylib \
+	    -o root/lib/libhakios.munch-passcode.dylib src/munch_passcode_relock.c
+fi
+if is_munch && [ -z "$FLASHBOOT" ] && [ -z "$PREBUILT" ] && [ -d "$DARWIN/rootfs/usr/lib" ]; then
+	$DYN -o obj/usbmount src/usbmount.c
+	cp obj/usbmount root/bin/
+	install -m 0644 com.hakios.usbmount.plist root/LaunchDaemons/
 fi
 cp obj/init root/sbin/init
 cp obj/child root/bin/child
@@ -389,9 +557,14 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.alioth-app.dylib -lobjc \
 				-o obj/libhakios.alioth-app.dylib src/inject_alioth_metal.c
 		fi
-		if grep -qx 'CONFIG_DEVICE="munch"' ../.config 2>/dev/null; then
+		if is_munch; then
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.ui.dylib -framework CoreFoundation \
 				-framework IOSurface -lobjc -o obj/libhakios.ui.dylib src/inject_ui.c
+			if [ -z "$FLASHBOOT" ]; then
+				$DYN -dynamiclib -fobjc-arc -framework Foundation -framework UIKit -framework QuartzCore \
+					-framework CoreGraphics -install_name /redwood/lib/libhakios.np.dylib \
+					-o obj/libhakios.np.dylib src/inject_np.m
+			fi
 		fi
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
@@ -530,11 +703,12 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			exit 1
 		fi
 		if [ "${MUNCH_VOICE:-0}" = 1 ]; then
-			$DYN -DHAKIOS_MUNCH_VOICE=1 -fobjc-arc -framework Foundation -framework CoreTelephony -framework CallKit \
+			$DYN -DHAKIOS_MUNCH_VOICE=1 -fobjc-arc -framework Foundation -framework CoreTelephony -framework CallKit -framework Security \
 			    -Wl,-sectcreate,__TEXT,__info_plist,src/hk_telephony.voice-info.plist -o obj/hk_telephony src/hk_telephony.m
 			"${LDID:-ldid}" -Icom.apple.coretelephony -Ssrc/hk_telephony.voice-entitlements obj/hk_telephony
 		else
-			$DYN -fobjc-arc -framework Foundation -framework CoreTelephony -o obj/hk_telephony src/hk_telephony.m
+			$DYN -fobjc-arc -framework Foundation -framework CoreTelephony -framework Security \
+			    -o obj/hk_telephony src/hk_telephony.m
 			"${LDID:-ldid}" -Ssrc/hk_telephony.entitlements obj/hk_telephony
 		fi
 		install -m 0755 obj/hk_telephony root/bin/
@@ -627,6 +801,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	fi
 	if is_munch && [ -f obj/libhakios.ui.dylib ]; then
 		cp obj/libhakios.ui.dylib root/lib/
+		if [ -z "$FLASHBOOT" ] && [ -f obj/libhakios.np.dylib ]; then
+			cp obj/libhakios.np.dylib root/lib/
+		fi
 	fi
 	if [ -f obj/HakiosMetal ]; then
 		mkdir -p root/lib/HakiosMetal.bundle
@@ -704,6 +881,13 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		case $f in mobile/*) owner=501 ;; *) owner=0 ;; esac
 		printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
 	done >> root/etc/var.skel
+	# Preference seeds from xiongnemo/hakios-alioth for Munch's volatile data volume.
+	if is_munch && [ -z "$FLASHBOOT" ]; then
+		cp -r var.munch-ram root/var.munch-ram
+		(cd root/var.munch-ram && find . -type f | sed 's|^\./||' | sort) | while read -r f; do
+			printf 'r\t644\t501\t501\t/private/var/%s\t/var.munch-ram/%s\n' "$f" "$f"
+		done >> root/etc/var.skel
+	fi
 	# mobile's own temporary directory, $HOME/tmp, which Darwin's template does not have: an application of
 	# mobile's without a data container of its own keeps its temporary files there -- Sileo, registered from
 	# the prefix with the root on the flash, downloads every package and index there, and without it each
@@ -755,7 +939,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	fi
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $DARWIN/rootfs.slt ] && VOLUME="--root-volume $DARWIN/rootfs.slt"
-	[ -n "$DARWIN_JOBS" ] && USB_IPHONE="$USB_IPHONE" OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
+	[ -n "$DARWIN_JOBS" ] && USB_IPHONE="$USB_IPHONE" OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME "${STAGED_JOBS[@]}" $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
 	if [ "${GNSS:-0}" = 1 ]; then
 		install -m 0644 com.hakios.gnss.plist com.hakios.location.plist root/LaunchDaemons/
 		mkdir -p root/LocationBundles/HakiosGNSS.bundle
@@ -779,24 +963,28 @@ PYTHON
 		fi
 	fi
 	if [ "${MUNCH_SMS:-0}" = 1 ] || [ "${MUNCH_VOICE:-0}" = 1 ]; then
-		python3 - "${MUNCH_SMS:-0}" "${MUNCH_VOICE:-0}" <<'PYTHON'
+		python3 - "${MUNCH_SMS:-0}" "${MUNCH_VOICE:-0}" "${MUNCH_COMMCENTER:-0}" <<'PYTHON'
 import plistlib
 import sys
 from pathlib import Path
 
-sms, voice = sys.argv[1:]
+sms, voice, native = sys.argv[1:]
 labels = []
 if sms == "1":
     labels.append("com.apple.imagent")
 if voice == "1":
-    labels.extend(("com.hakios.telephony", "com.apple.telephonyutilities.callservicesd"))
+    labels.append("com.apple.telephonyutilities.callservicesd")
+    if native != "1":
+        labels.append("com.hakios.telephony")
 for label in labels:
     path = Path("root/LaunchDaemons") / f"{label}.plist"
     job = plistlib.loads(path.read_bytes())
-    job.pop("StandardErrorPath", None)
+    job["StandardOutPath"] = "/dev/null"
+    job["StandardErrorPath"] = "/dev/null"
     job.get("EnvironmentVariables", {}).pop("OS_ACTIVITY_DT_MODE", None)
     if label == "com.hakios.telephony":
         job["RunAtLoad"] = True
+        job["MachServices"]["com.hakios.munch.voice"] = True
     path.write_bytes(plistlib.dumps(job))
 PYTHON
 	fi
@@ -816,11 +1004,6 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
 	for f in bd_m20gl.elf regdb_xiaomi.bin; do
 		[ -f ../fw-wifi/qca6750/$f ] && install -m 0644 ../fw-wifi/qca6750/$f root/fw/
 	done
-	# the network the radio is to join: its name on the first line, its passphrase on the second. Yours, and
-	# so not in the repository; it goes where the firmware goes and the kernel reads it there (wifi_join=1)
-	rm -f root/fw/network
-	# SHARE=1: leave it out, for an image that is going to somebody else -- it is a passphrase
-	if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
 fi
 # ... or a QCA6390's on PCIe (the POCO F4's, devices/munch/drivers/wifi): /vendor/firmware_mnt/image/qca6390 and
 # /vendor/firmware/wlan of its Android in ../fw-wifi -- the firmware MHI starts (4.3 MB), then what ath11k sends it: M3's,
@@ -831,8 +1014,12 @@ if [ -f ../fw-wifi/amss20.bin ]; then
 	for f in m3.bin regdb.bin bdwlan.elf bd_l11rgl.elf; do
 		[ -f ../fw-wifi/$f ] && install -m 0644 ../fw-wifi/$f root/fw/
 	done
-	rm -f root/fw/network
-	if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
+fi
+# The boot-time network goes only into the private RAM image, next to either radio's firmware.
+rm -f root/fw/network
+if [ "${INCLUDE_WIFI_NETWORK:-1}" != 0 ] && [ -z "$SHARE" ] && [ -f ../fw-wifi/network ] &&
+   { [ -f ../fw-wifi/wpss.mdt ] || [ -f ../fw-wifi/amss20.bin ]; }; then
+	install -m 0600 ../fw-wifi/network root/fw/network
 fi
 # The POCO F4's QCA6390 Bluetooth firmware and generic board configuration.
 if [ -f ../fw-bluetooth/htbtfw20.tlv ] && [ -f ../fw-bluetooth/htnv20.bin ]; then
@@ -969,6 +1156,73 @@ done
 [ -d big ] && SYSTEM=1          # (the links point into it: it is made again with them)
 # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
 # as it is, which the kernel's drivers use where it lies in memory (drivers/storage/hakios.image.c)
+# The /redwood image is read-only. Process 1 binds this alternate job directory
+# only for the Munch SIM boot, preserving the baseline launchd namespace.
+if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
+	rm -f root/LaunchDaemons/{com.hakios.telephony,com.apple.CommCenter,com.apple.CommCenter-noncellular,com.apple.CellularPlanDaemon}.plist
+	linkcopy root/LaunchDaemons root/LaunchDaemons.munch-commcenter
+	# The bridge jobs belong to the native profile selected by init.
+	[ "${MUNCH_SMS:-0}" != 1 ] || rm -f "root/LaunchDaemons/$sms_job.plist"
+	[ "${MUNCH_VOICE:-0}" != 1 ] || rm -f "root/LaunchDaemons/$voice_job.plist"
+	install -m 0644 "$DARWIN/rootfs/$commcenter_job" root/LaunchDaemons.munch-commcenter/
+	for helper in "${commcenter_helpers[@]}"; do
+		install -m 0644 "$DARWIN/rootfs/${commcenter_job%.plist}$helper.plist" root/LaunchDaemons.munch-commcenter/
+	done
+	# launchd can start the job while the bridge waits. Keep Mach lookups
+	# from queuing against a daemon whose main has yet to run.
+	python3 - "root/LaunchDaemons.munch-commcenter/$(basename "$commcenter_job")" <<'PYTHON'
+import plistlib
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+job = plistlib.loads(path.read_bytes())
+for name, options in job["MachServices"].items():
+    if options is True:
+        options = {}
+        job["MachServices"][name] = options
+    if isinstance(options, dict):
+        options["HideUntilCheckIn"] = True
+path.write_bytes(plistlib.dumps(job))
+PYTHON
+	# The reference disables the stock Visual Voicemail job for SDX55 calls and SMS.
+	rm -f root/LaunchDaemons.munch-commcenter/com.apple.voicemail.vmd.plist
+	if [ "${MUNCH_VOICE:-0}" = 1 ]; then
+		install -m 0644 com.hakios.munch.voice.plist root/LaunchDaemons.munch-commcenter/
+		if [ -x root/bin/volte_rtp ]; then
+			install -m 0644 com.hakios.volte-rtp.plist root/LaunchDaemons.munch-commcenter/
+		fi
+	fi
+elif [ -f root/LaunchDaemons/com.hakios.telephony.plist ] && [ -z "$FLASHBOOT" ] && is_munch; then
+	linkcopy root/LaunchDaemons root/LaunchDaemons.munch
+	python3 - <<'PYTHON'
+import plistlib
+from pathlib import Path
+
+path = Path("root/LaunchDaemons.munch/com.hakios.telephony.plist")
+job = plistlib.loads(path.read_bytes())
+job["MachServices"].update({
+    "com.apple.commcenter.xpc": True,
+    "com.apple.commcenter.carrierspace.xpc": True,
+})
+# linkcopy may have hard-linked this file to the baseline job.
+path.unlink()
+path.write_bytes(plistlib.dumps(job))
+PYTHON
+fi
+# Keep the disabled boot's launchd namespace intact, including telephony profiles.
+if [ "${MUNCH_PASSCODE:-0}" = 1 ]; then
+	for jobs in root/LaunchDaemons root/LaunchDaemons.munch root/LaunchDaemons.munch-commcenter; do
+		[ -d "$jobs" ] || continue
+		passcode_jobs="$jobs.passcode"
+		linkcopy "$jobs" "$passcode_jobs"
+		for job in com.apple.mobile.keybagd com.apple.managedconfiguration.profiled com.apple.securityd; do
+			[ -f "$passcode_jobs/$job.plist" ] ||
+			    ./mkjobs.py "$DARWIN/rootfs" "$passcode_jobs" "$job"
+			test -s "$passcode_jobs/$job.plist"
+		done
+	done
+fi
 (set -o pipefail; python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1)
 [ -z "$CHECK" ] || ../tools/apfs/check-image.sh root.apfs redwood=root
 
@@ -1050,6 +1304,17 @@ if [ -n "$FLASHBOOT" ] && [ -f $CACHE/dyld_shared_cache_arm64 ]; then
 fi
 
 # --- the system image -----------------------------------------------------------------------------
+x55_efs_source=../fw-modem/efs-dump
+x55_efs_args=()
+mav17_source=
+if [ "${MUNCH_COMMCENTER:-0}" = 1 ] && is_munch && [ -z "$FLASHBOOT" ] && [ -d ../fw-baseband/Mav17 ]; then
+	mav17_source=../fw-baseband/Mav17
+fi
+# MUNCH_EFS=1: the phone's own X55 EFS (fw-modem/efs-dump, read only) goes into this PRIVATE image; never share it
+if [ "${MUNCH_EFS:-0}" = 1 ] && is_munch && [ -z "$FLASHBOOT" ] && [ -d ../fw-modem/sdx55m ] &&
+    { [ -e "$x55_efs_source" ] || [ -L "$x55_efs_source" ]; }; then
+	x55_efs_args=(--efs-source "$x55_efs_source")
+fi
 if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	{ [ ! -f system.apfs ] || [ obj/stage0 -nt system.apfs ] || [ $DARWIN/system.manifest -nt system.apfs ] ||
 	  { is_munch && [ build.sh -nt system.apfs ]; } ||
@@ -1057,7 +1322,15 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	  { [ -x root/bin/ipainstall ] && [ obj/IPAInstaller -nt system.apfs ]; } ||
 	  { [ -d ../fw-modem/sdx55m ] && { [ ../fw-modem/sdx55m -nt system.apfs ] ||
 	    [ ../devices/munch/sdx55m-sahara.txt -nt system.apfs ] || [ ../devices/munch/stage-x55.py -nt system.apfs ]; }; } ||
+	  { [ "${#x55_efs_args[@]}" -ne 0 ] && { [ ! -f obj/system-x55-efs ] ||
+	    [ "$x55_efs_source" -nt system.apfs ] || [ "$x55_efs_source/efs1.bin" -nt system.apfs ] ||
+	    [ "$x55_efs_source/efs2.bin" -nt system.apfs ] || [ "$x55_efs_source/efs3.bin" -nt system.apfs ]; }; } ||
+	  { [ "${#x55_efs_args[@]}" -eq 0 ] && [ -f obj/system-x55-efs ]; } ||
+	  [ -n "$mav17_source" ] || [ -e obj/system-mav17 ] ||
 	  [ -n "$SYSTEM" ] || [ "${MUNCH_VOICE:-0}" = 1 ]; }; then
+	(
+	trap 'rm -rf sysroot; if [ -n "$system_temp" ]; then rm -f "$system_temp"; fi' EXIT
+	system_temp=
 	# what sysimage/select-system.py has chosen since sysimage/rootfs was extracted is not in it, and would not be
 	# in the image either (so it was once with the audio plug-ins and the system's sounds: Darwin found no
 	# speaker and played nothing, though our device was there and the kernel's side worked)
@@ -1067,14 +1340,20 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	fi
 	rm -rf sysroot
 	linkcopy $DARWIN/rootfs sysroot                   # hard links or clones: no copies of the 0.5 GB
-	if [ "${MUNCH_VOICE:-0}" = 1 ]; then
-		# The system extraction's generic framework size limit skips this program.
-		callservicesd=System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd
+	if [ -n "$mav17_source" ]; then
+		# BBUpdater looks under both paths. The synthetic hash matches the loader's chosen node.
+		bb_hash=726564776F6F64$(printf '%082d' 0)
+		bb_path=usr/local/standalone/firmware/Baseband/Mav17
+		bb_preboot="sysroot/private/preboot/$bb_hash/$bb_path"
+		rm -rf "sysroot/$bb_path" "$bb_preboot"
+		mkdir -p "sysroot/$bb_path" "$bb_preboot"
+		cp -R "$mav17_source/." "sysroot/$bb_path/"
+		linkcopy "sysroot/$bb_path/." "$bb_preboot/"
+	fi
+	if [ "${#STAGED_JOBS[@]}" -ne 0 ]; then
 		mkdir -p "sysroot/${callservicesd%/*}"
 		rm -f "sysroot/$callservicesd"
-		7z x -so "$DARWIN/rootfs.dmg" "$callservicesd" > "sysroot/$callservicesd"
-		test -s "sysroot/$callservicesd"
-		chmod 0755 "sysroot/$callservicesd"
+		install -m 0755 "obj/munch-voice/$callservicesd" "sysroot/$callservicesd"
 	fi
 	# launchd must load our choice of jobs, not all 500 that Darwin has
 	rm -rf sysroot/System/Library/LaunchDaemons sysroot/System/Library/NanoLaunchDaemons \
@@ -1095,6 +1374,25 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# bundle says CADisableMinimumFrameDurationOnPhone, which no application of an iPhone X's system does; the panel
 	# here runs at 120 (IOMFBDisplayRefresh, MiniIOMobileFramebuffer.cpp). New files, not edits: sysroot's are links
 	python3 mkhighrate.py sysroot
+	if [ "${MUNCH_COMMCENTER:-0}" = 1 ] && [ "${MUNCH_VOICE:-0}" = 1 ]; then
+		# As on UMI, let Phone participate in the system CallKit lifecycle.
+		python3 - sysroot/Applications/MobilePhone.app/Info.plist <<'PYTHON'
+import plistlib
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+data = path.read_bytes()
+info = plistlib.loads(data)
+modes = info.setdefault("UIBackgroundModes", [])
+if "voip" not in modes:
+    modes.append("voip")
+    mode = path.stat().st_mode & 0o777
+    path.unlink()
+    path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY if data.startswith(b"bplist") else plistlib.FMT_XML))
+    path.chmod(mode)
+PYTHON
+	fi
 	# ... and applications from ../apps/*.app (git-ignored: other people's builds, e.g. xiongnemo/ios-system-check's
 	# SystemCheck.app for the sensors, GPU and motion): system applications, which LaunchServices finds by walking
 	# /Applications at every boot
@@ -1140,7 +1438,8 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# loader asks for over MHI, the ROM's own from ../fw-modem/sdx55m (devices/munch/pull-firmware.sh; never in the repository)
 	if [ -d ../fw-modem/sdx55m ]; then
 		# Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/build.sh), MIT.
-		python3 ../devices/munch/stage-x55.py ../devices/munch/sdx55m-sahara.txt ../fw-modem/sdx55m sysroot/fw/sdx55m
+		python3 ../devices/munch/stage-x55.py ../devices/munch/sdx55m-sahara.txt ../fw-modem/sdx55m \
+		    sysroot/fw/sdx55m "${x55_efs_args[@]}"
 		# ... and the firmware partition's image/ (its modem_pr/mcfg carrier configurations), which the X55 reads over TFTP
 		# (hakios.munch_x55.c; fw-modem/image, pulled read only from the phone's /vendor/firmware_mnt/image)
 		if [ -d ../fw-modem/image ] && [ -z "$MODEM" ]; then
@@ -1211,7 +1510,19 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	fi
 	# zlib where it saves room, as Apple keeps the root (a small file whole in its attribute): 5.4 GB of
 	# files in 2.5 GB, what fits into the phone's RAM beside Darwin
-	python3 ../tools/apfs/mkapfs.py -z -o system.apfs "System=sysroot,manifest=$system_manifest" | tail -1
+	set -o pipefail
+	if [ -f sysroot/fw/sdx55m/mdm1m9kefs1.bin ] || [ -n "$mav17_source" ]; then
+		# A private image is published atomically with mode 0600. A later flash build regenerates it.
+		system_temp=$(mktemp .system-x55.XXXXXX)
+		[ ! -f sysroot/fw/sdx55m/mdm1m9kefs1.bin ] || touch obj/system-x55-efs
+		[ -z "$mav17_source" ] || touch obj/system-mav17
+		python3 ../tools/apfs/mkapfs.py -z -o "$system_temp" "System=sysroot,manifest=$system_manifest" | tail -1
+		mv -f "$system_temp" system.apfs
+	else
+		python3 ../tools/apfs/mkapfs.py -z -o system.apfs "System=sysroot,manifest=$system_manifest" | tail -1
+	fi
+	[ -f sysroot/fw/sdx55m/mdm1m9kefs1.bin ] || rm -f obj/system-x55-efs
+	[ -n "$mav17_source" ] || rm -f obj/system-mav17
 	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh system.apfs "System=sysroot,manifest=$system_manifest"
-	rm -rf sysroot
+	)
 fi

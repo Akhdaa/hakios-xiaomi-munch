@@ -1,3 +1,4 @@
+/* SDX55 voice APR and PCM interfaces follow JopangJovan/hackios-xnu-kernel-umi (APSL 2.0). */
 /*
  * /dev/hakios-audio: the sound Darwin plays, on its way to whatever can make it heard.
  *
@@ -122,6 +123,10 @@ struct hakios_apr_answer {
 typedef bool (*hakios_apr_events_t)(uint8_t service, uint16_t port, uint32_t opcode, uint32_t token, const uint32_t *payload,
     uint32_t length);
 
+/* Separate source and destination ports for the SDX55 voice sessions (UMI). */
+bool hakios_adsp_apr_ports(uint8_t service, uint16_t source, uint16_t destination, uint32_t token,
+    uint32_t opcode, const void *payload, uint32_t length, uint32_t wait_ms, struct hakios_apr_answer *answer);
+void hakios_adsp_apr_events_voice(hakios_apr_events_t handler);
 bool hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
     uint32_t wait_ms, struct hakios_apr_answer *answer);
 void hakios_adsp_apr_events(hakios_apr_events_t handler);
@@ -134,6 +139,12 @@ bool hakios_adsp_sat_range(uint64_t physical, uint64_t bytes);
 
 /* Call mailbox uses a dedicated range in the existing DSP audio stream. */
 #define HAKIOS_VOICE_MAILBOX_BYTES (128u * 1024u)
+/* 4 PCM pages followed by the Munch vocoder calibration workspace. */
+#define HAKIOS_VOICE_PCM_BYTES (4u * 4096u)
+#define HAKIOS_VOICE_CAL_BYTES (256u * 1024u)
+bool hakios_audio_voice_work_memory(uintptr_t *memory, uint64_t *dsp_address);
+uint32_t hakios_audio_voice_play(const int16_t *samples, uint32_t frames);
+void hakios_audio_voice_flush(void);
 bool hakios_audio_voice_mailbox(uintptr_t *memory, uint64_t *dsp_address);
 void hakios_audio_voice_mailbox_put(void);
 bool hakios_sound_voice_format(uint32_t *rate, uint16_t *format);

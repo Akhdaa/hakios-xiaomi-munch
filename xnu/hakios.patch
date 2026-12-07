@@ -36,7 +36,7 @@ index e78d8476c346..03fc3ff646b8 100644
  
  TOP_TARGETS = \
 diff --git a/SETUP/config/doconf b/SETUP/config/doconf
-index 222158a93918..030e55b82ac1 100755
+index 222158a93918..4a106bf0cd4e 100755
 --- a/SETUP/config/doconf
 +++ b/SETUP/config/doconf
 @@ -1,4 +1,4 @@
@@ -45,7 +45,7 @@ index 222158a93918..030e55b82ac1 100755
  set path = ($path .)
  ######################################################################
  # HISTORY
-@@ -184,6 +184,13 @@ if ($?beverbose) then
+@@ -184,6 +184,19 @@ if ($?beverbose) then
      echo MASTER_CPU=$MASTER_CPU
  endif
  
@@ -56,22 +56,28 @@ index 222158a93918..030e55b82ac1 100755
 +    set MASTER_HAKIOS = ${MASTER_DIR}/MASTER.hakios
 +endif
 +
++# xiongnemo/hakios-alioth 6fd3064: USB file systems available from local Apple sources.
++set MASTER_USBFS = /dev/null
++if (-f ${MASTER_DIR}/MASTER.usbfs) then
++    set MASTER_USBFS = ${MASTER_DIR}/MASTER.usbfs
++endif
++
  foreach SYS ($argv)
      set SYSID=${SYS}_${ID}
      set SYSCONF=$OBJDIR/config.$SYSID
-@@ -193,8 +200,8 @@ foreach SYS ($argv)
+@@ -193,8 +206,8 @@ foreach SYS ($argv)
      endif
      echo +$SYS \
      | \
 -    cat $MASTER $MASTER_CPU - \
 -        $MASTER $MASTER_CPU \
-+    cat $MASTER $MASTER_CPU $MASTER_HAKIOS - \
-+        $MASTER $MASTER_CPU $MASTER_HAKIOS \
++    cat $MASTER $MASTER_CPU $MASTER_HAKIOS $MASTER_USBFS - \
++        $MASTER $MASTER_CPU $MASTER_HAKIOS $MASTER_USBFS \
      | \
      unifdef -t -DPLATFORM_${PLATFORM} -DCPU_$cpu -DSOC_CONFIG_${SOC_CONFIG} -DSYS_${SYS} $DEF_AVP $DEF_SEED - \
      | \
 diff --git a/bsd/conf/Makefile b/bsd/conf/Makefile
-index 050f34a53c49..c58ff62cd419 100644
+index 050f34a53c49..540ea5d63ee5 100644
 --- a/bsd/conf/Makefile
 +++ b/bsd/conf/Makefile
 @@ -17,6 +17,9 @@ MASTERCONFDIR = $(SRCROOT)/config
@@ -79,7 +85,7 @@ index 050f34a53c49..c58ff62cd419 100644
  	$(addprefix $(SOURCE)/, Makefile.template Makefile.$(DOCONF_ARCH_CONFIG_LC) files files.$(DOCONF_ARCH_CONFIG_LC))
  
 +# HakiOS: the drivers' choice (tools/hakios-config.py kernel); a new choice makes the configuration again
-+DOCONFDEPS += $(wildcard $(MASTERCONFDIR)/MASTER.hakios)
++DOCONFDEPS += $(wildcard $(MASTERCONFDIR)/MASTER.hakios $(MASTERCONFDIR)/MASTER.usbfs)
 +
  ifneq (,$(wildcard $(MASTERCONFDIR)/MASTER.$(DOCONF_ARCH_CONFIG_LC).$(CURRENT_MACHINE_CONFIG_LC)))
  DOCONFDEPS += $(MASTERCONFDIR)/MASTER.$(DOCONF_ARCH_CONFIG_LC).$(CURRENT_MACHINE_CONFIG_LC)
@@ -101,10 +107,10 @@ index a4d25040f38f..aad72993d139 100644
  kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
  
 diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
-index 4b83160780c3..8997af1f0e1b 100644
+index 4b83160780c3..1fc7957b4d33 100644
 --- a/bsd/conf/Makefile.template
 +++ b/bsd/conf/Makefile.template
-@@ -588,5 +588,13 @@ do_build_all:: do_all
+@@ -588,5 +588,23 @@ do_build_all:: do_all
  
  %RULES
  
@@ -116,10 +122,20 @@ index 4b83160780c3..8997af1f0e1b 100644
 +	-include $(SRCROOT)/bsd/hfs/kext-config.h -I$(SRCROOT)/bsd/hfs -idirafter $(SDKROOT)/usr/include))
 +$(foreach o,$(HFS_OBJS),$(eval $(o)_CWARNFLAGS_ADD += -w))
 +
++# xiongnemo/hakios-alioth 6fd3064: build Apple FAT and NTFS using their kext compiler flags.
++MSDOSFS_OBJS = $(patsubst %.c,%.o,$(notdir $(wildcard $(SRCROOT)/bsd/msdosfs/*.c)))
++$(foreach o,$(MSDOSFS_OBJS),$(eval $(o)_CFLAGS_ADD += -UXNU_KERNEL_PRIVATE -UBSD_KERNEL_PRIVATE -UMACH_KERNEL_PRIVATE \
++	-I$(SRCROOT)/bsd/msdosfs -idirafter $(SDKROOT)/usr/include))
++$(foreach o,$(MSDOSFS_OBJS),$(eval $(o)_CWARNFLAGS_ADD += -w))
++NTFS_OBJS = $(patsubst %.c,%.o,$(notdir $(wildcard $(SRCROOT)/bsd/ntfs/*.c)))
++$(foreach o,$(NTFS_OBJS),$(eval $(o)_CFLAGS_ADD += -UXNU_KERNEL_PRIVATE -UBSD_KERNEL_PRIVATE -UMACH_KERNEL_PRIVATE \
++	-DNAMEDSTREAMS -DNTFS_VERSION_STRING='"3.14.3"' -I$(SRCROOT)/bsd/ntfs -idirafter $(SDKROOT)/usr/include))
++$(foreach o,$(NTFS_OBJS),$(eval $(o)_CWARNFLAGS_ADD += -w))
++
  include $(MakeInc_rule)
  include $(MakeInc_dir)
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 44274016a4cf..5756743c60db 100644
+index 44274016a4cf..64818d12b3ec 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
 @@ -109,6 +109,59 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
@@ -182,7 +198,7 @@ index 44274016a4cf..5756743c60db 100644
  bsd/dev/dev_perfmon.c optional config_perfmon
  
  bsd/libkern/crc32.c			standard
-@@ -155,6 +208,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +208,81 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -232,10 +248,39 @@ index 44274016a4cf..5756743c60db 100644
 +bsd/hfs/hfs_vnops.c		optional hfs
 +bsd/hfs/hfs_xattr.c		optional hfs
 +bsd/hfs/rangelist.c		optional hfs
++bsd/msdosfs/msdosfs_conv.c		optional msdosfs
++bsd/msdosfs/msdosfs_denode.c		optional msdosfs
++bsd/msdosfs/msdosfs_fat.c		optional msdosfs
++bsd/msdosfs/msdosfs_lookup.c		optional msdosfs
++bsd/msdosfs/msdosfs_vfsops.c		optional msdosfs
++bsd/msdosfs/msdosfs_vnops.c		optional msdosfs
++bsd/ntfs/ntfs_attr.c		optional ntfs
++bsd/ntfs/ntfs_attr_list.c		optional ntfs
++bsd/ntfs/ntfs_bitmap.c		optional ntfs
++bsd/ntfs/ntfs_collate.c		optional ntfs
++bsd/ntfs/ntfs_compress.c		optional ntfs
++bsd/ntfs/ntfs_debug.c		optional ntfs
++bsd/ntfs/ntfs_dir.c		optional ntfs
++bsd/ntfs/ntfs_hash.c		optional ntfs
++bsd/ntfs/ntfs_index.c		optional ntfs
++bsd/ntfs/ntfs_inode.c		optional ntfs
++bsd/ntfs/ntfs_lcnalloc.c		optional ntfs
++bsd/ntfs/ntfs_logfile.c		optional ntfs
++bsd/ntfs/ntfs_mft.c		optional ntfs
++bsd/ntfs/ntfs_mst.c		optional ntfs
++bsd/ntfs/ntfs_page.c		optional ntfs
++bsd/ntfs/ntfs_quota.c		optional ntfs
++bsd/ntfs/ntfs_runlist.c		optional ntfs
++bsd/ntfs/ntfs_secure.c		optional ntfs
++bsd/ntfs/ntfs_sfm.c		optional ntfs
++bsd/ntfs/ntfs_unistr.c		optional ntfs
++bsd/ntfs/ntfs_usnjrnl.c		optional ntfs
++bsd/ntfs/ntfs_vfsops.c		optional ntfs
++bsd/ntfs/ntfs_vnops.c		optional ntfs
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -361,6 +460,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -361,6 +489,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -243,7 +288,7 @@ index 44274016a4cf..5756743c60db 100644
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -383,6 +483,7 @@ bsd/kern/kern_debug.c			standard
+@@ -383,6 +512,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -470,10 +515,10 @@ index 3e6bffa8c48e..43cffb98bdcc 100644
  mdevremoveall(void)
  {
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 4df41ba1f61b..b5a79a02a3f5 100644
+index 4df41ba1f61b..2faba11fd7bb 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
-@@ -147,6 +147,16 @@
+@@ -147,6 +147,17 @@
  #include <net/if_ether.h>               /* for ether_family_init() */
  #include <net/if_gif.h>                 /* for gif_init() */
  #include <miscfs/devfs/devfsdefs.h>     /* for devfs_kernel_mount() */
@@ -484,13 +529,14 @@ index 4df41ba1f61b..b5a79a02a3f5 100644
 +#include <sys/hakios.virtio_blk.h>
 +#include <sys/hakios.sparse.h>
 +#include <sys/hakios.version.h>
++#include <sys/hakios.usbfs.h>
 +#if APFS
 +#include <sys/hakios.apfs_check.h>
 +#endif
  #include <vm/vm_kern.h>                 /* for kmem_suballoc() */
  #include <sys/proc_uuid_policy.h>       /* proc_uuid_policy_init() */
  #include <netinet/flow_divert.h>        /* flow_divert_init() */
-@@ -490,7 +500,7 @@ bsd_init(void)
+@@ -490,7 +501,7 @@ bsd_init(void)
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_BSD_INIT);
  #endif
  
@@ -499,10 +545,43 @@ index 4df41ba1f61b..b5a79a02a3f5 100644
  
  #if DEBUG_BSDINIT
  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
-@@ -976,6 +986,16 @@ bsd_init(void)
+@@ -876,8 +887,9 @@ bsd_init(void)
+ 			PE_display_icon( 0, "noroot");  /* XXX a netboot-specific icon would be nicer */
+ 			vc_progress_set(FALSE, 0);
+ 			for (uint32_t i = 1; 1; i *= 2) {
++				char boot_args[PE_BOOT_ARGS_MAX];
+ 				printf("bsd_init: failed to mount network root, error %d, %s\n",
+-				    err, PE_boot_args());
++				    err, PE_boot_args_for_log(boot_args, sizeof(boot_args)));
+ 				printf("We are hanging here...\n");
+ 				IOSleep(i * 60 * 1000);
+ 			}
+@@ -894,7 +906,8 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling VFS_ROOT\n");
+ 	/* Get the vnode for '/'.  Set fdp->fd_fd.fd_cdir to reference it. */
+ 	if (VFS_ROOT(mountlist.tqh_first, &init_rootvnode, vfs_context_kernel())) {
+-		panic("bsd_init: cannot find root vnode: %s", PE_boot_args());
++		char boot_args[PE_BOOT_ARGS_MAX];
++		panic("bsd_init: cannot find root vnode: %s", PE_boot_args_for_log(boot_args, sizeof(boot_args)));
+ 	}
+ 	(void)vnode_ref(init_rootvnode);
+ 	(void)vnode_put(init_rootvnode);
+@@ -938,8 +951,9 @@ bsd_init(void)
+ 			PE_display_icon( 0, "noroot");  /* XXX a netboot-specific icon would be nicer */
+ 			vc_progress_set(FALSE, 0);
+ 			for (uint32_t i = 1; 1; i *= 2) {
++				char boot_args[PE_BOOT_ARGS_MAX];
+ 				printf("bsd_init: NetBoot could not find root, error %d: %s\n",
+-				    err, PE_boot_args());
++				    err, PE_boot_args_for_log(boot_args, sizeof(boot_args)));
+ 				printf("We are hanging here...\n");
+ 				IOSleep(i * 60 * 1000);
+ 			}
+@@ -976,6 +990,17 @@ bsd_init(void)
  
  		bsd_init_kprintf("calling devfs_kernel_mount\n");
  		devfs_kernel_mount(mounthere);
++		hakios_fs_init();              /* USB disk file systems (usbmsc=1) */
 +		hakios_version_init();         /* kern.hakios.version, and the version in the boot log */
 +		hakios_usb_init();             /* SM8250 USB diagnostics or device port */
 +		hakios_input_init();           /* /dev/hakios-touch */
@@ -822,7 +901,7 @@ index 1d71c66629fb..38799336febf 100644
  	int error = 0;
  	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
  	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
-@@ -5759,6 +5946,33 @@ exec_extract_strings(struct image_params *imgp)
+@@ -5759,6 +5946,75 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -852,11 +931,53 @@ index 1d71c66629fb..38799336febf 100644
 +		imgp->ip_argspace -= new_ptr_size;
 +		imgp->ip_envc++;
 +	}
++	/*
++	 * From xiongnemo/hakios-alioth 1102b85. Append to the environment what the boot-arg exec_env=NAME=VALUE[,NAME=VALUE...] says:
++	 * This makes CoreAnimation's refresh policy available to apps started by RunningBoard.
++	 * A program's own value comes first in its environment and wins.
++	 */
++	{
++		char exec_env[256];
++		const char *p;
++
++		if (!PE_parse_boot_arg_str("exec_env", exec_env, sizeof(exec_env))) {
++			exec_env[0] = 0;
++		}
++		for (p = exec_env; *p != 0;) {
++			char one[128];
++			size_t n = 0;
++
++			while (*p != 0 && *p != ',' && n < sizeof(one) - 1) {
++				one[n++] = *p++;
++			}
++			one[n] = 0;
++			bool truncated = *p != 0 && *p != ',';
++			while (*p != 0 && *p != ',') {
++				p++;
++			}
++			if (*p == ',') {
++				p++;
++			}
++			if (truncated || n == 0 || one[0] == '=' || strchr(one, '=') == NULL) {
++				continue;
++			}
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(one), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
++	}
 +
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -6636,7 +6850,23 @@ handle_mac_transition:
+@@ -6636,7 +6892,23 @@ handle_mac_transition:
  	}
  
  	/* Update the process' identity version and set the security token */
@@ -881,7 +1002,7 @@ index 1d71c66629fb..38799336febf 100644
  	task_set_uniqueid(task);
  	set_security_token_task_internal(p, task);
  
-@@ -7538,6 +7768,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7538,6 +7810,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -979,6 +1100,31 @@ index 88adf2dda936..168384889bc1 100644
  	/*
  	 * We first evaluate policies that may deny the granting of
  	 * privilege unilaterally.
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3322,6 +3322,21 @@
+ 
+ 		void* osent = csblob_os_entitlements_get(blob);
+ 		if (!osent) {
++			/*
++			 * xiongnemo/hakios-alioth pairing support. MiniAMFI
++			 * has no OS entitlements object. For the pairing
++			 * daemon's check of lockdownd, copy the signed XML
++			 * whose hash matches the code directory.
++			 */
++			if (strcmp(current_proc()->p_name, "remotepairingdeviced") == 0 &&
++			    strcmp(pt->p_name, "lockdownd") == 0) {
++				void *xml = NULL;
++				size_t xml_length = 0;
++
++				if (csblob_get_entitlements(blob, &xml, &xml_length) == 0 && xml != NULL && xml_length != 0) {
++					error = csops_copy_token(xml, xml_length, usize, uaddr);
++				}
++			}
+ 			goto out;
+ 		}
+ 		CS_GenericBlob* xmlblob = NULL;
 diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
 index ae4a5f33df1e..986b517dfd18 100644
 --- a/bsd/kern/kern_sig.c
@@ -998,6 +1144,25 @@ index ae4a5f33df1e..986b517dfd18 100644
  	struct uthread *uth;
  
  	target_act = (thread_t)port_name_to_thread(uap->thread_port,
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index 9ba4ffb..44e92f7 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2163,12 +2163,8 @@ STATIC int
+ sysctl_sysctl_bootargs
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+-	int error;
+-	char buf[BOOT_LINE_LENGTH];
+-
+-	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
+-	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
+-	return error;
++	/* The loader may supply an extended immutable line through /chosen. */
++	return sysctl_io_string(req, PE_boot_args(), 0, 0, NULL);
+ }
+ 
+ SYSCTL_PROC(_kern, OID_AUTO, bootargs,
 diff --git a/bsd/kern/kpi_socket.c b/bsd/kern/kpi_socket.c
 index 003cfb074a99..c597065f24f1 100644
 --- a/bsd/kern/kpi_socket.c
@@ -1011,6 +1176,20 @@ index 003cfb074a99..c597065f24f1 100644
  
  	if (sock == NULL) {
  		return EINVAL;
+diff --git a/bsd/kern/subr_log_stream.c b/bsd/kern/subr_log_stream.c
+index e994afa..ca60ab8 100644
+--- a/bsd/kern/subr_log_stream.c
++++ b/bsd/kern/subr_log_stream.c
+@@ -653,7 +653,8 @@ log_stream_teardown(log_stream_t *ls)
+ 		kfree_data(ls->ls_buf, buf_size);
+ 	}
+ 	if (ls->ls_blk) {
+-		kfree_type(uint8_t, ls->ls_blk_count, ls->ls_blk);
++		/* Match log_stream_init()'s data heap allocation (xiongnemo/hakios-alioth). */
++		kfree_data(ls->ls_blk, ls->ls_blk_count);
+ 	}
+ 	bzero(ls, sizeof(*ls));
+ }
 diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
 index 4ca22ee4371a..e95e618b4cb6 100644
 --- a/bsd/kern/sys_generic.c
@@ -1160,6 +1339,55 @@ index e00012622e77..4f993b3cd47f 100644
  			}
  		}
  
+diff --git a/bsd/netinet/tcp_usrreq.c b/bsd/netinet/tcp_usrreq.c
+--- a/bsd/netinet/tcp_usrreq.c
++++ b/bsd/netinet/tcp_usrreq.c
+@@ -2076,6 +2076,8 @@
+ 	return 0;
+ }
+ 
++extern int hakios_usb_mux_pid(void);
++
+ static int
+ tcp_lookup_peer_pid_locked(struct socket *so, pid_t *out_pid)
+ {
+@@ -2094,6 +2096,7 @@
+ 	struct inpcb    *finp = NULL;
+ 	struct  in6_addr laddr6, faddr6;
+ 	struct in_addr laddr4, faddr4;
++	bool lockdown = false;
+ 
+ 	if (inp->inp_vflag & INP_IPV6) {
+ 		laddr6 = inp->in6p_laddr;
+@@ -2101,6 +2104,8 @@
+ 	} else if (inp->inp_vflag & INP_IPV4) {
+ 		laddr4 = inp->inp_laddr;
+ 		faddr4 = inp->inp_faddr;
++		lockdown = lport == htons(62078) &&
++		    laddr4.s_addr == htonl(INADDR_LOOPBACK) && faddr4.s_addr == htonl(INADDR_LOOPBACK);
+ 	}
+ 
+ 	socket_unlock(so, 0);
+@@ -2112,6 +2117,19 @@
+ 
+ 	if (finp) {
+ 		*out_pid = finp->inp_socket->last_pid;
++		/*
++		 * xiongnemo/hakios-alioth USB mux compatibility. Only the
++		 * registered USB mux's IPv4 loopback connection to lockdownd
++		 * has AppleUSBDeviceMux's kernel peer PID.
++		 */
++		if (lockdown && *out_pid > 0 && *out_pid == hakios_usb_mux_pid()) {
++			char name[MAXCOMLEN + 1] = { 0 };
++
++			proc_selfname(name, sizeof(name));
++			if (strcmp(name, "lockdownd") == 0) {
++				*out_pid = 0;
++			}
++		}
+ 		error = 0;
+ 		in_pcb_checkstate(finp, WNT_RELEASE, 0);
+ 	}
 diff --git a/bsd/nfs/nfs_serv.c b/bsd/nfs/nfs_serv.c
 index 6ae9b6bc3fde..58556c324b67 100644
 --- a/bsd/nfs/nfs_serv.c
@@ -1237,6 +1465,29 @@ index 74a2036cf69e..a68b79ce48fa 100644
  
  #define UIO_IS_USER_SPACE32( a_uio_t )  \
  	( (a_uio_t)->uio_segflg == UIO_USERSPACE32 || (a_uio_t)->uio_segflg == UIO_PHYS_USERSPACE32 || \
+diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
+index 1780c2a..5bad7fb 100644
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -172,6 +172,18 @@ handle_ux_exception(thread_t                    thread,
+ 		}
+ 	}
+ 
++#if defined(__arm64__) && defined(NOS_ARM_ASM)
++	/* Capture the fault before signal delivery (xiongnemo/hakios-alioth). */
++	if (ux_signal == SIGSEGV || ux_signal == SIGBUS || ux_signal == SIGILL ||
++	    ux_signal == SIGTRAP || ux_signal == SIGFPE) {
++		extern void hakios_user_fault(thread_t, int, int64_t, int64_t, const char *);
++		char name[32] = "";
++
++		proc_name(proc_pid(p), name, sizeof(name));
++		hakios_user_fault(thread, ux_signal, code, subcode, name);
++	}
++#endif
++
+ 	/* Send signal to thread */
+ 	if (ux_signal != 0) {
+ 		ut->uu_exception = exception;
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 index cbaa0b221894..78315a2d54cf 100644
 --- a/bsd/vfs/vfs_attrlist.c
@@ -1508,10 +1759,65 @@ index f64d8c647365..f2e13c1aa7f3 100644
  	void *dir_pos;
  	void *dir_end;
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 2bbba037c2dd..ee65d5943196 100644
+index 2bbba037c2dd..c8592de386a6 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -7261,7 +7261,7 @@ readlinkat_internal(vfs_context_t ctx, int fd, vnode_t lnk_vp, user_addr_t path,
+@@ -80,6 +80,7 @@
+ #include <sys/stat.h>
+ #include <sys/vnode_internal.h>
+ #include <sys/mount_internal.h>
++#include <sys/hakios.usbfs.h>
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+ #include <sys/uio_internal.h>
+@@ -1019,6 +1020,7 @@ mount_common(const char *fstypename, vnode_t pvp, vnode_t vp,
+ 	struct proc *p = vfs_context_proc(ctx);
+ 	int error, flag = 0;
+ 	bool flag_set = false;
++	enum hakios_usbfs_type usbfs;
+ 	user_addr_t devpath = USER_ADDR_NULL;
+ 	int ronly = 0;
+ 	int mntalloc = 0;
+@@ -1246,6 +1248,18 @@ mount_common(const char *fstypename, vnode_t pvp, vnode_t vp,
+ 
+ update:
+ 
++	/* xiongnemo/hakios-alioth 6fd3064: confine USB file systems to VFS-resolved USB disks. */
++	usbfs = hakios_fs_usb_type(vfsp->vfc_name);
++	if (usbfs != HAKIOS_USBFS_NONE &&
++	    (!(vfsp->vfc_vfsflags & VFC_VFSLOCALARGS) ||
++	    (internal_flags & (KERNEL_MOUNT_SNAPSHOT | KERNEL_MOUNT_VOLBYROLE_MASK)))) {
++		error = ENOTSUP;
++		goto out1;
++	}
++	if (usbfs == HAKIOS_USBFS_EXFAT && !(flags & MNT_UPDATE)) {
++		flags |= MNT_RDONLY;
++	}
++
+ 	/*
+ 	 * Set the mount level flags.
+ 	 */
+@@ -1390,6 +1404,19 @@ update:
+ 				}
+ 			}
+ 		}
++		/* Check the real backing device before fsync, buffer flush or open for write. */
++		if (usbfs != HAKIOS_USBFS_NONE) {
++			vnode_t backer = (flags & MNT_UPDATE) ? mp->mnt_devvp : devvp;
++
++			if (devvp != NULLVP && devvp != backer) {
++				error = EINVAL;
++				goto out2;
++			}
++			error = hakios_fs_check_device(usbfs, backer, flags);
++			if (error != 0) {
++				goto out2;
++			}
++		}
+ 		/* On first mount, preflight and open device */
+ 		if (devpath && ((flags & MNT_UPDATE) == 0)) {
+ 			if ((error = vnode_ref(devvp))) {
+@@ -7261,7 +7288,7 @@ readlinkat_internal(vfs_context_t ctx, int fd, vnode_t lnk_vp, user_addr_t path,
  	uio_t auio;
  	int error;
  	struct nameidata nd;
@@ -1520,7 +1826,7 @@ index 2bbba037c2dd..ee65d5943196 100644
  	bool put_vnode;
  
  	if (bufsize > INT32_MAX) {
-@@ -10314,7 +10314,7 @@ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *byt
+@@ -10314,7 +10341,7 @@ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *byt
  	int spacetype = proc_is64bit(vfs_context_proc(&context)) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	off_t loff;
  	int error, numdirent;
@@ -1529,7 +1835,7 @@ index 2bbba037c2dd..ee65d5943196 100644
  
  get_from_fd:
  	error = fp_getfvp(vfs_context_proc(&context), fd, &fp, &vp);
-@@ -10613,7 +10613,7 @@ getdirentriesattr(proc_t p, struct getdirentriesattr_args *uap, int32_t *retval)
+@@ -10613,7 +10640,7 @@ getdirentriesattr(proc_t p, struct getdirentriesattr_args *uap, int32_t *retval)
  	struct attrlist attributelist;
  	vfs_context_t ctx = vfs_context_current();
  	int fd = uap->fd;
@@ -1538,7 +1844,7 @@ index 2bbba037c2dd..ee65d5943196 100644
  	kauth_action_t action;
  
  	AUDIT_ARG(fd, fd);
-@@ -10954,7 +10954,7 @@ searchfs(proc_t p, struct searchfs_args *uap, __unused int32_t *retval)
+@@ -10954,7 +10981,7 @@ searchfs(proc_t p, struct searchfs_args *uap, __unused int32_t *retval)
  	size_t mallocsize;
  	uint32_t nameiflags;
  	vfs_context_t ctx = vfs_context_current();
@@ -1547,7 +1853,7 @@ index 2bbba037c2dd..ee65d5943196 100644
  
  	/* Start by copying in fsearchblock parameter list */
  	if (IS_64BIT_PROCESS(p)) {
-@@ -12906,7 +12906,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
+@@ -12906,7 +12933,7 @@ getxattr(proc_t p, struct getxattr_args *uap, user_ssize_t *retval)
  	size_t namelen;
  	u_int32_t nameiflags;
  	int error;
@@ -1556,7 +1862,7 @@ index 2bbba037c2dd..ee65d5943196 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -12990,7 +12990,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
+@@ -12990,7 +13017,7 @@ fgetxattr(proc_t p, struct fgetxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	size_t namelen;
  	int error;
@@ -1565,7 +1871,7 @@ index 2bbba037c2dd..ee65d5943196 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13038,7 +13038,7 @@ out:
+@@ -13038,7 +13065,7 @@ out:
  struct setxattr_ctx {
  	struct nameidata nd;
  	char attrname[XATTR_MAXNAMELEN + 1];
@@ -1574,7 +1880,7 @@ index 2bbba037c2dd..ee65d5943196 100644
  };
  
  /*
-@@ -13134,7 +13134,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
+@@ -13134,7 +13161,7 @@ fsetxattr(proc_t p, struct fsetxattr_args *uap, int *retval)
  	int spacetype = IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t namelen;
  	int error;
@@ -1583,7 +1889,7 @@ index 2bbba037c2dd..ee65d5943196 100644
  
  	if (uap->options & (XATTR_NOFOLLOW | XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13311,7 +13311,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
+@@ -13311,7 +13338,7 @@ listxattr(proc_t p, struct listxattr_args *uap, user_ssize_t *retval)
  	size_t attrsize = 0;
  	u_int32_t nameiflags;
  	int error;
@@ -1592,7 +1898,7 @@ index 2bbba037c2dd..ee65d5943196 100644
  
  	if (uap->options & (XATTR_NOSECURITY | XATTR_NODEFAULT)) {
  		return EINVAL;
-@@ -13353,7 +13353,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
+@@ -13353,7 +13380,7 @@ flistxattr(proc_t p, struct flistxattr_args *uap, user_ssize_t *retval)
  	int spacetype = proc_is64bit(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
  	size_t attrsize = 0;
  	int error;
@@ -1640,21 +1946,23 @@ index 60c8b9eedd50..4384b6fec634 100644
  					("shared_region: %p [%d(%s)] map(%p:'%s'): "
  					"not on process' root volume nor preboot volume\n",
 diff --git a/config/MASTER b/config/MASTER
-index 07147cb3188b..86e9eefb5ec7 100644
+index 07147cb3188b..6372002fa660 100644
 --- a/config/MASTER
 +++ b/config/MASTER
-@@ -113,6 +113,9 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
+@@ -113,6 +113,11 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
  #	4.4 filesystems
  #
  options		MOCKFS		# Boot from an executable	# <mockfs>
 +options		APFS		# Apple File System, read only	# <apfs>
 +options		RAMFS		# Read-write filesystem in memory	# <ramfs>
 +options		HFS		# HFS Plus, read-write: the data volume on the flash	# <hfs>
++options		MSDOSFS		# USB disk FAT12/16/32	# <msdosfs>
++options		NTFS		# USB disk NTFS	# <ntfs>
  options		FIFO		# fifo support			# <fifo>
  options		FDESC		# fdesc_fs support		# <fdesc>
  options		DEVFS		# devfs support			# <devfs>
 diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
-index 1ed75eea2052..4c67d211fb60 100644
+index 1ed75eea2052..af23ea8a03e7 100644
 --- a/config/MASTER.arm64.bcm2837
 +++ b/config/MASTER.arm64.bcm2837
 @@ -16,15 +16,15 @@
@@ -2305,7 +2613,7 @@ index 18ef2f02122f..d18e1a950cdc 100644
  __startup_data static struct mach_vm_range io_range;
  static SECURITY_READ_ONLY_LATE(vm_map_t) io_submap;
 diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
-index 39daaf8db949..64ceb1a5f201 100644
+index 39daaf8..d0a8bd7 100644
 --- a/osfmk/arm/model_dep.c
 +++ b/osfmk/arm/model_dep.c
 @@ -79,6 +79,9 @@
@@ -2318,7 +2626,17 @@ index 39daaf8db949..64ceb1a5f201 100644
  #include <libkern/OSKextLibPrivate.h>
  #include <vm/vm_kern.h>
  #include <kern/kern_cdata.h>
-@@ -1156,6 +1159,13 @@ wait_while_mp_kdp_trap(bool check_SIGPdebug)
+@@ -430,7 +433,8 @@ do_print_all_backtraces(const char *message, uint64_t panic_options)
+ 		if (last_hwaccess_thread) {
+ 			paniclog_append_noflush("AppleHWAccess Thread: 0x%llx\n", last_hwaccess_thread);
+ 		}
+-		paniclog_append_noflush("Boot args: %s\n", PE_boot_args());
++		char boot_args[PE_BOOT_ARGS_MAX];
++		paniclog_append_noflush("Boot args: %s\n", PE_boot_args_for_log(boot_args, sizeof(boot_args)));
+ 	}
+ 	paniclog_append_noflush("Memory ID: 0x%x\n", gPlatformMemoryID);
+ 	paniclog_append_noflush("OS release type: %.256s\n",
+@@ -1156,6 +1160,13 @@ wait_while_mp_kdp_trap(bool check_SIGPdebug)
  			found_SIGPdebug = true;
  			break;
  		}
@@ -3378,6 +3696,35 @@ index 8b46efb05c86..e161ca426b1a 100644
  extern kern_return_t
  kern_work_interval_set_workload_id(mach_port_name_t port_name,
      struct kern_work_interval_workload_id_args *workload_id_args);
+diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
+index c6b87b0..22f0eaa 100644
+--- a/pexpert/arm/pe_bootargs.c
++++ b/pexpert/arm/pe_bootargs.c
+@@ -3,10 +3,24 @@
+  */
+ #include <pexpert/pexpert.h>
+ #include <pexpert/boot.h>
++#include <pexpert/device_tree.h>
+ 
+ char *
+ PE_boot_args(
+ 	void)
+ {
++	/*
++	 * Extended boot arguments adapted from xiongnemo/hakios-alioth.
++	 * The tree is immutable. Before SecureDTInit, use the fixed boot_args line.
++	 */
++	DTEntry chosen;
++	const void *line;
++	unsigned int size;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
++	    SecureDTGetProperty(chosen, "hakios-boot-args", &line, &size) == kSuccess &&
++	    size > 1 && size <= PE_BOOT_ARGS_MAX && ((const char *)line)[size - 1] == '\0') {
++		return __DECONST(char *, line);
++	}
+ 	return (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
+ }
 diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
 index 3ad743fc3efb..ce036c5a2c26 100644
 --- a/pexpert/arm/pe_fiq.c
@@ -3557,162 +3904,69 @@ index 3ebc295117a3..de101eafc83b 100755
  def find_non_ascii(s):
      for c in s:
          if ord(c) >= 0x80: return True
-diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
-index 9ba4ffb..44e92f7 100644
---- a/bsd/kern/kern_sysctl.c
-+++ b/bsd/kern/kern_sysctl.c
-@@ -2163,12 +2163,8 @@ STATIC int
- sysctl_sysctl_bootargs
- (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
- {
--	int error;
--	char buf[BOOT_LINE_LENGTH];
--
--	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
--	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
--	return error;
-+	/* The loader may supply an extended immutable line through /chosen. */
-+	return sysctl_io_string(req, PE_boot_args(), 0, 0, NULL);
+diff --git a/osfmk/kern/kern_stackshot.c b/osfmk/kern/kern_stackshot.c
+index caec20c..990050c 100644
+--- a/osfmk/kern/kern_stackshot.c
++++ b/osfmk/kern/kern_stackshot.c
+@@ -3166,8 +3166,10 @@ kdp_stackshot_kcdata_format(int pid, uint64_t trace_flags, uint32_t * pBytesTrac
+ 		kcd_exit_on_error(kcdata_push_data(stackshot_kcdata_p, STACKSHOT_KCTYPE_OSVERSION, length_to_copy, (const void *)version));
+ 
+ 
+-		length_to_copy =  MIN((uint32_t)(strlen(PE_boot_args()) + 1), BOOT_LINE_LENGTH);
+-		kcd_exit_on_error(kcdata_push_data(stackshot_kcdata_p, STACKSHOT_KCTYPE_BOOTARGS, length_to_copy, PE_boot_args()));
++		char boot_args[BOOT_LINE_LENGTH + 1];
++		PE_boot_args_for_log(boot_args, sizeof(boot_args));
++		length_to_copy = MIN((uint32_t)(strlen(boot_args) + 1), BOOT_LINE_LENGTH);
++		kcd_exit_on_error(kcdata_push_data(stackshot_kcdata_p, STACKSHOT_KCTYPE_BOOTARGS, length_to_copy, boot_args));
+ 
+ 		kcd_exit_on_error(kcdata_push_data(stackshot_kcdata_p, KCDATA_TYPE_TIMEBASE, sizeof(timebase), &timebase));
+ 	} else {
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index c94c0eb..e65a8d9 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -315,6 +315,28 @@ isargsep(char c)
+ 	}
  }
  
- SYSCTL_PROC(_kern, OID_AUTO, bootargs,
-diff --git a/bsd/kern/subr_log_stream.c b/bsd/kern/subr_log_stream.c
-index e994afa..ca60ab8 100644
---- a/bsd/kern/subr_log_stream.c
-+++ b/bsd/kern/subr_log_stream.c
-@@ -653,7 +653,8 @@ log_stream_teardown(log_stream_t *ls)
- 		kfree_data(ls->ls_buf, buf_size);
- 	}
- 	if (ls->ls_blk) {
--		kfree_type(uint8_t, ls->ls_blk_count, ls->ls_blk);
-+		/* Match log_stream_init()'s data heap allocation (xiongnemo/hakios-alioth). */
-+		kfree_data(ls->ls_blk, ls->ls_blk_count);
- 	}
- 	bzero(ls, sizeof(*ls));
- }
-diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
-index c6b87b0..12a166c 100644
---- a/pexpert/arm/pe_bootargs.c
-+++ b/pexpert/arm/pe_bootargs.c
-@@ -3,10 +3,24 @@
-  */
- #include <pexpert/pexpert.h>
- #include <pexpert/boot.h>
-+#include <pexpert/device_tree.h>
- 
- char *
- PE_boot_args(
- 	void)
- {
-+	/*
-+	 * Extended boot arguments adapted from xiongnemo/hakios-alioth.
-+	 * The tree is immutable. Before SecureDTInit, use the fixed boot_args line.
-+	 */
-+	DTEntry chosen;
-+	const void *line;
-+	unsigned int size;
++/* Redact the Wi-Fi address from diagnostic copies (xiongnemo/hakios-alioth c0bdf94 kit port). */
++char *
++PE_boot_args_for_log(char *buffer, vm_size_t capacity)
++{
++	const char key[] = "wifi_mac=";
++	const vm_size_t key_length = sizeof(key) - 1;
 +
-+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
-+	    SecureDTGetProperty(chosen, "hakios-boot-args", &line, &size) == kSuccess &&
-+	    size > 1 && size <= 1023 && ((const char *)line)[size - 1] == '\0') {
-+		return __DECONST(char *, line);
-+	}
- 	return (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
- }
-diff --git a/bsd/uxkern/ux_exception.c b/bsd/uxkern/ux_exception.c
-index 1780c2a..5bad7fb 100644
---- a/bsd/uxkern/ux_exception.c
-+++ b/bsd/uxkern/ux_exception.c
-@@ -172,6 +172,18 @@ handle_ux_exception(thread_t                    thread,
- 		}
- 	}
- 
-+#if defined(__arm64__) && defined(NOS_ARM_ASM)
-+	/* Capture the fault before signal delivery (xiongnemo/hakios-alioth). */
-+	if (ux_signal == SIGSEGV || ux_signal == SIGBUS || ux_signal == SIGILL ||
-+	    ux_signal == SIGTRAP || ux_signal == SIGFPE) {
-+		extern void hakios_user_fault(thread_t, int, int64_t, int64_t, const char *);
-+		char name[32] = "";
++	strlcpy(buffer, PE_boot_args(), capacity);
++	for (char *arg = buffer; *arg != '\0';) {
++		char *end = arg;
 +
-+		proc_name(proc_pid(p), name, sizeof(name));
-+		hakios_user_fault(thread, ux_signal, code, subcode, name);
++		while (!isargsep(*end)) {
++			end++;
++		}
++		if ((vm_size_t)(end - arg) >= key_length && memcmp(arg, key, key_length) == 0) {
++			memset(arg + key_length, 'x', end - arg - key_length);
++		}
++		arg = *end == '\0' ? end : end + 1;
 +	}
++	return buffer;
++}
++
+ static boolean_t
+ israngesep(char c)
+ {
+diff --git a/pexpert/pexpert/pexpert.h b/pexpert/pexpert/pexpert.h
+index 769a733..b8c8088 100644
+--- a/pexpert/pexpert/pexpert.h
++++ b/pexpert/pexpert/pexpert.h
+@@ -334,6 +334,11 @@ extern PE_state_t PE_state;
+ extern char * PE_boot_args(
+ 	void);
+ 
++#if XNU_KERNEL_PRIVATE
++#define PE_BOOT_ARGS_MAX 1023u
++extern char * PE_boot_args_for_log(char *buffer, vm_size_t capacity);
 +#endif
 +
- 	/* Send signal to thread */
- 	if (ux_signal != 0) {
- 		ut->uu_exception = exception;
-diff --git a/bsd/netinet/tcp_usrreq.c b/bsd/netinet/tcp_usrreq.c
---- a/bsd/netinet/tcp_usrreq.c
-+++ b/bsd/netinet/tcp_usrreq.c
-@@ -2076,6 +2076,8 @@
- 	return 0;
- }
- 
-+extern int hakios_usb_mux_pid(void);
-+
- static int
- tcp_lookup_peer_pid_locked(struct socket *so, pid_t *out_pid)
- {
-@@ -2094,6 +2096,7 @@
- 	struct inpcb    *finp = NULL;
- 	struct  in6_addr laddr6, faddr6;
- 	struct in_addr laddr4, faddr4;
-+	bool lockdown = false;
- 
- 	if (inp->inp_vflag & INP_IPV6) {
- 		laddr6 = inp->in6p_laddr;
-@@ -2101,6 +2104,8 @@
- 	} else if (inp->inp_vflag & INP_IPV4) {
- 		laddr4 = inp->inp_laddr;
- 		faddr4 = inp->inp_faddr;
-+		lockdown = lport == htons(62078) &&
-+		    laddr4.s_addr == htonl(INADDR_LOOPBACK) && faddr4.s_addr == htonl(INADDR_LOOPBACK);
- 	}
- 
- 	socket_unlock(so, 0);
-@@ -2112,6 +2117,19 @@
- 
- 	if (finp) {
- 		*out_pid = finp->inp_socket->last_pid;
-+		/*
-+		 * xiongnemo/hakios-alioth USB mux compatibility. Only the
-+		 * registered USB mux's IPv4 loopback connection to lockdownd
-+		 * has AppleUSBDeviceMux's kernel peer PID.
-+		 */
-+		if (lockdown && *out_pid > 0 && *out_pid == hakios_usb_mux_pid()) {
-+			char name[MAXCOMLEN + 1] = { 0 };
-+
-+			proc_selfname(name, sizeof(name));
-+			if (strcmp(name, "lockdownd") == 0) {
-+				*out_pid = 0;
-+			}
-+		}
- 		error = 0;
- 		in_pcb_checkstate(finp, WNT_RELEASE, 0);
- 	}
-diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
---- a/bsd/kern/kern_proc.c
-+++ b/bsd/kern/kern_proc.c
-@@ -3322,6 +3322,21 @@
- 
- 		void* osent = csblob_os_entitlements_get(blob);
- 		if (!osent) {
-+			/*
-+			 * xiongnemo/hakios-alioth pairing support. MiniAMFI
-+			 * has no OS entitlements object. For the pairing
-+			 * daemon's check of lockdownd, copy the signed XML
-+			 * whose hash matches the code directory.
-+			 */
-+			if (strcmp(current_proc()->p_name, "remotepairingdeviced") == 0 &&
-+			    strcmp(pt->p_name, "lockdownd") == 0) {
-+				void *xml = NULL;
-+				size_t xml_length = 0;
-+
-+				if (csblob_get_entitlements(blob, &xml, &xml_length) == 0 && xml != NULL && xml_length != 0) {
-+					error = csops_copy_token(xml, xml_length, usize, uaddr);
-+				}
-+			}
- 			goto out;
- 		}
- 		CS_GenericBlob* xmlblob = NULL;
+ extern boolean_t PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,

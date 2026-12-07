@@ -1,6 +1,7 @@
 /* Ported from xiongnemo/hakios-alioth for POCO F4 (munch). */
 /* hakios: FFT-infra/QcomXnuUsbDebug usb/Dwc3.h at ab6e363, unchanged. */
 /* SPDX-License-Identifier: MIT */
+/* AMDS control profile adapted from printlndarling/hakios-thyme 464ea40. */
 #ifndef DWC3_H
 #define DWC3_H
 #include <stddef.h>
@@ -31,6 +32,8 @@ struct dwc3_identity {
  * 0x42, protocol 3), bulk OUT 0x02 and IN 0x82, one configuration. Nothing is armed by itself: each bulk transfer is
  * started by the caller into or out of memory of its own (dwc3_bulk()) and seen to end (dwc3_bulk_done()). */
 #define DWC3_FASTBOOT 2
+/* The Munch mux descriptors plus the Apple AMDS mode/current control requests. */
+#define DWC3_AMDS 3
 /* one bulk transfer at most (a TRB's size field has 24 bits), a multiple of 4096 */
 #define DWC3_BULK_MAX 0x00fff000u
 

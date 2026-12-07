@@ -1,5 +1,8 @@
 /*
  * Darwin-on-hakios: Apple80211, answered in the kernel.
+ * Optional Wi-Fi reply defaults from xiongnemo/hakios-alioth (b0b440c).
+ * Settings association and scan handling adapted from xiongnemo/hakios-alioth 3870751.
+ * Link-up RSSI reporting adapted from xiongnemo/hakios-alioth ebe6078.
  *
  * Darwin's Wi-Fi side -- wifid, and through it Settings and the status bar -- talks to a Wi-Fi
  * driver in requests that were once ioctls and are, where the driver offers no user client,
@@ -31,6 +34,7 @@
  * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
  * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread_call.h>
@@ -242,7 +246,8 @@ struct apple80211_rssi_changed {
 	uint8_t rest[0xb4 - 0x12];
 } __attribute__((packed));
 _Static_assert(sizeof(struct apple80211_rssi_changed) == 0xb4 && offsetof(struct apple80211_rssi_changed, rssi) == 4 &&
-    offsetof(struct apple80211_rssi_changed, snr) == 0xc && offsetof(struct apple80211_rssi_changed, noise) == 0x10,
+    offsetof(struct apple80211_rssi_changed, per_core_known) == 0x08 && offsetof(struct apple80211_rssi_changed, snr) == 0x0c &&
+    offsetof(struct apple80211_rssi_changed, noise) == 0x10,
     "what IO80211.framework of 16.5 reads");
 
 #define NOISE_FLOOR             (-95)           /* ath11k: ATH11K_DEFAULT_NOISE_FLOOR */
@@ -254,23 +259,20 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+static uint64_t join_intent;                    /* station's current request generation */
+static bool join_pending;
 static bool assoc_told;                         /* event 9 has been posted for the 802.1X join under way (on association) */
 static uint8_t country[3];                      /* wifi_answers=1: the country code wifid set last (not told to the radio) */
 static bool country_set;
 
 /*
- * (2026-11-22) Boot-arg wifi_answers: 0 (the default) refuses what is not built, as before; 1 also takes wifid's
- * SET_PROPERTY (383: its heartbeat, external power state and app-aware parameters, every 5 s -- taken, nothing done)
- * and its COUNTRY_CODE (51: kept and given back, the radio's own regulatory setting left as it is), which it
- * otherwise retries every second, then every 30 s, for the whole run.
+ * wifi_answers=1  Take wifid's optional requests on Munch by default; 0 refuses them.
+ * Acknowledge SET_PROPERTY (383) and echo COUNTRY_CODE (51). The firmware keeps its own regulatory setting.
  */
 static bool
 answers(void)
 {
-	uint32_t on = 0;
-
-	PE_parse_boot_argn("wifi_answers", &on, sizeof(on));
-	return on != 0;
+	return hakios_wifi_option("wifi_answers") != 0;
 }
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
@@ -460,16 +462,21 @@ get(struct apple80211req *request)
 	}
 	case 11: {                              /* what the last scan heard, one access point a request; EIO: that was all */
 		struct hakios_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
-		unsigned index;
 		bool there;
 
 		if (bss == NULL) {
 			return ENOMEM;
 		}
-		lck_mtx_lock(&apple80211_lock);
-		index = result_next++;
-		lck_mtx_unlock(&apple80211_lock);
-		there = hakios_sta_heard(index, bss);
+		if (hakios_sta_settings()) {
+			there = hakios_sta_heard_next(bss);
+		} else {
+			unsigned index;
+
+			lck_mtx_lock(&apple80211_lock);
+			index = result_next++;
+			lck_mtx_unlock(&apple80211_lock);
+			there = hakios_sta_heard(index, bss);
+		}
 		error = there ? give_network(request, bss) : EIO;
 		kfree_data(bss, sizeof(*bss));
 		return error;
@@ -580,6 +587,12 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
+	bool settings = hakios_sta_settings();
+
+	if (settings && (asked->ssid_length > sizeof(what->ssid) || asked->channel_count > 400 || asked->name_count > 10)) {
+		error = EINVAL;
+		goto out;
+	}
 	if (asked->ssid_length <= sizeof(what->ssid)) {
 		what->ssid_length = (uint8_t)asked->ssid_length;
 		memcpy(what->ssid, asked->ssid, asked->ssid_length);
@@ -602,9 +615,11 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
-		lck_mtx_lock(&apple80211_lock);
-		result_next = 0;
-		lck_mtx_unlock(&apple80211_lock);
+		if (!settings) {
+			lck_mtx_lock(&apple80211_lock);
+			result_next = 0;
+			lck_mtx_unlock(&apple80211_lock);
+		}
 		error = hakios_sta_ask_scan(what);
 	}
 out:
@@ -656,7 +671,7 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked->key_length == 0 && enterprise(asked->auth_upper)) {
 		what->security = HAKIOS_STA_WPA2_8021X;         /* (the key comes later, from eapolclient: set_key()) */
 		strlcat(said, " (802.1X)", said_size);
-	} else if (asked->key_length == 0) {
+	} else if (asked->key_length == 0 && (asked->auth_upper == 0 || !hakios_sta_settings())) {
 		what->security = HAKIOS_STA_OPEN;
 	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
 		what->security = HAKIOS_STA_WPA2_PSK;
@@ -669,9 +684,11 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		error = EINVAL;
 		goto out;
 	}
-	lck_mtx_lock(&apple80211_lock);
-	join_result = 0;
-	lck_mtx_unlock(&apple80211_lock);
+	if (!hakios_sta_settings()) {
+		lck_mtx_lock(&apple80211_lock);
+		join_result = 0;
+		lck_mtx_unlock(&apple80211_lock);
+	}
 	error = hakios_sta_ask_join(what);
 out:
 	if (asked != NULL) {
@@ -782,6 +799,17 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 
 /* ---- events -------------------------------------------------------------------------------------------- */
 
+void
+hakios_apple80211_join_intent(uint64_t intent, bool pending)
+{
+	lck_mtx_lock(&apple80211_lock);
+	join_intent = intent;
+	join_pending = pending;
+	assoc_told = false;
+	join_result = 0;
+	lck_mtx_unlock(&apple80211_lock);
+}
+
 static void
 post(uint32_t code, const void *data, uint32_t length)
 {
@@ -800,45 +828,104 @@ post(uint32_t code, const void *data, uint32_t length)
 }
 
 /* While a network is joined: how it is heard, every few seconds. */
+static LCK_MTX_DECLARE(rssi_lock, &apple80211_lock_group);
 static thread_call_t rssi_call;
+static uintptr_t rssi_generation;
 static unsigned rssi_told;
 
 static void
-rssi_tick(__unused thread_call_param_t first, __unused thread_call_param_t second)
+post_rssi(int16_t rssi, bool enhanced)          /* rssi_lock held */
+{
+	struct apple80211_rssi_changed told = { .rssi_known = 1, .rssi = rssi, .snr_known = 1, .snr = rssi - NOISE_FLOOR,
+		                               .noise_known = 1, .noise = NOISE_FLOOR };
+
+	if (enhanced) {
+		if (rssi >= 0 || rssi < INT8_MIN) {
+			return;                         /* no valid beacon sample yet */
+		}
+		/* The station exposes its aggregate beacon RSSI. Match alioth's two-slot ABI. */
+		told.per_core_known = 1;
+		told.per_core[0] = told.per_core[1] = (int8_t)rssi;
+	}
+	post(EVENT_RSSI_CHANGED, &told, sizeof(told));
+	if (rssi_told < 4) {
+		rssi_told++;
+		printf("apple80211: told iOS how the network is heard: %d dBm (event %d)\n", told.rssi, EVENT_RSSI_CHANGED);
+	}
+}
+
+static void
+rssi_schedule(thread_call_param_t generation)  /* rssi_lock held */
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(RSSI_EVERY_SECONDS, NSEC_PER_SEC, &deadline);
+	thread_call_enter1_delayed(rssi_call, generation, deadline);
+}
+
+static void
+rssi_tick(__unused thread_call_param_t first, thread_call_param_t generation)
 {
 	struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
-	static struct apple80211_rssi_changed told;
-	uint64_t deadline;
-	bool joined;
+	bool enhanced = generation != NULL;
+	bool joined = false;
+	int16_t rssi = 0;
 
-	if (state == NULL) {
+	if (state != NULL) {
+		hakios_sta_state(state);
+		joined = state->phase == HAKIOS_STA_JOINED;
+		rssi = state->bss.rssi;
+		kfree_data(state, sizeof(*state));
+	}
+	lck_mtx_lock(&rssi_lock);
+	if (joined && (!enhanced || (uintptr_t)generation == rssi_generation)) {
+		post_rssi(rssi, enhanced);
+		rssi_schedule(generation);
+	}
+	lck_mtx_unlock(&rssi_lock);
+}
+
+static void
+rssi_link_changed(bool up, int16_t rssi)
+{
+	uint32_t enhanced = 0;
+
+	/* wifi_rssi_event=1: report synchronously at link-up (Munch kit default). */
+	PE_parse_boot_argn("wifi_rssi_event", &enhanced, sizeof(enhanced));
+	if (!up && enhanced == 0) {
 		return;
 	}
-	hakios_sta_state(state);
-	joined = state->phase == HAKIOS_STA_JOINED;
-	if (joined) {
-		bzero(&told, sizeof(told));
-		told.rssi_known = told.snr_known = told.noise_known = 1;
-		told.rssi = state->bss.rssi;
-		told.snr = (int16_t)(state->bss.rssi - NOISE_FLOOR);
-		told.noise = NOISE_FLOOR;
-		post(EVENT_RSSI_CHANGED, &told, sizeof(told));
-		if (rssi_told++ < 4) {
-			printf("apple80211: told iOS how the network is heard: %d dBm (event %d)\n", told.rssi, EVENT_RSSI_CHANGED);
+	lck_mtx_lock(&rssi_lock);
+	if (enhanced != 0) {
+		/* Invalidate a refresh already running when this link changes. */
+		rssi_generation++;
+	}
+	if (!up) {
+		if (rssi_call != NULL) {
+			thread_call_cancel(rssi_call);
+		}
+	} else {
+		if (rssi_call == NULL) {
+			rssi_call = thread_call_allocate(rssi_tick, NULL);
+		}
+		if (enhanced != 0) {
+			post_rssi(rssi, true);
+			if (rssi_call != NULL) {
+				rssi_schedule((thread_call_param_t)rssi_generation);
+			}
+		} else if (rssi_call != NULL) {
+			thread_call_enter(rssi_call);
 		}
 	}
-	kfree_data(state, sizeof(*state));
-	if (joined) {
-		clock_interval_to_deadline(RSSI_EVERY_SECONDS, NSEC_PER_SEC, &deadline);
-		thread_call_enter_delayed(rssi_call, deadline);
-	}
+	lck_mtx_unlock(&rssi_lock);
 }
 
 /* What the station side says has happened (drivers/wifi/hakios.sta.c calls this, on its thread or the station's). */
 void
-hakios_apple80211_event(enum hakios_sta_event event, int status)
+hakios_apple80211_event(enum hakios_sta_event event, int status, uint64_t intent)
 {
 	static unsigned said;
+	bool settings = hakios_sta_settings();
 
 	if (said < 200) {
 		said++;
@@ -865,6 +952,10 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 			break;
 		}
 		lck_mtx_lock(&apple80211_lock);
+		if (settings && intent != join_intent) {
+			lck_mtx_unlock(&apple80211_lock);
+			break;
+		}
 		join_result = 1;
 		assoc_told = true;
 		lck_mtx_unlock(&apple80211_lock);
@@ -877,6 +968,11 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		bool told;
 
 		lck_mtx_lock(&apple80211_lock);
+		if (settings && (intent != join_intent || (!join_pending && !assoc_told))) {
+			lck_mtx_unlock(&apple80211_lock);
+			break;
+		}
+		join_pending = false;
 		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
 		told = assoc_told;
 		assoc_told = false;
@@ -885,7 +981,7 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 			post(EVENT_ASSOC_DONE, NULL, 0);
 		} else if (status != 0) {
 			/* (association was said to be done: what fails after it is the link lost, not a join that failed) */
-			hakios_apple80211_event(HAKIOS_STA_LINK, status == 1 ? EIO : status);
+			hakios_apple80211_event(HAKIOS_STA_LINK, status == 1 ? EIO : status, intent);
 		}
 		break;
 	}
@@ -893,22 +989,34 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
 		struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
+		int16_t rssi = 0;
 
 		if (state != NULL) {
 			hakios_sta_state(state);
 			link.rssi = status == 1 ? state->bss.rssi : 0;
+			if (state->phase == HAKIOS_STA_JOINED) {
+				rssi = state->bss.rssi;
+			}
 			kfree_data(state, sizeof(*state));
+		}
+		if (settings && intent != 0) {
+			bool current;
+
+			lck_mtx_lock(&apple80211_lock);
+			current = intent == join_intent;
+			lck_mtx_unlock(&apple80211_lock);
+			if (!current) {
+				break;
+			}
+		}
+		if (status != 1) {
+			rssi_link_changed(false, 0);
 		}
 		post(EVENT_SSID_CHANGED, NULL, 0);
 		post(EVENT_BSSID_CHANGED, NULL, 0);
 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
 		if (status == 1) {
-			if (rssi_call == NULL) {
-				rssi_call = thread_call_allocate(rssi_tick, NULL);
-			}
-			if (rssi_call != NULL) {
-				thread_call_enter(rssi_call);
-			}
+			rssi_link_changed(true, rssi);
 		}
 		break;
 	}
@@ -980,6 +1088,14 @@ hakios_apple80211_ioctl(u_long command, void *data)
 
 	if (command != SIOCSA80211 && command != SIOCGA80211) {
 		return EOPNOTSUPP;
+	}
+	if (hakios_sta_settings()) {
+		if (memcmp(request->req_if_name, interface_name, sizeof("en0")) != 0) {
+			return ENXIO;
+		}
+		if (request->req_len != 0 && request->req_data == USER_ADDR_NULL) {
+			return EFAULT;
+		}
 	}
 	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);

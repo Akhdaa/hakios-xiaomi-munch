@@ -1,4 +1,8 @@
 /*
+ * printlndarling/hakios-thyme 4466627a72e62ee2c75e49bc3170d4abf6e21ae5 (MIT): dual-mic capture
+ * and SoundWire slot isolation. e404 dcc735af9320e042538f45c727f75f140ffba6c8:
+ * Munch TX1/TX2 port and lane values, codec clocks, and TX macro gain setup.
+ *
  * The phone's microphones, through the audio DSP. Every address and number below belongs to the
  * POCO X5 Pro (redwood), from Android's own live device tree, its mixer paths (fw-audio/android/)
  * and Xiaomi's kernel (hakios-s-oss, techpack/audio: asoc/codecs/bolero/, asoc/codecs/wcd938x/,
@@ -61,6 +65,8 @@
  * (no "qcom,bolero-version": the SoundWire mics' clocks in the TX macro, as on 2.0), and the codec's supplies are S4 and BoB,
  * on from boot. Its own mixer paths (mixer_paths_overlay_static.xml) record "handset-mic" from ADC1 into decimator 1
  * ("TX SMIC MUX1" ADC0, "ADC1 Volume" 6) and ADC4 (INP5) into decimator 0: the main microphone is the same path as here.
+ * munch_mic_dual=1  Selects the WCD938x two-channel handset route for mic=3/4 capture (default 0).
+ * The DSP captures both channels. The Darwin device still receives mono and the diagnostic recorder gets stereo.
  * With mic=1 touch was seen to stop there: the read of HCTL (a 1.6 block) never came back on its 1.5 master and held the
  * core and mic_lock (19 November; HCTL is now left alone below 1.6). Every step logs how the touch thread is doing.
  * From the OnePlus 8 Pro's port (dekefake/hackios-op8pro, the same SoC), kept here: never vote the VA core clock (0x30b) nor write the VA macro's
@@ -880,6 +886,7 @@ codec_look(void)
 #define WCD_ANA_BIAS                    0x3001
 #define WCD_ANA_TX_CH1                  0x300e
 #define WCD_ANA_TX_CH2                  0x300f
+#define WCD_ANA_TX_CH4                  0x3011
 #define WCD_ANA_MICB1                   0x3022
 #define WCD_ANA_MICB2                   0x3023
 #define WCD_ANA_MICB3                   0x3025
@@ -897,6 +904,7 @@ codec_look(void)
 #define WCD_HPH_REFBUFF_UHQA_CTL        0x30dd
 #define WCD_HPH_SURGE_HPHLR_SURGE_EN    0x30e2
 #define WCD_SLEEP_CTL                   0x3103
+#define WCD_TX_NEW_AMIC_MUX_CFG         0x3127
 #define WCD_LDORXTX_CONFIG              0x312a
 #define WCD_HPH_NEW_INT_RDAC_GAIN_CTL   0x3132
 #define WCD_HPH_NEW_INT_RDAC_HD2_CTL_L  0x3140
@@ -907,6 +915,7 @@ codec_look(void)
 #define WCD_CDC_ANA_CLK_CTL             0x3408
 #define WCD_CDC_DIG_CLK_CTL             0x3409
 #define WCD_CDC_TX_ANA_MODE_0_1         0x3410
+#define WCD_CDC_TX_ANA_MODE_2_3         0x3411
 #define WCD_CDC_ANA_TX_CLK_CTL          0x3417
 #define WCD_CDC_REQ_CTL                 0x3457
 #define WCD_CDC_DMIC_CTL                0x345b
@@ -1060,57 +1069,79 @@ static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic
  */
 static uint32_t kona_port;
 static uint32_t mport = 1, port_si = 0xff, port_off1 = 0, port_lane = 1;
+static bool dual_requested, dual_capture;
 
 static bool
-port_config(uint8_t bank, bool first)
+port_config_one(uint8_t bank, uint8_t codec_port, uint32_t master_port, uint8_t channels,
+    uint8_t codec_interval, uint8_t master_interval, uint8_t off1, uint8_t lane)
 {
-	uint8_t codec_interval = main_timing ? 7 : 3, master_interval = 7;
-	uint8_t off1 = (uint8_t)port_off1, lane = (uint8_t)port_lane;
 	char what[96];
 
-	if (port_si != 0xff) {
-		codec_interval = master_interval = (uint8_t)port_si;
+	write_id = write_id < 14 ? write_id + 1 : 0;
+	swr_write(codec_device, SWRS_DP_CHANNEL_ENABLE_BANK(codec_port, bank), channels, write_id);
+	write_id = write_id < 14 ? write_id + 1 : 0;
+	swr_write(codec_device, SWRS_DP_SAMPLE_CONTROL_1_BANK(codec_port, bank), codec_interval, write_id);
+	write_id = write_id < 14 ? write_id + 1 : 0;
+	swr_write(codec_device, SWRS_DP_SAMPLE_CONTROL_2_BANK(codec_port, bank), 0, write_id);
+	write_id = write_id < 14 ? write_id + 1 : 0;
+	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(codec_port, bank), off1, write_id);
+	write_id = write_id < 14 ? write_id + 1 : 0;
+	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_2_BANK(codec_port, bank), 0, write_id);
+	write_id = write_id < 14 ? write_id + 1 : 0;
+	swr_write(codec_device, SWRS_DP_LANE_CONTROL_BANK(codec_port, bank), lane, write_id);
+	if (dual_capture) {
+		note("mic: codec DP%u, master port %u, bank %u: mask %#x, interval %u, offset %u, lane %u\n",
+		    codec_port + 1, master_port, bank, channels, codec_interval, off1, lane);
+		snprintf(what, sizeof(what), "DP_PORT_CTRL (port %u): mask %#x, offsets %u 0, interval %u",
+		    master_port, channels, off1, master_interval);
+	} else {
+		note("mic: the codec's data port 1, bank %u: channel 1 on, sample interval %u, offsets %u 0, lane %u\n",
+		    bank, codec_interval, off1, lane);
+		snprintf(what, sizeof(what), "DP_PORT_CTRL (port %u): channel 1, offsets %u 0, interval %u",
+		    master_port, off1, master_interval);
 	}
-	/* the codec's side (swrm_apply_port_config() first: the devices' clock halved in that bank) */
-	if (first) {
-		to_all(SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(bank), 0x01);
-	}
-	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_CHANNEL_ENABLE_BANK(0, bank), 0x01, write_id);
-	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_SAMPLE_CONTROL_1_BANK(0, bank), codec_interval, write_id);
-	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_SAMPLE_CONTROL_2_BANK(0, bank), 0, write_id);
-	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(0, bank), off1, write_id);
-	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_2_BANK(0, bank), 0, write_id);
-	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_LANE_CONTROL_BANK(0, bank), lane, write_id);
-	note("mic: the codec's data port 1, bank %u: channel 1 on, sample interval %u, offsets %u 0, lane %u\n", bank, codec_interval,
-	    off1, lane);
-	snprintf(what, sizeof(what), "DP_PORT_CTRL (port %u): channel 1, offsets %u 0, interval %u", mport, off1, master_interval);
-	if (!put(&tx_swr, what, SWRM_DP_PORT_CTRL_BANK(mport, bank),
+	if (!put(&tx_swr, what, SWRM_DP_PORT_CTRL_BANK(master_port, bank),
 	         /* offset1 in bits 8-15, offset2 in 16-23 (swr-mstr-ctrl.c / Linux qcom.c SWRM_DP_PORT_CTRL_OFFSET1_SHFT 8, as
 	          * hakios-alioth writes it); until 20 November offset1 went into offset2's field, so the master took the samples
 	          * one slot before the codec put them: exact zeros */
-	         0x01u << 24 | 0u << 16 | (uint32_t)off1 << 8 | master_interval, 0xffffffff) ||
-	    !put(&tx_swr, "DP_SAMPLECTRL2", SWRM_DP_SAMPLECTRL2_BANK(mport, bank), 0, 0xff) ||
-	    !put(&tx_swr, "DP_PORT_CTRL_2: the lane", SWRM_DP_PORT_CTRL_2_BANK(mport, bank), lane, 0xff)) {
+	         (uint32_t)channels << 24 | (uint32_t)off1 << 8 | master_interval, 0xffffffff) ||
+	    !put(&tx_swr, "DP_SAMPLECTRL2", SWRM_DP_SAMPLECTRL2_BANK(master_port, bank), 0, 0xff) ||
+	    !put(&tx_swr, "DP_PORT_CTRL_2: the lane", SWRM_DP_PORT_CTRL_2_BANK(master_port, bank), lane, 0xff)) {
 		return false;
 	}
 	if (kona_port) {
 		return true;    /* (hstart/hstop 0xFF in kona's table: not written) */
 	}
 	/* (it reads 0 back on the phone whatever is written; Android writes it and never reads it) */
-	return put(&tx_swr, "DP_PORT_HCTRL: hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(mport, bank), 0xf0, 0);
+	return put(&tx_swr, "DP_PORT_HCTRL: hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(master_port, bank), 0xf0, 0);
+}
+
+static bool
+port_config(uint8_t bank, bool first)
+{
+	if (first) {
+		to_all(SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(bank), 0x01);
+	}
+	if (dual_capture) {
+		/* e404 TX1 / TX2. ADC1 and ADC4 have distinct lanes and offsets. */
+		return port_config_one(bank, 0, 2, 0x01, 1, 1, 1, 0) &&
+		       port_config_one(bank, 1, 3, 0x02, 1, 1, 0, 1);
+	}
+	uint8_t codec_interval = main_timing ? 7 : 3, master_interval = 7;
+	if (port_si != 0xff) {
+		codec_interval = master_interval = (uint8_t)port_si;
+	}
+	return port_config_one(bank, 0, mport, 0x01, codec_interval, master_interval,
+	    (uint8_t)port_off1, (uint8_t)port_lane);
 }
 
 static bool
 datapath_on(void)
 {
-	/* the codec's TX clock rate: "9.6 MHz" (0) in both banks; "4.8 MHz" (1) for mic_main=1 */
-	uint8_t current = 0, bank, rate = main_timing ? 1 : 0;
+	/* e404 selects 4.8 MHz on the codec from the active ADC modes. The master sums the
+	 * two 4.8 MHz port requests and runs the bus at 9.6 MHz. */
+	bool half_rate = main_timing && !dual_capture;
+	uint8_t current = 0, bank, rate = (half_rate || dual_capture) ? 1 : 0;
 	uint32_t frame;
 
 	/* wcd938x_codec_enable_adc(): the codec's TX clock rate in the bank about to be used */
@@ -1130,9 +1161,9 @@ datapath_on(void)
 	 * 50 rows, 16 columns; the bus at 9.6 MHz: MCLK / 1, "ssp period" 9.6 MHz x 2 / (50 x 16 x 4000) = 6
 	 * (mic_main=1: 4.8 MHz, MCLK / 2, 3)
 	 */
-	frame = (swr_rd(SWRM_MCP_FRAME_CTRL_BANK(bank)) & ~0xff07ffu) | 1u << 3 | 7u | (main_timing ? 1u : 0u) << 8 |
-	    (main_timing ? 3u - 1 : 6u - 1) << 16;
-	if (!put(&tx_swr, main_timing ? "MCP_FRAME_CTRL (the bank to come): 50 x 16, MCLK / 2" :
+	frame = (swr_rd(SWRM_MCP_FRAME_CTRL_BANK(bank)) & ~0xff07ffu) | 1u << 3 | 7u | (half_rate ? 1u : 0u) << 8 |
+	    (half_rate ? 3u - 1 : 6u - 1) << 16;
+	if (!put(&tx_swr, half_rate ? "MCP_FRAME_CTRL (the bank to come): 50 x 16, MCLK / 2" :
 	    "MCP_FRAME_CTRL (the bank to come): 50 x 16, MCLK / 1", SWRM_MCP_FRAME_CTRL_BANK(bank), frame, 0xff07ff)) {
 		return false;
 	}
@@ -1150,14 +1181,30 @@ datapath_on(void)
 	for (uint8_t b = 0; b < 2; b++) {
 		uint8_t v[6] = { 0 };
 
-		(void)swr_read(codec_device, SWRS_DP_CHANNEL_ENABLE_BANK(0, b), &v[0]);
-		(void)swr_read(codec_device, SWRS_DP_SAMPLE_CONTROL_1_BANK(0, b), &v[1]);
-		(void)swr_read(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(0, b), &v[2]);
-		(void)swr_read(codec_device, SWRS_DP_LANE_CONTROL_BANK(0, b), &v[3]);
+		bool dp1_readback = swr_read(codec_device, SWRS_DP_CHANNEL_ENABLE_BANK(0, b), &v[0]);
+		dp1_readback &= swr_read(codec_device, SWRS_DP_SAMPLE_CONTROL_1_BANK(0, b), &v[1]);
+		dp1_readback &= swr_read(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(0, b), &v[2]);
+		dp1_readback &= swr_read(codec_device, SWRS_DP_LANE_CONTROL_BANK(0, b), &v[3]);
 		(void)swr_read(codec_device, SWRS_SCP_FRAME_CTRL_BANK(b), &v[4]);
 		(void)swr_read(codec_device, SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(b), &v[5]);
 		note("mic: the codec's DP1, bank %u: channels %#x, interval %u, offset %u, lane %u; frame %#x, div2 %#x\n", b, v[0], v[1],
 		    v[2], v[3], v[4], v[5]);
+		if (dual_capture) {
+			uint8_t mask = 0, interval = 0, offset = 0, lane = 0;
+
+			if (!dp1_readback || v[0] != 1 || v[1] != 1 || v[2] != 1 || v[3] != 0 ||
+			    !swr_read(codec_device, SWRS_DP_CHANNEL_ENABLE_BANK(1, b), &mask) ||
+			    !swr_read(codec_device, SWRS_DP_SAMPLE_CONTROL_1_BANK(1, b), &interval) ||
+			    !swr_read(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(1, b), &offset) ||
+			    !swr_read(codec_device, SWRS_DP_LANE_CONTROL_BANK(1, b), &lane) ||
+			    mask != 2 || interval != 1 || offset != 0 || lane != 1) {
+				say("mic: dual SoundWire readback mismatch in bank %u\n", b);
+				broken = true;
+				return false;
+			}
+			note("mic: codec DP2 bank %u readback: channels %#x, interval %u, offset %u, lane %u\n",
+			    b, mask, interval, offset, lane);
+		}
 	}
 	{
 		uint8_t status = 0, control = 0, dp_int = 0, dp_ctl = 0;
@@ -1175,20 +1222,48 @@ datapath_on(void)
 /* "MIC BIAS1" (wcd938x_micbias_control(MICB_ENABLE)), then ADC1's request (wcd938x_enable_req()) in "low power" mode */
 static uint32_t mic_dec = 1;           /* the TX macro's decimator for the microphone (see the decimator's block below) */
 
+static uint32_t
+primary_decimator(void)
+{
+	return dual_capture ? 1 : mic_dec;
+}
+
 static bool
 adc1_on(void)
 {
+	uint32_t dec = primary_decimator();
+
 	return codec_bits(WCD_CDC_DIG_CLK_CTL, 0xf0, 0xf0) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB1_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_MICB3_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB4_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_ANA_MICB1, 0xc0, (test_bits & 1) ? 0x00 : 0x40) &&
 	       /* "ADC1 Volume" 6 (Xiaomi's mixer paths); 20 with decimator 0 (kona's "main-mic", hakios-alioth's) */
-	       codec_bits(WCD_ANA_TX_CH1, 0x1f, mic_dec == 0 ? 20 : 6) &&
+	       codec_bits(WCD_ANA_TX_CH1, 0x1f, dec == 0 ? 20 : 6) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
 	       /* ADC1 low power (5); NORMAL (3, mainline's default) with decimator 0, as hakios-alioth */
-	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, mic_dec == 0 ? 0x03 : 0x05) &&
+	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, dec == 0 ? 0x03 : 0x05) &&
 	       codec_bits(WCD_CDC_DIG_CLK_CTL, 0x10, 0x10) && codec_bits(WCD_ANA_TX_CH2, 0x40, (test_bits & 2) ? 0x40 : 0x00);
+}
+
+static bool
+adc4_on(void)
+{
+	return codec_bits(WCD_CDC_DIG_CLK_CTL, 0xf0, 0xf0) &&
+	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
+	       codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) &&
+	       codec_bits(WCD_MICB4_TEST_CTL_2, 0x01, 0x01) &&
+	       codec_bits(WCD_TX_NEW_AMIC_MUX_CFG, 0x20, 0x00) &&
+	       codec_bits(WCD_ANA_MICB4, 0xc0, (test_bits & 1) ? 0x00 : 0x40) &&
+	       codec_bits(WCD_ANA_TX_CH4, 0x1f, 6) &&
+	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) &&
+	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
+	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) &&
+	       codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
+	       codec_bits(WCD_ANA_TX_CH4, 0x20, 0x20) &&
+	       codec_bits(WCD_CDC_TX_ANA_MODE_2_3, 0xf0, 0x50) &&
+	       codec_bits(WCD_CDC_DIG_CLK_CTL, 0x80, 0x80) &&
+	       codec_bits(WCD_ANA_TX_CH4, 0x20, (test_bits & 2) ? 0x20 : 0x00);
 }
 
 /* ---- the TX macro's decimator 1 ------------------------------------------------------------------------- */
@@ -1206,13 +1281,20 @@ adc1_on(void)
  * 20 and ADC1 in NORMAL mode. Boot-arg mic_dec=0|1 picks it (mic_dec is declared above adc1_on()). The names keep
  * decimator 1's.
  */
-#define TX_ADC_MUX1_CFG0                (0x100 + 8 * mic_dec)
-#define TX_ADC_MUX1_CFG1                (0x104 + 8 * mic_dec)
-#define TX1_PATH_CTL                    (0x400 + 0x80 * mic_dec)
-#define TX1_PATH_CFG0                   (0x404 + 0x80 * mic_dec)
-#define TX1_VOL_CTL                     (0x40c + 0x80 * mic_dec)
-#define TX1_PATH_SEC2                   (0x418 + 0x80 * mic_dec)
-#define TX1_PATH_SEC7                   (0x42c + 0x80 * mic_dec)
+#define TX_ADC_MUX1_CFG0                (0x100 + 8 * primary_decimator())
+#define TX_ADC_MUX1_CFG1                (0x104 + 8 * primary_decimator())
+#define TX1_PATH_CTL                    (0x400 + 0x80 * primary_decimator())
+#define TX1_PATH_CFG0                   (0x404 + 0x80 * primary_decimator())
+#define TX1_VOL_CTL                     (0x40c + 0x80 * primary_decimator())
+#define TX1_PATH_SEC2                   (0x418 + 0x80 * primary_decimator())
+#define TX1_PATH_SEC7                   (0x42c + 0x80 * primary_decimator())
+#define TX_ADC_MUX0_CFG0                0x100
+#define TX_ADC_MUX0_CFG1                0x104
+#define TX0_PATH_CTL                    0x400
+#define TX0_PATH_CFG0                   0x404
+#define TX0_VOL_CTL                     0x40c
+#define TX0_PATH_SEC2                   0x418
+#define TX0_PATH_SEC7                   0x42c
 
 #define VA_CORE_ID_0                    0x0c0
 #define VA_CORE_ID_1                    0x0c4
@@ -1266,6 +1348,8 @@ static bool
 dec1_on(void)
 {
 	uint32_t cfg0;
+	uint32_t dec = primary_decimator();
+	uint32_t input = dual_capture ? 1 : smic_input;
 	const uint32_t regs[] = {
 		TX_TOP_CSR_SWR_CTRL, TX_SWR_MIC0_CTL, TX_SWR_MIC1_CTL, TX_SWR_MIC2_CTL, TX_SWR_MIC2_CTL + 4, TX_SWR_MIC2_CTL + 8,
 		TX_SWR_MIC2_CTL + 12, TX_ADC_MUX1_CFG0, TX_ADC_MUX1_CFG1, TX1_PATH_CTL, TX1_PATH_SEC7, TX1_PATH_CFG0, TX1_PATH_SEC2,
@@ -1276,12 +1360,12 @@ dec1_on(void)
 		found_dec[i] = get(&tx_macro, "(as found)", dec_regs[i]);
 	}
 	dec_taken = true;
-	say("mic: decimator %u (TX SMIC MUX%u, TX_CDC_DMA_TX_3 channel bit %u)\n", mic_dec, mic_dec, mic_dec);
+	say("mic: decimator %u (TX SMIC MUX%u, TX_CDC_DMA_TX_3 channel bit %u)\n", dec, dec, dec);
 	/* (decimator 0: tx_macro_component_probe() sets its TX_PATH_SEC7 [5:0] to 0xa; from hakios-alioth) */
-	if ((mic_dec == 0 && !put_bits(&tx_macro, "TX0_TX_PATH_SEC7: 0xa (tx_macro_component_probe())", TX1_PATH_SEC7, 0x3f, 0x0a)) ||
+	if ((dec == 0 && !put_bits(&tx_macro, "TX0_TX_PATH_SEC7: 0xa (tx_macro_component_probe())", TX1_PATH_SEC7, 0x3f, 0x0a)) ||
 	    !put_bits(&tx_macro, "TX1_TX_PATH_CFG0: an analog mic", TX1_PATH_CFG0, 0x80, 0x00) ||
-	    !put_bits(&tx_macro, smic_input == 1 ? "ADC_MUX1_CFG0: SWR_MIC0" : "ADC_MUX1_CFG0: ANOTHER INPUT (mic_input)", TX_ADC_MUX1_CFG0,
-	    0x0f, smic_input & 0x0f) ||
+	    !put_bits(&tx_macro, input == 1 ? "ADC_MUX1_CFG0: SWR_MIC0" : "ADC_MUX1_CFG0: ANOTHER INPUT (mic_input)", TX_ADC_MUX1_CFG0,
+	    0x0f, input & 0x0f) ||
 	    !put_bits(&tx_macro, "ADC_MUX1_CFG1: SWR_MIC", TX_ADC_MUX1_CFG1, 0x03, 0x01) ||
 	    !put_bits(&tx_macro, "TX1_TX_PATH_CTL: 48 kHz", TX1_PATH_CTL, 0x0f, 0x04) ||
 	    /* PRE_PMU: the decimator's mode (0), its PGA muted */
@@ -1356,6 +1440,74 @@ dec1_off(void)
 	dec_taken = false;
 }
 
+static const uint32_t dec0_regs[] = {
+	TX_ADC_MUX0_CFG0, TX_ADC_MUX0_CFG1, TX0_PATH_CTL, TX0_PATH_CFG0, TX0_VOL_CTL, TX0_PATH_SEC2, TX0_PATH_SEC7,
+};
+static uint32_t found_dec0[sizeof(dec0_regs) / sizeof(dec0_regs[0])];
+static bool dec0_taken;
+static uint8_t hpf_cut_off0;
+
+static bool
+dec0_on(void)
+{
+	for (size_t i = 0; i < sizeof(dec0_regs) / sizeof(dec0_regs[0]); i++) {
+		found_dec0[i] = get(&tx_macro, "(DEC0 as found)", dec0_regs[i]);
+	}
+	dec0_taken = true;
+	if (!put_bits(&tx_macro, "TX0_TX_PATH_SEC7: 0xa (Kona TX macro init)", TX0_PATH_SEC7, 0x3f, 0x0a) ||
+	    !put_bits(&tx_macro, "TX0_TX_PATH_CFG0: analog mic", TX0_PATH_CFG0, 0x80, 0x00) ||
+	    !put_bits(&tx_macro, "ADC_MUX0_CFG0: ADC3 (codec ADC4)", TX_ADC_MUX0_CFG0, 0x0f, 4) ||
+	    !put_bits(&tx_macro, "ADC_MUX0_CFG1: SWR_MIC", TX_ADC_MUX0_CFG1, 0x03, 0x01) ||
+	    !put_bits(&tx_macro, "TX0_TX_PATH_CTL: 48 kHz", TX0_PATH_CTL, 0x0f, 0x04) ||
+	    !put_bits(&tx_macro, "TX0_TX_PATH_CFG0: mode 0", TX0_PATH_CFG0, 0x06, 0x00) ||
+	    !put_bits(&tx_macro, "TX0_TX_PATH_CTL: muted", TX0_PATH_CTL, 0x10, 0x10) ||
+	    !put_bits(&tx_macro, "TX0_TX_PATH_CTL: on", TX0_PATH_CTL, 0x20, 0x20)) {
+		return false;
+	}
+	hpf_cut_off0 = (get(&tx_macro, "TX0_TX_PATH_CFG0", TX0_PATH_CFG0) & 0x60) >> 5;
+	if (hpf_cut_off0 != 2) {
+		if (!put_bits(&tx_macro, "TX0_TX_PATH_CFG0: high-pass 150 Hz", TX0_PATH_CFG0, 0x60, 2u << 5) ||
+		    !put_bits(&tx_macro, "TX0_TX_PATH_SEC2: filter gate", TX0_PATH_SEC2, 0x03, 0x02)) {
+			return false;
+		}
+		sleep_ms(6);
+		if (!put_bits(&tx_macro, "TX0_TX_PATH_SEC2", TX0_PATH_SEC2, 0x02, 0x00)) {
+			return false;
+		}
+	}
+	return put(&tx_macro, "TX0_TX_VOL_CTL: 0 dB", TX0_VOL_CTL, found_dec0[4], 0xff);
+}
+
+static bool
+dec0_unmute(void)
+{
+	return put_bits(&tx_macro, "TX0_TX_PATH_CTL: unmuted", TX0_PATH_CTL, 0x10, 0x00);
+}
+
+static bool
+dec0_settled(void)
+{
+	return codec_bits(WCD_ANA_TX_CH4, 0x20, (test_bits & 2) ? 0x20 : 0x00) &&
+	       put_bits(&tx_macro, "TX0_TX_PATH_CFG0: high-pass as it was", TX0_PATH_CFG0, 0x60, (uint32_t)hpf_cut_off0 << 5) &&
+	       put_bits(&tx_macro, "TX0_TX_PATH_SEC2: filter gate", TX0_PATH_SEC2, 0x03, 0x02) &&
+	       (spin_us(21), put_bits(&tx_macro, "TX0_TX_PATH_SEC2", TX0_PATH_SEC2, 0x03, 0x01));
+}
+
+static void
+dec0_off(void)
+{
+	if (!dec0_taken) {
+		return;
+	}
+	broken = false;
+	(void)put_bits(&tx_macro, "TX0_TX_PATH_CTL: muted", TX0_PATH_CTL, 0x10, 0x10);
+	(void)put_bits(&tx_macro, "TX0_TX_PATH_CTL: off", TX0_PATH_CTL, 0x20, 0x00);
+	for (size_t i = 0; i < sizeof(dec0_regs) / sizeof(dec0_regs[0]); i++) {
+		(void)put(&tx_macro, "(DEC0 put back as found)", dec0_regs[i], found_dec0[i], 0);
+	}
+	dec0_taken = false;
+}
+
 static void
 va_mic_off(void)
 {
@@ -1402,11 +1554,14 @@ va_mic_off(void)
 #define MIC_SESSION                             2               /* (the speakers' is 1) */
 #define MIC_STREAM_PORT                         (MIC_SESSION << 8 | 1)
 #define READ_TOKEN                              0x40000000u     /* | the period */
+#define PCM_CHANNEL_FL                          1
+#define PCM_CHANNEL_FR                          2
 #define PCM_CHANNEL_FC                          3
 #define MIC_RATE                                48000
 #define MIC_PERIODS                             8
-#define MIC_PERIOD_FRAMES                       960             /* 20 ms, one channel of 16 bits */
-#define MIC_PERIOD_BYTES                        (MIC_PERIOD_FRAMES * 2)
+#define MIC_PERIOD_FRAMES                       960             /* 20 ms */
+#define MIC_PERIOD_BYTES                        (MIC_PERIOD_FRAMES * sizeof(int16_t))
+_Static_assert(2 * MIC_PERIOD_BYTES <= 4096, "stereo period fits in a DSP slot");
 
 static uintptr_t mic_memory;
 static uint64_t mic_address;
@@ -1443,7 +1598,7 @@ static bool
 mic_read(unsigned period)
 {
 	uint32_t read[5] = { (uint32_t)(mic_address + 4096 * period), (uint32_t)((mic_address + 4096 * period) >> 32),
-		             mic_map_handle, MIC_PERIOD_BYTES, period };
+		             mic_map_handle, MIC_PERIOD_BYTES * (dual_capture ? 2 : 1), period };
 
 	return hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, READ_TOKEN | period, ASM_DATA_CMD_READ_V2, read, sizeof(read), 0, NULL);
 }
@@ -1499,6 +1654,11 @@ dsp_path_on(void)
 	struct hakios_apr_answer answer = { 0 };
 	uint32_t bytes = 0;
 
+	if (dual_capture) {
+		encoder.channels = open.channels = 2;
+		encoder.map[0] = open.map[0] = PCM_CHANNEL_FL;
+		encoder.map[1] = open.map[1] = PCM_CHANNEL_FR;
+	}
 	memory_taken = hakios_audio_dsp_memory(&mic_memory, &mic_address, &bytes);
 	if (!memory_taken || bytes < MIC_PERIODS * 4096) {
 		say("mic: no memory the DSP can see\n");
@@ -1532,7 +1692,7 @@ dsp_path_on(void)
 		say("mic: the stream's format: REFUSED OR NO ANSWER (%#x %#x)\n", answer.opcode, answer.words[1]);
 		return false;
 	}
-	say("mic: the stream's format: 1 channel of 16 bits at 48 kHz: done\n");
+	say("mic: the stream's format: %u channel%s of 16 bits at 48 kHz: done\n", encoder.channels, dual_capture ? "s" : "");
 	if (!hakios_adsp_apr(APR_SVC_ADM, MIC_PORT, 0, ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), APR_WAIT_MS, &answer)) {
 		hold_dsp_path("open the microphone device path");
 		return false;
@@ -1544,25 +1704,31 @@ dsp_path_on(void)
 	mic_copp_open = true;
 	mic_copp = answer.words[1] & 0xffff;
 	route.copp[0] = (uint16_t)mic_copp;
-	say("mic: the device path from port %#x is open: COPP %u (live recording, no processing, 1 channel, 16 bits, 48 kHz)\n",
-	    MIC_PORT, mic_copp);
+	say("mic: the device path from port %#x is open: COPP %u (live recording, no processing, %u channel%s, 16 bits, 48 kHz)\n",
+	    MIC_PORT, mic_copp, open.channels, dual_capture ? "s" : "");
 	return command("the device path routed to session 2", APR_SVC_ADM, ADM_CMD_MATRIX_MAP_ROUTINGS_V5, &route, sizeof(route), 0,
 	           NULL);
 }
 
-/* the codec DMA port: TX_CDC_DMA_TX_3, one channel of 16 bits at 48 kHz from decimator 1 */
+/* The codec DMA port: TX_CDC_DMA_TX_3, 16 bits per channel at 48 kHz. */
 static bool
 dsp_port_on(void)
 {
 	struct {
 		uint32_t version, rate;
 		uint16_t bits, format, channels, mask;
-	} __attribute__((packed)) config = { 1, MIC_RATE, 16, 0, 1, (uint16_t)(1u << mic_dec) };
+	} __attribute__((packed)) config = { 1, MIC_RATE, 16, 0, 1, (uint16_t)(1u << primary_decimator()) };
 	uint16_t start[2] = { MIC_PORT, 0 };
+	const char *description = mic_dec == 0 ?
+	    "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator 0" :
+	    "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator 1";
 
-	if (!afe_port_param(AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_CODEC_DMA_CONFIG, &config, sizeof(config),
-	    mic_dec == 0 ? "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator 0" :
-	    "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator 1")) {
+	if (dual_capture) {
+		config.channels = 2;
+		config.mask = 0x3;
+		description = "the port TX_CDC_DMA_TX_3 (0xb037): 2 channels of 16 bits at 48 kHz, decimator mask 0x3";
+	}
+	if (!afe_port_param(AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_CODEC_DMA_CONFIG, &config, sizeof(config), description)) {
 		return false;
 	}
 	bool started = command("the port 0xb037, started", APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
@@ -1736,6 +1902,43 @@ static const struct cdevsw mic_cdevsw = {
 
 static uint32_t mic_secs = 10;
 
+static bool
+decimators_ready(bool settle)
+{
+	if (settle) {
+		return dec1_settled() && (!dual_capture || dec0_settled());
+	}
+	return dec1_unmute() && (!dual_capture || dec0_unmute());
+}
+
+struct mic_levels {
+	uint64_t squares;
+	int64_t sum;
+	uint32_t peak;
+};
+
+static void
+measure_sample(struct mic_levels *stats, int32_t sample)
+{
+	uint32_t absolute = (uint32_t)(sample < 0 ? -sample : sample);
+
+	stats->sum += sample;
+	stats->squares += (uint64_t)((int64_t)sample * sample);
+	stats->peak = MAX(stats->peak, absolute);
+}
+
+static uint32_t
+mic_rms(const struct mic_levels *stats, uint32_t frames)
+{
+	uint64_t mean_square = stats->squares / frames;
+	uint32_t rms = 0;
+
+	while ((uint64_t)(rms + 1) * (rms + 1) <= mean_square) {
+		rms++;
+	}
+	return rms;
+}
+
 /*
  * The stream run, read for mic_secs (for_darwin: while Darwin has the device open): how loud it is, every
  * second (for Darwin: the first three, then every 30th); into the recording with rec_sound_mic=1; for
@@ -1745,9 +1948,11 @@ static uint32_t mic_secs = 10;
 static bool
 listen(bool for_darwin, uint32_t close_at_start)
 {
-	uint32_t run[3] = { 0, 0, 0 }, frames = 0, seconds = 0, peak = 0, periods = 0, empty = 0;
-	int64_t sum = 0;
-	uint64_t squares = 0;
+	uint32_t run[3] = { 0, 0, 0 }, frames = 0, seconds = 0, periods = 0, empty = 0, crossings = 0;
+	struct mic_levels mixed = {0}, tracks[2] = {0};
+	int16_t previous = 0;
+	bool have_previous = false;
+	unsigned channels = dual_capture ? 2 : 1;
 	unsigned next = 0;
 	bool unmuted = false, settled = false, tapping = false, failed = false;
 	uint64_t began = mach_absolute_time(), now, elapsed_ms, heard_ms = 0;
@@ -1777,14 +1982,20 @@ listen(bool for_darwin, uint32_t close_at_start)
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &now);
 		elapsed_ms = now / NSEC_PER_MSEC;
 		if (!unmuted && elapsed_ms >= 200) {            /* TX_MACRO_AMIC_UNMUTE_DELAY_MS */
-			unmuted = dec1_unmute();
+			unmuted = decimators_ready(false);
 		}
 		if (!settled && elapsed_ms >= 300) {            /* TX_MACRO_AMIC_HPF_DELAY_MS */
-			settled = dec1_settled();
+			settled = decimators_ready(true);
 		}
 		/* stopping ends both diagnostic and Darwin recordings before orderly DSP shutdown. */
 		if (stopping || broken || (for_darwin ?
 		    __atomic_load_n(&darwin_closes, __ATOMIC_ACQUIRE) != close_at_start : elapsed_ms >= mic_secs * 1000ull)) {
+			break;
+		}
+		/* Satellite voice needs the same AFE port in mono. The mic thread restarts
+		 * the dual stream when the call releases it and Darwin still has it open. */
+		if (for_darwin && dual_capture && __atomic_load_n(&voice_wanted, __ATOMIC_ACQUIRE)) {
+			say("mic: pausing dual capture for satellite voice\n");
 			break;
 		}
 		if (tap == 1 && elapsed_ms >= 2000 && elapsed_ms < 3000) {
@@ -1807,10 +2018,12 @@ listen(bool for_darwin, uint32_t close_at_start)
 		OSBitAndAtomic(~(1u << next), &read_ready);
 		{
 			int16_t *samples = (int16_t *)(mic_memory + 4096 * next);
-			uint32_t got = read_sizes[next] / 2;
+			uint32_t got = read_sizes[next] / (sizeof(*samples) * channels);
+			int16_t downmix[MIC_PERIOD_FRAMES];
+			const int16_t *mono = samples;
 			int16_t stereo[2 * 240];
 
-			for (vm_offset_t line = (vm_offset_t)samples; line < (vm_offset_t)samples + MIC_PERIOD_BYTES; line += 64) {
+			for (vm_offset_t line = (vm_offset_t)samples; line < (vm_offset_t)samples + MIC_PERIOD_BYTES * channels; line += 64) {
 				__asm__ volatile ("dc ivac, %0" : : "r" (line));
 			}
 			__asm__ volatile ("dsb sy");
@@ -1819,26 +2032,40 @@ listen(bool for_darwin, uint32_t close_at_start)
 			if (got != 0) {
 				heard_ms = elapsed_ms;
 			}
-			for (uint32_t i = 0; i < got; i++) {
-				int32_t v = samples[i];
-				uint32_t a = (uint32_t)(v < 0 ? -v : v);
+			if (dual_capture) {
+				for (uint32_t i = 0; i < got; i++) {
+					int32_t left = samples[2 * i], right = samples[2 * i + 1];
 
-				sum += v;
-				squares += (uint64_t)((int64_t)v * v);
-				peak = a > peak ? a : peak;
+					measure_sample(&tracks[0], left);
+					measure_sample(&tracks[1], right);
+					downmix[i] = (int16_t)((left + right) / 2);
+					if (have_previous && ((downmix[i] < 0) != (previous < 0))) {
+						crossings++;
+					}
+					previous = downmix[i];
+					have_previous = true;
+				}
+				mono = downmix;
+			}
+			for (uint32_t i = 0; i < got; i++) {
+				measure_sample(&mixed, mono[i]);
 			}
 			frames += got;
 			if (for_darwin) {
-				ring_put(samples, got);
+				ring_put(mono, got);
 			}
 			if (hakios_audio_recording_mic()) {
 				for (uint32_t i = 0; i < got; i += 240) {
 					uint32_t n = got - i < 240 ? got - i : 240;
+					const int16_t *samples_to_record = samples + i * channels;
 
-					for (uint32_t j = 0; j < n; j++) {
-						stereo[2 * j] = stereo[2 * j + 1] = samples[i + j];
+					if (!dual_capture) {
+						for (uint32_t j = 0; j < n; j++) {
+							stereo[2 * j] = stereo[2 * j + 1] = samples_to_record[j];
+						}
+						samples_to_record = stereo;
 					}
-					hakios_audio_record_fed(stereo, n);
+					hakios_audio_record_fed(samples_to_record, n);
 				}
 			}
 		}
@@ -1850,13 +2077,9 @@ listen(bool for_darwin, uint32_t close_at_start)
 		}
 		next = (next + 1) % MIC_PERIODS;
 		if (frames >= MIC_RATE) {
-			uint64_t mean_square = squares / frames;
-			uint32_t rms = 0;
+			uint32_t rms = mic_rms(&mixed, frames);
 			int db10 = -999;
 
-			while ((uint64_t)(rms + 1) * (rms + 1) <= mean_square) {
-				rms++;
-			}
 			if (rms > 0) {
 				/* 20 log10(rms / 32768), in tenths, by a table of halvings: good enough to tell loud from quiet */
 				uint32_t r = rms;
@@ -1872,12 +2095,18 @@ listen(bool for_darwin, uint32_t close_at_start)
 			if (!for_darwin || seconds <= 3 || seconds % 30 == 0) {
 				say("mic: second %u: %u frames (%u periods, %u empty), level %d.%d dBFS (rms %u), peak %u, mean %lld; "
 				    "reads %u, errors %u%s%s\n", seconds, frames, periods, empty, db10 / 10, db10 < 0 ? -db10 % 10 : db10 % 10,
-				    rms, peak, sum / (int64_t)frames, reads_done, read_errors, unmuted ? "" : " (muted)",
+				    rms, mixed.peak, mixed.sum / (int64_t)frames, reads_done, read_errors, unmuted ? "" : " (muted)",
 				    settled ? "" : " (settling)");
+				if (dual_capture) {
+					say("mic: second %u ch0 rms %u peak %u mean %lld, ch1 rms %u peak %u mean %lld, zcr %u Hz\n",
+					    seconds, mic_rms(&tracks[0], frames), tracks[0].peak, tracks[0].sum / (int64_t)frames,
+					    mic_rms(&tracks[1], frames), tracks[1].peak, tracks[1].sum / (int64_t)frames,
+					    (uint32_t)((uint64_t)crossings * MIC_RATE / (2u * frames)));
+				}
 			}
-			frames = periods = empty = peak = 0;
-			sum = 0;
-			squares = 0;
+			frames = periods = empty = crossings = 0;
+			bzero(&mixed, sizeof(mixed));
+			bzero(tracks, sizeof(tracks));
 		}
 	}
 	if (tapping) {
@@ -1891,6 +2120,7 @@ undo(void)
 {
 	__atomic_store_n(&voice_mic_ready, false, __ATOMIC_RELEASE);
 	dsp_off();
+	dec0_off();
 	dec1_off();
 	va_mic_off();
 	master_off();
@@ -1904,6 +2134,7 @@ undo(void)
 static bool
 path_up(bool voice)
 {
+	dual_capture = dual_requested && !voice;
 	if (!clocks_on()) {
 		say("mic: the clocks were not all given: the blocks are not touched\n");
 		return false;
@@ -1936,8 +2167,8 @@ path_up(bool voice)
 	}
 	/* the stream and path, the port's format and start, the codec's widgets */
 	bool ready = bolero_look() && codec_init() && (voice || dsp_path_on()) && dsp_port_on() && dec1_on() &&
-	    (!adc_on || adc1_on()) && datapath_on();
-	__atomic_store_n(&voice_mic_ready, ready, __ATOMIC_RELEASE);
+	    (!dual_capture || dec0_on()) && (!adc_on || (adc1_on() && (!dual_capture || adc4_on()))) && datapath_on();
+	__atomic_store_n(&voice_mic_ready, ready && !dual_capture, __ATOMIC_RELEASE);
 	return ready;
 }
 
@@ -2125,6 +2356,7 @@ void
 hakios_mic_dsp_up(void)
 {
 	thread_t thread;
+	uint32_t dual = 0;
 
 	{
 		uint32_t tile = 0x0f100000;     /* redwood's pin controller */
@@ -2160,6 +2392,8 @@ hakios_mic_dsp_up(void)
 		mport = kona_port ? 2 : 1;
 	}
 	level = level > 4 ? 4 : level;
+	PE_parse_boot_argn("munch_mic_dual", &dual, sizeof(dual));
+	dual_requested = dual == 1 && kona_port && level >= 3;
 	PE_parse_boot_argn("mic_secs", &mic_secs, sizeof(mic_secs));
 	PE_parse_boot_argn("mic_input", &smic_input, sizeof(smic_input));
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));

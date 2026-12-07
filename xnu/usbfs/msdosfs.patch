@@ -1,0 +1,14 @@
+--- a/bsd/msdosfs/msdosfs_vfsops.c
++++ b/bsd/msdosfs/msdosfs_vfsops.c
+@@ -106,6 +106,11 @@
+ #include "fat.h"
+ #include "msdosfs_kdebug.h"
+ 
++/* xiongnemo/hakios-alioth 6fd3064: keep the kext build's DEBUG default. */
++#ifndef DEBUG
++#define DEBUG 0
++#endif
++
+ /*
+  * By default, don't try to auto unload the KEXT on embedded systems, since
+  * that isn't currently supported.  You can always explicitly set

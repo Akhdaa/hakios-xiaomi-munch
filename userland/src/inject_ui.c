@@ -1,4 +1,6 @@
 /*
+ * MediaRemoteUI compatibility from xiongnemo/hakios-alioth 62a484f and abaad16, MIT.
+ * mrui_nobackdrop=1  Show Now Playing without the Metal cover backdrop (Munch RAM default).
  * App frame pacing and diagnostics from xiongnemo/hakios-alioth's inject_ui.c.
  * Munch's Metal and motion injectors handle metal_flutter and motion_hook.
  */
@@ -10,6 +12,7 @@
 #include <errno.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <stdbool.h>
@@ -22,10 +25,12 @@
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#include "ram_log.h"
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 static char args[4096];
+static bool mrui_wanted;
 
 static void
 say(const char *format, ...)
@@ -37,7 +42,12 @@ say(const char *format, ...)
 	int length = vsnprintf(text, sizeof(text), format, values);
 	va_end(values);
 	if (length > 0) {
-		write(STDERR_FILENO, text, (size_t)length < sizeof(text) ? (size_t)length : sizeof(text) - 1);
+		size_t count = (size_t)length < sizeof(text) ? (size_t)length : sizeof(text) - 1;
+
+		(void)write(STDERR_FILENO, text, count);
+		if (mrui_wanted) {
+			ram_log("hakios-mrui.txt", text, count, false);
+		}
 	}
 }
 
@@ -399,6 +409,167 @@ lc_hooks(void)
 	}
 }
 
+static void
+mrui_backdrop_load_view(id self, SEL _cmd)
+{
+	static unsigned said;
+
+	if (said++ < 3) {
+		say("mrui_nobackdrop=1: -[%s loadView]: an empty view\n", object_getClassName(self));
+	}
+	(void)_cmd;
+	id view = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIView"), sel_registerName("new"));
+
+	((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setView:"), view);
+	((void (*)(id, SEL))objc_msgSend)(view, sel_registerName("release"));
+}
+
+/*
+ * Its artworkView, which LockScreenCoordinator asks it for (observes it, gives it the artwork): Swift's getter
+ * reads it out of the view cast with as! (a second trap, run 135246: 0x100008b38). Here one of MediaControls' own
+ * MRUArtworkView, never on screen, kept with the controller; the coordinator gets its callbacks as before.
+ */
+struct mrui_rect {
+	double x, y, width, height;
+};
+static char mrui_artwork_key;
+
+static id
+mrui_backdrop_artwork_view(id self, SEL _cmd)
+{
+	(void)_cmd;
+	id view = objc_getAssociatedObject(self, &mrui_artwork_key);
+	Class artwork = objc_getClass("MRUArtworkView");
+
+	if (view == nil && artwork != Nil) {
+		struct mrui_rect zero = { 0, 0, 0, 0 };
+
+		view = ((id (*)(id, SEL, struct mrui_rect))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)((id)artwork,
+		    sel_registerName("alloc")), sel_registerName("initWithFrame:"), zero);
+		if (view != nil) {
+			objc_setAssociatedObject(self, &mrui_artwork_key, view, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			((void (*)(id, SEL))objc_msgSend)(view, sel_registerName("release"));
+		}
+		say("mrui_nobackdrop=1: -artworkView: %s\n", view != nil ? "an MRUArtworkView off screen" : "none could be made");
+	}
+	return view;
+}
+
+/*
+ * ... and the rest of its ArtworkContainer methods (the class's MediaRemoteUI category), which read the view cast with
+ * as! as well (a third trap, run 141234: -setArtworkVisible:, 0x100008c10): nothing to do without a backdrop.
+ */
+static long
+mrui_backdrop_zero(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 0;
+}
+
+static void
+mrui_backdrop_ignore_bool(id self, SEL selector, bool value)
+{
+	(void)self;
+	(void)selector;
+	(void)value;
+}
+
+static void
+mrui_backdrop_ignore_object(id self, SEL selector, id value)
+{
+	(void)self;
+	(void)selector;
+	(void)value;
+}
+
+static void
+mrui_backdrop_ignore_long(id self, SEL selector, long value)
+{
+	(void)self;
+	(void)selector;
+	(void)value;
+}
+
+static IMP
+mrui_container_imp(const char *encoding)
+{
+	if (encoding == NULL || *encoding == '\0') {
+		return NULL;
+	}
+	if (strcmp(encoding + 1, "16@0:8") == 0 && strchr("qQiIlL@B", encoding[0]) != NULL) {
+		return (IMP)mrui_backdrop_zero;
+	}
+	if (strcmp(encoding, "v20@0:8B16") == 0) {
+		return (IMP)mrui_backdrop_ignore_bool;
+	}
+	if (strcmp(encoding, "v24@0:8@16") == 0) {
+		return (IMP)mrui_backdrop_ignore_object;
+	}
+	if (strcmp(encoding, "v24@0:8q16") == 0) {
+		return (IMP)mrui_backdrop_ignore_long;
+	}
+	return NULL;
+}
+
+/* Keep the controller's interface for the coordinator, and avoid its Swift backdrop casts. */
+static void
+mrui_hooks(void)
+{
+	static bool checked;
+	static const char *const callbacks[] = {
+		"viewDidLoad", "viewWillAppear:", "viewDidDisappear:", "traitCollectionDidChange:",
+	};
+	static const char *const container[] = {
+		"layout", "setArtworkVisible:", "invalidateAllTimelinesForReason:",
+	};
+	Class vc = objc_getClass("_TtC13MediaRemoteUI34CoverSheetBackgroundViewController");
+	Class base = objc_getClass("UIViewController");
+	SEL load = sel_registerName("loadView"), artwork = sel_registerName("artworkView");
+	Method view = vc != Nil ? class_getInstanceMethod(vc, load) : NULL;
+	Method image = vc != Nil ? class_getInstanceMethod(vc, artwork) : NULL;
+	Method methods[sizeof(container) / sizeof(*container)];
+	IMP replacements[sizeof(container) / sizeof(*container)];
+	unsigned replaced = 0;
+
+	if (checked || vc == Nil || base == Nil) {
+		return;
+	}
+	checked = true;
+	if (view == NULL || image == NULL || strcmp(method_getTypeEncoding(view), "v16@0:8") != 0 ||
+	    strcmp(method_getTypeEncoding(image), "@16@0:8") != 0) {
+		say("mrui_nobackdrop=1: incompatible backdrop controller methods\n");
+		return;
+	}
+	for (size_t i = 0; i < sizeof(container) / sizeof(*container); i++) {
+		methods[i] = class_getInstanceMethod(vc, sel_registerName(container[i]));
+		replacements[i] = mrui_container_imp(methods[i] != NULL ? method_getTypeEncoding(methods[i]) : NULL);
+		if (replacements[i] == NULL) {
+			say("mrui_nobackdrop=1: incompatible backdrop method %s\n", container[i]);
+			return;
+		}
+	}
+	for (size_t i = 0; i < sizeof(callbacks) / sizeof(*callbacks); i++) {
+		SEL selector = sel_registerName(callbacks[i]);
+		Method own = class_getInstanceMethod(vc, selector);
+		Method fallback = class_getInstanceMethod(base, selector);
+
+		if (own != NULL && fallback != NULL && own != fallback &&
+		    method_getImplementation(own) != method_getImplementation(fallback)) {
+			class_replaceMethod(vc, selector, method_getImplementation(fallback), method_getTypeEncoding(own));
+			replaced++;
+		}
+	}
+	for (size_t i = 0; i < sizeof(container) / sizeof(*container); i++) {
+		class_replaceMethod(vc, method_getName(methods[i]), replacements[i], method_getTypeEncoding(methods[i]));
+	}
+	class_replaceMethod(vc, artwork, (IMP)mrui_backdrop_artwork_view, method_getTypeEncoding(image));
+	class_replaceMethod(vc, load, (IMP)mrui_backdrop_load_view, method_getTypeEncoding(view));
+	say("mrui_nobackdrop=1: installed backdrop fallback with %u view callbacks\n", replaced);
+}
+
+
+
 static uintptr_t image_cache_start, image_cache_end;
 static bool app_images;
 
@@ -419,6 +590,9 @@ image_said(const struct mach_header *header, intptr_t image_slide)
 static void
 ui_image_added(const struct mach_header *header, intptr_t image_slide)
 {
+	if (mrui_wanted) {
+		mrui_hooks();
+	}
 	fr_hooks();
 	lc_hooks();
 	if (app_images) {
@@ -433,8 +607,20 @@ hakios_ui_init(void)
 	size_t size = sizeof(args) - 1;
 	const char *value;
 
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+	bool read_args = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0;
+
+	if (!read_args) {
 		args[0] = '\0';
+	}
+	if (read_args && getprogname() != NULL && strcmp(getprogname(), "MediaRemoteUI") == 0) {
+		const char *save = boot_arg("var_store");
+
+		mrui_wanted = !arg_equals(boot_arg("mrui_nobackdrop"), "0") &&
+		    !arg_equals(boot_arg("mrui_metal"), "1") && (save == NULL || arg_equals(save, "0")) &&
+		    boot_arg("var_hfs") == NULL && boot_arg("root_apfs") == NULL;
+		if (mrui_wanted) {
+			say("mrui_nobackdrop=1: waiting for the backdrop controller\n");
+		}
 	}
 	model_decide();
 	fr_log = arg_equals(boot_arg("fr_log"), "1");
@@ -461,7 +647,7 @@ hakios_ui_init(void)
 		image_cache_start = (uintptr_t)_dyld_get_shared_cache_range(&length);
 		image_cache_end = image_cache_start + length;
 	}
-	if (app_images || fr_log || fr_min != 0 || lc_wanted) {
+	if (app_images || fr_log || fr_min != 0 || lc_wanted || mrui_wanted) {
 		_dyld_register_func_for_add_image(ui_image_added);
 	}
 }

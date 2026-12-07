@@ -1,7 +1,7 @@
 /*
  * Feed SDX55 GNSS fixes to locationd through CLSimulationManager. The fixes are real and CoreLocation
  * marks their source as simulated. Join the session opened by munch_modem_loc=1.
- * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/gnss_feed.m), MIT.
+ * Ported from xiongnemo/hakios-alioth (gnss_feed.m, 2968e4c and b0b440c), MIT.
  * Copyright (c) 2025-2026 the HakiOS authors.
  */
 #import <CoreLocation/CoreLocation.h>
@@ -500,10 +500,11 @@ main(int argc, char **argv)
 		    boot_arg_number(args, "munch_modem_loc=") == 0) {
 			return 0;
 		}
+		/* gnss_seed_auth=S  Enables the RAM-only seed and waits up to S seconds for Location Services (default 0). */
 		unsigned seed_wait = boot_arg_number(args, "gnss_seed_auth=");
 		seed_wait = seed_wait > 120 ? 120 : seed_wait;
-		/* gnss_seed_for=N  Caps Wi-Fi updates at N seconds and stops 20 s after the first accepted seed. */
-		unsigned seed_for = boot_arg_number(args, "gnss_seed_for=");
+		/* gnss_seed_for=N  Caps Wi-Fi updates at N seconds (default 120), or 20 s after the first accepted seed. */
+		unsigned seed_for = boot_arg_number_default(args, "gnss_seed_for=", 120);
 		/* gnss_still=N  Caps delivery to one fix every N seconds while stationary. */
 		unsigned still = boot_arg_number(args, "gnss_still=");
 		BOOL assist = boot_arg_number(args, "munch_modem_assist=") != 0;

@@ -1,6 +1,6 @@
 /*
  * Ported from xiongnemo/hakios-alioth 4f061c2 (devices/redmi-k40/overlays/xnu/files/iokit/Kernel/MiniIOSurface.cpp), APSL 2.0.
- * GPU cache and allocation changes adapted from xiongnemo/hakios-alioth.
+ * GPU cache and allocation changes adapted from xiongnemo/hakios-alioth 1102b85.
  *
  * MiniIOSurface: a stand-in for Apple's closed IOSurface.kext (see MiniIOSurface.h).
  *
@@ -144,6 +144,7 @@ static uint32_t         gSurfaceTraced;                         /* (a tunable is
 static char             gSurfaceTraceOf[32];
 
 extern "C" void loader_log_line(const char *line);
+extern "C" void hakios_data_range(uint32_t *size_mb, uint32_t *used_mb, uint32_t *hole_mb);
 extern "C" uint64_t get_task_uniqueid(task_t task);
 
 /* A line about a traced surface: to the loader's log too, where it outlives the kernel's own, short log. */
@@ -264,6 +265,7 @@ surfaceMemory(vm_size_t bytes)
 		IOBufferMemoryDescriptor * gone[SURFACE_KEPT];
 		unsigned n = 0;
 		static uint32_t refused;
+		uint32_t range = 0, taken = 0, hole = 0;
 
 		IOLockLock(gSurfaceKeptLock);
 		for (unsigned i = 0; i < SURFACE_KEPT; i++) {
@@ -281,8 +283,10 @@ surfaceMemory(vm_size_t bytes)
 			    bytes, PAGE_SIZE);
 		}
 		if (refused < 8 || refused % 100 == 0) {
-			IOLog("MiniIOSurface: allocation of %lu KB %s after dropping %u kept surfaces\n",
-			    (unsigned long)(bytes >> 10), memory != NULL ? "succeeded" : "failed", n);
+			hakios_data_range(&range, &taken, &hole);
+			IOLog("MiniIOSurface: no room for a surface of %lu KB: %s %u kept pieces were let go; the kernel's range for big "
+			    "data buffers %u MB, %u taken, the biggest hole %u MB\n", (unsigned long)(bytes >> 10),
+			    memory != NULL ? "made once" : "refused although", n, range, taken, hole);
 		}
 		refused++;
 	}

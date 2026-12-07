@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# USB catalogue coverage for xiongnemo/hakios-alioth 1102b85, 36890cd and bdcb463.
 """The catalogue of every boot-argument that the kernel, the loader and user space read.
 
 usage: tools/boot-args.py [--markdown | --lst | --symbols | --check] [--root DIR]
@@ -56,21 +57,23 @@ BOOT_ARG_CALL = re.compile(r'\bboot_arg(?:_on)?\(\s*"([a-z][a-z0-9_]*)"')
 LOADER = re.compile(r'starts_with\((?:c|cmd|p|a|s), "([a-z][a-z0-9_.]*)=')
 # user space reads sysctl kern.bootargs into a buffer called arguments, args or argument, and looks in it with strstr:
 # strstr(arguments, "gltrace_at="), strstr(args, "touch_lat=1"): the name is what stands before the =
-USER = re.compile(r'(?:strstr|boot_arg_number)\(\s*(?:arguments|args|argument)\s*,\s*"([a-z][a-z0-9_]*)=')
+USER = re.compile(r'(?:strstr|boot_arg_number(?:_default)?)\(\s*(?:arguments|args|argument)\s*,\s*"([a-z][a-z0-9_]*)=')
+# usbmount's boot_value parser takes the whole boot string and a bare key.
+BOOT_VALUE = re.compile(r'\bboot_value\(\s*args,\s*"([a-z][a-z0-9_]*)"')
 # ... and the Metal plug-in has a helper that is given the whole word: hm_boot_arg_set("metal_m2v=1") in HakiosMetalCA.m
 HM_ARG = re.compile(r'\bhm_boot_arg_set\(\s*"([a-z][a-z0-9_]*)=')
 
 # the group an argument is listed under: by the file that reads it (the first match decides)
 GROUPS = [
     ("GPU and display", r"hakios\.(adreno|gpu)\.|MiniIO(Surface|MobileFramebuffer)|munch_dsi\.c|gl_osmesa|eagl(?:_app)?\.c"),
-    ("Security stand-ins", r"kern_minimac|miniamfi"),
+    ("Security stand-ins", r"kern_minimac|miniamfi|MiniAppleKeyStore"),
     ("Wi-Fi", r"hakios\.(wifi|wlfw|lx|sta|apple80211)\.|^lx_[a-z0-9]+\.c$"),     # wifi/lx/src/lx_*.c: the Linux layer
     ("Cellular", r"hakios\.(mpss|ipa|cell|nas|qmi)\."),
     ("Audio and battery", r"hakios\.(adsp|audio|sound|speaker|mic|virtio_sound|battery|battguard)\."),
     ("Cameras", r"hakios\.camera\."),
     ("Touch and buttons", r"hakios\.(goodix|input|buttons|virtio_input)\."),
     ("Storage and APFS", r"hakios\.(ufs|ufshc|virtio_blk|sparse|apfs_check)\.|apfs_vfsops\."),
-    ("USB", r"hakios\.usb\."),
+    ("USB", r"hakios\.(otg|usb|usbhost|usbhid|usbmsc|fs|exfat)\.|^usbmount\.c$"),
     ("Network", r"hakios\.(net|virtio_net)\."),
     ("Haptics and torch", r"hakios\.(haptic|torch)\."),
     ("Chip, thermal and PMIC", r"hakios\.(socinfo|thermal|pmic)\."),
@@ -104,16 +107,23 @@ SET_BY = {
 
 
 def tracked(root):
-    out = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
-    files = [p.decode() for p in out.split(b"\0") if p]
+    result = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
+                            cwd=root, capture_output=True)
+    files = {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
+    if not files:
+        # An exported source tree has no index of its own. Limit discovery to source directories.
+        for top in ("drivers", "wifi/lx/src", "xnuloader", "xnu/files", "userland/src"):
+            for dirpath, _, names in os.walk(os.path.join(root, top)):
+                files.update(os.path.relpath(os.path.join(dirpath, name), root) for name in names)
+        files.add("xnu/hakios.patch")
     # ... and the drivers of the SoC and device repositories checked out here (socs/*/drivers/, devices/*/drivers/, their
     # SoC layers): repositories of their own, which this one ignores, whose drivers read arguments all the same
     for top in ("socs", "devices"):
         for dirpath, _, names in os.walk(os.path.join(root, top)):
             rel = os.path.relpath(dirpath, root)
             if "/drivers" in "/" + rel.replace(os.sep, "/"):
-                files += [os.path.join(rel, n).replace(os.sep, "/") for n in sorted(names)]
-    return files
+                files.update(os.path.join(rel, n).replace(os.sep, "/") for n in names)
+    return sorted(files)
 
 
 def scan(root, keep=None):
@@ -150,7 +160,7 @@ def scan(root, keep=None):
             for m in LOADER.finditer(text):
                 found[m.group(1)]["loader"].add(base)
         if f.startswith("userland/src/"):
-            for m in USER.finditer(text):
+            for m in (*USER.finditer(text), *BOOT_VALUE.finditer(text)):
                 found[m.group(1)]["user"].add(base)
             for m in HM_ARG.finditer(text):
                 found[m.group(1)]["user"].add(base)

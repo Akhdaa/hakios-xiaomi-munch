@@ -1,6 +1,6 @@
 /*
  * HakiosGPU: the phone's Adreno for programs to draw with.
- * IRQ waits, per-client spaces and IOSurface caching adapted from xiongnemo/hakios-alioth.
+ * IRQ waits, per-client spaces and IOSurface caching adapted from xiongnemo/hakios-alioth 1102b85.
  *
  * bsd/dev/hakios.adreno.c wakes the GPU and, with boot-arg adreno_keep=1, keeps it on and
  * starts this service. A program that opens it speaks the interface of Linux's msm DRM driver,
@@ -42,6 +42,7 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
 #include "MiniIOSurface.h"
 
+extern "C" void hakios_data_range(uint32_t *size_mb, uint32_t *used_mb, uint32_t *hole_mb);
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 
 extern "C" {
@@ -90,6 +91,8 @@ void hakios_gpu_dcvs(uint32_t submissions);
 void HakiosGPUStart(void);
 void HakiosGPUStop(void);
 void HakiosGPUTick(void);
+bool HakiosGPUGovernorLock(uint32_t *submissions);
+void HakiosGPUGovernorUnlock(void);
 void hakios_gpu_screen(bool on);
 void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
 }
@@ -771,6 +774,29 @@ HakiosGPUTick(void)
 	IOLockUnlock(gGPULock);
 }
 
+/* The governor samples and votes between submissions and GPU power transitions. */
+bool
+HakiosGPUGovernorLock(uint32_t *submissions)
+{
+	if (gGPULock == NULL) {
+		return false;
+	}
+	IOLockLock(gGPULock);
+	if (submissions != NULL) {
+		*submissions = gSubmissionsSinceTick;
+		gSubmissionsSinceTick = 0;
+	}
+	return true;
+}
+
+void
+HakiosGPUGovernorUnlock(void)
+{
+	if (gGPULock != NULL) {
+		IOLockUnlock(gGPULock);
+	}
+}
+
 /* The run is ending (hakios.adreno.c): nobody is in the middle of anything when the GPU goes. */
 void
 HakiosGPUStop(void)
@@ -1345,13 +1371,17 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		 * free). This client's kept buffers are in that range too: they are let go, and it is tried once more.
 		 */
 		static uint32_t refused;
-		uint64_t kept;
+		uint32_t range = 0, taken = 0, hole = 0;
+		uint64_t kept, bufferBytes;
+		uint32_t bufferCount;
 
 		IOLockLock(gGPULock);
 		kept = fKeptBytes;
 		for (uint32_t i = 0; i < GPU_KEPT; i++) {
 			dropKept(&fKept[i]);
 		}
+		bufferCount = fBufferCount;
+		bufferBytes = fBufferBytes;
 		IOLockUnlock(gGPULock);
 		if (kept != 0) {
 			if (gReleaseLock != NULL) releaseWork(NULL, NULL);
@@ -1359,8 +1389,11 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
 		}
 		if (refused < 8 || refused % 100 == 0) {
-			hakios_tl("HakiosGPU: buffer allocation of %llu bytes %s after dropping %llu MB of kept buffers\n",
-			    size, memory != NULL ? "succeeded" : "failed", kept >> 20);
+			hakios_data_range(&range, &taken, &hole);
+			hakios_tl("HakiosGPU: no room for a buffer of %llu bytes (%u buffers, %llu MB with this client): %s %llu MB kept "
+			    "were let go; the kernel's range for big data buffers %u MB, %u taken, the biggest hole %u MB\n", size,
+			    bufferCount, bufferBytes >> 20, memory != NULL ? "made once this client's" : "refused although its",
+			    kept >> 20, range, taken, hole);
 		}
 		refused++;
 		if (memory == NULL) {

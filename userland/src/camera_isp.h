@@ -1,5 +1,6 @@
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/camera_isp.h), MIT.
+ * Tone and saturation from xiongnemo/hakios-alioth (35bd9fa).
  * Copyright (c) 2025-2026 the HakiOS authors
  *
  * What the phone's ISP would do with the cameras' RAW10 frames, done by the processor instead
@@ -88,9 +89,12 @@ struct isp {
 	bool            rgb_runs;               /* use runs for the nearest-cell RGB fallback */
 	bool            plain_preview;          /* force scalar preview for comparison */
 	uint32_t        gather;                 /* cam_gather: full crop (0), selected cells (1), or also narrower outputs (2) */
+	float           sat;                    /* colour saturation in linear sRGB, after the matrix */
 };
 
 void isp_init(struct isp *isp);
+/* Tone is 0–100. Saturation is a percentage, with 100 preserving the input. */
+void isp_set_look(struct isp *isp, unsigned tone, unsigned sat);
 /*
  * How sharp the picture is in a part of the frame (fractions of it, x0 < x1, y0 < y1): the squares of
  * green's steps between neighbouring blocks of 4x4 cells, over green's level squared -- higher is sharper,

@@ -1,6 +1,8 @@
 /*
  * Metal registration and allow-list adapted from xiongnemo/hakios-alioth
  * 6ea1b8090f88, devices/redmi-k40/overlays/userland/src/inject_ui.c.
+ * MediaRemoteUI opt-in from xiongnemo/hakios-alioth 62a484f, MIT.
+ * mrui_metal=1   Enable the experimental MediaRemoteUI Metal path (default off).
  * The private entry check uses the same tree's metal_test.m and 20F66 addresses.
  *
  * metal=1              Register a Metal device inside eligible installed apps (Munch default).
@@ -256,8 +258,12 @@ register_alioth_metal(void)
 	void (*release)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
 	SEL release_selector;
 
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
-	    !alioth_enabled() || !installed_app(path)) {
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || !alioth_enabled()) {
+		return;
+	}
+	bool mrui = getprogname() != NULL && strcmp(getprogname(), "MediaRemoteUI") == 0;
+
+	if (mrui ? !arg_equals(boot_arg("mrui_metal"), "1") : !installed_app(path)) {
 		return;
 	}
 	release_selector = sel_registerName("release");
@@ -265,7 +271,9 @@ register_alioth_metal(void)
 		say(getprogname(), "no bundle identifier", "");
 		return;
 	}
-	if (!metal_allowed(path, bundle_id)) {
+	if (mrui) {
+		say(bundle_id, "mrui_metal=1, enabling MediaRemoteUI Metal experiment", "");
+	} else if (!metal_allowed(path, bundle_id)) {
 		say(bundle_id, "excluded by the app allow-list", "");
 		return;
 	}

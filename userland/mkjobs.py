@@ -4,7 +4,7 @@
 # Ported from xiongnemo/hakios-alioth 695def7 (devices/redmi-k40/overlays/userland/mkjobs.py), MIT.
 """Copy stock Darwin launchd job definitions into the small image, adjusted for the bring-up.
 
-usage: mkjobs.py [--rest] [--root-volume LISTING] DARWIN_ROOTFS DEST_DIR label...
+usage: mkjobs.py [--rest] [--root-volume LISTING] [--staged-root DIR] DARWIN_ROOTFS DEST_DIR label...
 
 For every label, DARWIN_ROOTFS/System/Library/LaunchDaemons/<label>.plist is copied to DEST_DIR with
 its standard error sent to the console, which is where a daemon's last words are read (there
@@ -239,6 +239,11 @@ if '--root-volume' in args:
     i = args.index('--root-volume')
     root_volume = args[i + 1]
     del args[i:i + 2]
+staged_root = None            # extra programs copied into the RAM system at their stock paths
+if '--staged-root' in args:
+    i = args.index('--staged-root')
+    staged_root = args[i + 1]
+    del args[i:i + 2]
 args = [a for a in args if a != '--rest']
 src_root, dest, labels = args[0], args[1], args[2:]
 oslog = os.environ.get('OSLOG', '').split()
@@ -258,6 +263,8 @@ def volume_paths(listing, _cache={}):
 
 
 def present(program):
+    if staged_root and os.path.isfile(os.path.join(staged_root, program.lstrip('/'))):
+        return True
     for prefix, unpacked in CRYPTEXES.items():
         if program.startswith(prefix):
             return os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(src_root)), unpacked,

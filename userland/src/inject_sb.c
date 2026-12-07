@@ -1,5 +1,10 @@
+/* Startup reflection policy adapted from printlndarling/hakios-thyme 75d7346. */
 /*
+ * Passcode relock startup follows JopangJovan/hackios-xnu-kernel-umi 0afc2bf.
+ * SIM profile status bar follows JopangJovan/hackios-xnu-kernel-umi (MIT).
+ *
  * libhakios.sb.dylib: code of ours inside SpringBoard (see inject.c for how it gets there).
+ * sb_reflect=1  Print startup status-bar method diagnostics (default 0).
  *
  *   - The phone is "activated". SpringBoard asks mobileactivationd, which is not running (and
  *     could not talk to Apple anyway); without an answer it treats the device as bricked and
@@ -55,6 +60,9 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include "gnss_bootargs.h"
+#include "munch_sim_status.h"
 
 /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
 static int say_fd = 2;
@@ -411,9 +419,14 @@ battery_power_source(void)
  */
 static void (*original_update_signal_item)(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter);
 static id cellular_aggregator;
+static bool munch_sim_ui;
 static int cellular_last_bars = -2, cellular_said;
 
-/* The getters and setters are blocks (their type is "@?"): called through the block's own invoke pointer, with the block first. */
+/*
+ * The getters and setters are blocks (their type is "@?"): called through the block's own invoke pointer, with the block first.
+ * On iOS 16.5 the data is an object ("@" in the method types) that the blocks keep themselves: a setter takes only the value
+ * (the bars, the service string). Passing the data first made SpringBoard send getCString to STTelephonyStatusDomainData.
+ */
 struct block_layout {
 	void *isa;
 	int flags, reserved;
@@ -431,6 +444,20 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	cellular_aggregator = self;
 	if (original_update_signal_item) {
 		original_update_signal_item(self, sel, item, data, sim, getter, setter);
+	}
+	if (munch_sim_ui) {
+		struct x55_sim_status status;
+		const struct x55_sim_line *line = read_munch_sim_status(&status) ? munch_sim_selected(&status) : NULL;
+
+		if (line != NULL && setter != NULL && data != NULL) {
+			BLOCK_CALL(setter, void (*)(void *, int), (int)line->bars);
+			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+			if (line->bars != cellular_last_bars) {
+				say("hakios: SIM profile: %u measured signal bars shown\n", line->bars);
+			}
+		}
+		cellular_last_bars = line != NULL ? line->bars : -1;
+		return;
 	}
 	if (cellular_said++ < 8) {
 		say("hakios: cellular: signal item %ld: data %p, SIM info %p, getter %p, setter %p; the kernel says up %d registered %d bars %d dbm %d\n",
@@ -472,7 +499,7 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 		shown = 5;
 	}
 	if ((up > 0 || registered > 0) && shown > 0 && setter != NULL && data != NULL) {
-		BLOCK_CALL(setter, void (*)(void *, void *, int), data, shown);
+		BLOCK_CALL(setter, void (*)(void *, int), shown);
 		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 		if (shown != cellular_last_bars) {
 			say("hakios: cellular: %d bars shown (item %ld; kernel bars %d, %d dBm, registered %d)\n", shown, item, bars, dbm, registered);
@@ -502,20 +529,27 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 	if (original_update_service_item) {
 		original_update_service_item(self, sel, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
 	}
-	sysctlbyname("kern.hakios.cellular_operator", name, &size, NULL, 0);
+	if (munch_sim_ui) {
+		struct x55_sim_status status;
+		const struct x55_sim_line *line = read_munch_sim_status(&status) ? munch_sim_selected(&status) : NULL;
+
+		registered = line != NULL;
+		if (line != NULL) strlcpy(name, line->operator_name, sizeof(name));
+	} else {
+		(void)sysctlbyname("kern.hakios.cellular_operator", name, &size, NULL, 0);
+	}
 	if (said++ < 4) {
-		say("hakios: cellular: service item %ld: data %p, SIM info %p, other %p; string getter %p setter %p, content type getter %p "
-		    "setter %p; the kernel's network \"%s\"\n", item, data, (void *)sim, (void *)other, g1, s1, g3, s3, name);
+		say("hakios: cellular: service item %ld operator %s\n", item, name[0] ? "present" : "unavailable");
 	}
 	if (registered > 0 && name[0] != 0 && s1 != NULL && data != NULL) {
 		CFStringRef string = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
 
 		if (string != NULL) {
-			BLOCK_CALL(s1, void (*)(void *, void *, CFStringRef), data, string);
+			BLOCK_CALL(s1, void (*)(void *, CFStringRef), string);
 			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 			if (strcmp(shown, name) != 0) {
 				snprintf(shown, sizeof(shown), "%s", name);
-				say("hakios: cellular: service \"%s\" shown (item %ld)\n", name, item);
+				say("hakios: cellular: operator present, shown (item %ld)\n", item);
 			}
 			CFRelease(string);
 		}
@@ -544,8 +578,11 @@ set_signal_mode(id self, SEL sel, long mode)
 		said_modes |= 1u << mode;
 		say("hakios: cellular: %s asked for signal mode %ld\n", name, mode);
 	}
-	if (cellular && sysctl_int("kern.hakios.cellular_registered") > 0 && mode != cellular_active_mode) {
-		wanted = cellular_active_mode;
+	if (cellular && mode != cellular_active_mode) {
+		struct x55_sim_status status;
+		bool registered = munch_sim_ui ? read_munch_sim_status(&status) && munch_sim_selected(&status) != NULL :
+		    sysctl_int("kern.hakios.cellular_registered") > 0;
+		if (registered) wanted = cellular_active_mode;
 	}
 	original_set_signal_mode(self, sel, wanted);
 }
@@ -574,6 +611,10 @@ signal_view_hook(void)
 static void
 cellular_hook(void)
 {
+	char args[4096] = {0};
+	size_t size = sizeof(args) - 1;
+	munch_sim_ui = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+	    boot_arg_number(args, "munch_modem_sim=") == 1 && boot_arg_number_default(args, "munch_modem=", 0) >= 7;
 	signal_view_hook();
 	{
 		const char *service_selector = "_updateServiceItem:withData:SIMInfo:otherSIMInfo:serviceStringGetter:serviceStringSetter:"
@@ -602,8 +643,9 @@ cellular_hook(void)
 	    (uintptr_t)method_getImplementation(method) - slide, method_getTypeEncoding(method));
 	original_update_signal_item = (void (*)(id, SEL, long, void *, id, void *, void *))method_getImplementation(method);
 	method_setImplementation(method, (IMP)update_signal_item);
-	{
-		/* the whole class, once: which updaters and posters there are */
+	/* sb_reflect=1: dump aggregator method names for startup diagnostics (default 0). */
+	if (boot_arg_number(args, "sb_reflect=") == 1) {
+		/* The whole class, once: which updaters and posters there are. */
 		unsigned count = 0;
 		Method *list = class_copyMethodList(cls, &count);
 		char line[1024] = "";
@@ -613,6 +655,9 @@ cellular_hook(void)
 			const char *name = sel_getName(method_getName(list[i]));
 			size_t n = strlen(name);
 
+			if (n + 2 > sizeof(line)) {
+				continue;
+			}
 			if (at + n + 2 > sizeof(line)) {
 				say("hakios: cellular: aggregator methods: %s\n", line);
 				line[0] = 0;
@@ -628,22 +673,41 @@ cellular_hook(void)
 		}
 		free(list);
 	}
-	/* every 3 s: when the kernel's registration or bars change, the item is asked to update itself */
+	/* Operator changes may arrive after registration and the initial signal sample. */
 	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
 
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
 	dispatch_source_set_event_handler(timer, ^{
 		static int last_registered = -2, last_bars = -2;
-		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
+		static char last_operator[64];
+		int registered, bars;
+		char name[sizeof(last_operator)] = "";
 
-		if ((registered != last_registered || bars != last_bars) && cellular_aggregator != nil) {
-			SEL update = sel_registerName("_updateSignalStrengthItem");
+		if (munch_sim_ui) {
+			struct x55_sim_status status;
+			const struct x55_sim_line *line = read_munch_sim_status(&status) ? munch_sim_selected(&status) : NULL;
 
-			last_registered = registered;
-			last_bars = bars;
-			if (class_getInstanceMethod(object_getClass(cellular_aggregator), update)) {
+			registered = line != NULL;
+			bars = line != NULL ? line->bars : 0;
+			if (line != NULL) strlcpy(name, line->operator_name, sizeof(name));
+		} else {
+			registered = sysctl_int("kern.hakios.cellular_registered");
+			bars = sysctl_int("kern.hakios.cellular_bars");
+		}
+		bool signal_changed = registered != last_registered || bars != last_bars;
+		bool service_changed = munch_sim_ui && (registered != last_registered || strcmp(name, last_operator) != 0);
+		if (cellular_aggregator == nil || (!signal_changed && !service_changed)) return;
+
+		last_registered = registered;
+		last_bars = bars;
+		strlcpy(last_operator, name, sizeof(last_operator));
+		const char *updaters[] = {"_updateSignalStrengthItem", "_updateServiceItem"};
+		bool changed[] = {signal_changed, service_changed};
+		for (unsigned i = 0; i < sizeof(updaters) / sizeof(updaters[0]); i++) {
+			SEL update = sel_registerName(updaters[i]);
+			Method method = class_getInstanceMethod(object_getClass(cellular_aggregator), update);
+			if (changed[i] && method != NULL && method_getNumberOfArguments(method) == 2) {
 				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, update);
-				say("hakios: cellular: the signal item asked to update (registered %d, bars %d)\n", registered, bars);
 			}
 		}
 	});
@@ -2419,7 +2483,10 @@ hakios_springboard_init(void)
 	 * drivers/modem/hakios.mpss.c): where UIKit makes the status bar's cellular entry from the raw data,
 	 * and with which signature -- said in the log with the unslid address, for the hook to come.
 	 */
-	{
+	char reflect_args[1024] = {0};
+	size_t reflect_size = sizeof(reflect_args) - 1;
+	if (sysctlbyname("kern.bootargs", reflect_args, &reflect_size, NULL, 0) == 0 &&
+	    boot_arg_number(reflect_args, "sb_reflect=") == 1) {
 		static const char *const classes[] = { "_UIStatusBarDataCellularEntry", "_UIStatusBarData", "_UIStatusBarDataEntry" };
 		const char *selector = "_cellularEntryWithData:signalStrengthEnabled:serviceEnabled:dataNetworkEnabled:serviceString:"
 		    "serviceCrossfadeString:serviceBadgeString:serviceContentType:dataNetworkType:gsmSignalStrengthRaw:"
@@ -2492,9 +2559,30 @@ hakios_springboard_init(void)
 		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
 		battery_post_notifications();
 	});
-	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
-		unlock();
-	});
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	bool have_bootargs = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0;
+	bool passcode_enabled = false;
+	if (have_bootargs) {
+		for (const char *passcode = strstr(args, "munch_passcode="); passcode != NULL;
+		    passcode = strstr(passcode + sizeof("munch_passcode=") - 1, "munch_passcode=")) {
+			if (passcode == args || passcode[-1] == ' ' || passcode[-1] == '\t') {
+				passcode_enabled = passcode[15] == '1' &&
+				    (passcode[16] == '\0' || passcode[16] == ' ' || passcode[16] == '\t');
+				break;
+			}
+		}
+	}
+
+	if (passcode_enabled) {
+		if (dlopen("/redwood/lib/libhakios.munch-passcode.dylib", RTLD_NOW) == NULL) {
+			say("passcode: could not load the SpringBoard relock bridge\n");
+		}
+	} else {
+		notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
+			unlock();
+		});
+	}
 	notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		layers();
 	});
@@ -2512,16 +2600,11 @@ hakios_springboard_init(void)
 	 * With autounlock=0 among the kernel's arguments the lock screen stays until it is swiped away
 	 * (to show the phone starting the way an iPhone does).
 	 */
-	{
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-		const char *arg;
-
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (arg = strstr(args, "autounlock=0")) != NULL &&
-		    (arg == args || arg[-1] == ' ')) {
-			say("hakios: the lock screen stays until it is swiped away (autounlock=0)\n");
-			return;
-		}
+	const char *arg = have_bootargs ? strstr(args, "autounlock=0") : NULL;
+	if (passcode_enabled) return;
+	if (arg != NULL && (arg == args || arg[-1] == ' ')) {
+		say("hakios: the lock screen stays until it is swiped away (autounlock=0)\n");
+		return;
 	}
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		unlock();

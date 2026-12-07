@@ -1,5 +1,6 @@
 /*
  * Darwin-on-hakios: the station boundary.
+ * Settings association and scan handling adapted from xiongnemo/hakios-alioth 3870751.
  *
  * On one side whatever does the scanning and the joining with a radio: the station logic over
  * ath11k on the phone (wifi/lx in the repository). On the other whoever wants a network: the
@@ -121,6 +122,7 @@ bool     hakios_sta_retrying(void);                                   /* a stand
 
 /* ---- who wants a network: each asks and returns; the outcome is an event. 0, or an errno ---- */
 bool     hakios_sta_present(void);
+bool     hakios_sta_settings(void);
 int      hakios_sta_ask_power(bool on);
 int      hakios_sta_ask_scan(const struct hakios_sta_scan *what);
 int      hakios_sta_ask_join(const struct hakios_sta_join *what);
@@ -137,6 +139,7 @@ bool     hakios_sta_busy(void);                                        /* someth
 bool     hakios_sta_powered(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */
 bool     hakios_sta_heard(unsigned index, struct hakios_sta_bss *bss);
+bool     hakios_sta_heard_next(struct hakios_sta_bss *bss);
 void     hakios_sta_state(struct hakios_sta_state *state);
 unsigned hakios_sta_channels(struct hakios_sta_channel *channels, unsigned most);
 bool     hakios_sta_address(uint8_t *address);
@@ -144,7 +147,8 @@ bool     hakios_sta_address(uint8_t *address);
 int      hakios_sta_session_key(const uint8_t *key, unsigned length, const uint8_t *bssid);
 
 /* ---- the listener: drivers/wifi/hakios.apple80211.c ---- */
-void     hakios_apple80211_event(enum hakios_sta_event event, int status);
+void     hakios_apple80211_join_intent(uint64_t intent, bool pending);
+void     hakios_apple80211_event(enum hakios_sta_event event, int status, uint64_t intent);
 void     hakios_apple80211_summary(void);                              /* what was asked in this run, to the log */
 #endif
 

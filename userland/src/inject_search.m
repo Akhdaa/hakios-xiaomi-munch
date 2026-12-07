@@ -1,4 +1,5 @@
 /* Ported from xiongnemo/hakios-alioth 367a1f6 (devices/redmi-k40/overlays/userland/src/inject_search.m), MIT. */
+/* Missing-model behavior documented by xiongnemo/hakios-alioth 76e9302. */
 /*
  * libhakios.search.dylib: inside searchd (etc/inject.conf), Spotlight's search daemon.
  *
@@ -15,11 +16,12 @@
  * symbolicated against the 16.5 shared cache: initSpecificModel:error: <- loadCannedModelWithType:error: <-
  * loadCannedModels <- updateModelsAccordingToHierarchy:updateEnabled:disablePendingUpdates: <- -[PRSModelManager init]).
  *
- * search_model=1   Return a file error when a canned Spotlight model is missing (default off).
+ * search_model=1   Return a file error when a canned Spotlight model is missing (default on for Munch, off elsewhere).
+ * search_model=0   Bypass the hook on either board.
  *
  * With this boot argument, when that resource is not there, the method answers nil with an NSError instead
  * (what it answers for a model file CoreML cannot load), and -loadCannedModels takes the road it already has for
- * that. Where the resource exists, and without the boot-arg, the method is left as it is.
+ * that. Where the resource exists, the original initializer still runs.
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -78,8 +80,14 @@ boot_arg_on(const char *name, bool otherwise)
 		return otherwise;
 	}
 	for (char *p = strstr(args, name); p != NULL; p = strstr(p + 1, name)) {
-		if ((p == args || p[-1] == ' ') && p[len] == '=') {
+		if ((p == args || p[-1] == ' ' || p[-1] == '\t') && p[len] == '=') {
 			return p[len + 1] != '0';
+		}
+	}
+	/* The loader supplies hw= before payload arguments, including on kit boots. */
+	for (const char *p = strstr(args, "hw="); p != NULL; p = strstr(p + 1, "hw=")) {
+		if (p == args || p[-1] == ' ' || p[-1] == '\t') {
+			return otherwise || (strncmp(p + 3, "munch", 5) == 0 && (p[8] == 0 || p[8] == ' ' || p[8] == '\t'));
 		}
 	}
 	return otherwise;

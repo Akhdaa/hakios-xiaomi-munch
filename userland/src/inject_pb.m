@@ -10,10 +10,11 @@
  * among them ("CoreData: XPC: Can't create coordinator ... Failed to create file; code = 2" every 3 s, 081637-play.log;
  * and N6's directory made in var.skel was gone again, 11-22).
  *
- * pb_store=1  Isolate PosterBoard wallpaper data from shared Application Support on ramfs.
+ * Default and boot-arg reader from xiongnemo/hakios-alioth b0b440c.
+ * pb_store=0 disables the default isolation of PosterBoard wallpaper data on ramfs.
  *
- * With the boot argument enabled, when that answer is the shared directory, PosterBoard gets its own subdirectory of it
- * (com.apple.PosterBoard, 0700) instead; any other answer is left alone, and so is everything without the boot-arg.
+ * When the store URL is the shared directory, PosterBoard uses its own subdirectory
+ * (com.apple.PosterBoard, 0700). Other store URLs are returned unchanged.
  * The hook and its diagnostics are limited to ramfs. A store setup error returns no shared store URL.
  */
 #import <Foundation/Foundation.h>
@@ -82,21 +83,20 @@ say(const char *format, ...)
 }
 
 static bool
-pb_store_enabled(void)
+boot_arg_on(const char *name, bool otherwise)
 {
 	char args[1100] = "";
-	size_t n = sizeof(args) - 1;
-	const size_t len = sizeof("pb_store=1") - 1;
+	size_t n = sizeof(args) - 1, len = strlen(name);
 
 	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) != 0) {
-		return false;
+		return otherwise;
 	}
-	for (char *p = strstr(args, "pb_store=1"); p != NULL; p = strstr(p + 1, "pb_store=1")) {
-		if ((p == args || p[-1] == ' ') && (p[len] == ' ' || p[len] == '\0')) {
-			return true;
+	for (char *p = strstr(args, name); p != NULL; p = strstr(p + 1, name)) {
+		if ((p == args || p[-1] == ' ') && p[len] == '=') {
+			return p[len + 1] != '0';
 		}
 	}
-	return false;
+	return otherwise;
 }
 
 static NSURL *
@@ -175,7 +175,7 @@ __attribute__((constructor))
 static void
 pb_init(void)
 {
-	if (strcmp(getprogname(), "PosterBoard") != 0 || !pb_store_enabled() || !on_ramfs("/private/var")) {
+	if (strcmp(getprogname(), "PosterBoard") != 0 || !boot_arg_on("pb_store", true) || !on_ramfs("/private/var")) {
 		return;
 	}
 	say("pb_store=1: loaded\n");

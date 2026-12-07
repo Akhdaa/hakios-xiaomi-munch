@@ -554,6 +554,9 @@ hakios_munch_charger(uint8_t *input_status, uint8_t *port_kind, uint8_t *charger
 			arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
 			arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
 		}
+		if (arb_core == 0 || arb_cnfg == 0 || arb_observer == 0) {
+			return false;
+		}
 		version = rd(arb_core + ARB_VERSION);
 		channels = rd(arb_core + ARB_FEATURES) & 0x7ff;
 		if (version < ARB_VERSION_5 || version >= ARB_VERSION_7) {
@@ -640,6 +643,7 @@ hakios_munch_charger_look(void)
  */
 #define CHARGER_ARB_CHNLS_PHYS  0x0c600000UL    /* "chnls": 0x10000 per channel, for its owner's writes */
 #define CHARGER_CHANNEL_WDATA0  0x10
+#define CHARGER_CHANNEL_WDATA1  0x14
 #define CHARGER_COMMAND_WRITE   (0u << 27)
 #define CHARGE_ICL_MA           1500
 #define CHARGE_FCC_MA           1800
@@ -673,49 +677,62 @@ charger_block_open(struct charger_block *b, uint32_t channels)
 	return b->write != 0;
 }
 
-/*
- * (value & mask) into reg, read back; false, and no more writing this run, if it cannot be. mask 0: value written as it is,
- * not read first nor back (the watchdog's pet, a command that reads 0 again)
- */
-static bool
-charger_put(struct charger_block *b, uint8_t reg, uint8_t mask, uint8_t value, const char *what)
+/* The shared transport checks the live mapping and write owner under the arbiter lock. */
+static const char *
+charger_write(struct charger_block *b, uint8_t reg, const uint8_t *bytes, unsigned count)
 {
-	uint8_t was = 0, now = 0, back = 0;
-	const char *problem;
 	uint64_t start, interval;
-	uint32_t status;
+	uint32_t status, data[2] = { 0, 0 };
 
-	if (keep_broken || b->write == 0 || ((rd(arb_core + ARB_CHANNEL(b->p.channel)) >> 8) & 0xfff) != b->p.id) {
-		return false;
+	if (b->write == 0) {
+		return "no owned channel";
 	}
-	if (mask == 0) {
-		now = value;
-	} else if ((problem = spmi_read(&b->p, reg, &was, 1)) != NULL) {
-		printf("battery: munch: charge: %s: %s\n", what, problem);
-		keep_broken = true;
-		return false;
-	} else {
-		now = (uint8_t)((was & ~mask) | (value & mask));
-		if (now == was) {
-			return true;
-		}
+	for (unsigned i = 0; i < count; i++) {
+		data[i / 4] |= (uint32_t)bytes[i] << (8 * (i % 4));
 	}
 	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
 	hakios_spmi_lock();
 	if (((rd(arb_core + ARB_CHANNEL(b->p.channel)) >> 8) & 0xfff) != b->p.id ||
 	    (rd(arb_cnfg + ARB_OWNER(b->p.channel)) & 7) != ARB_SYSTEM) {
 		hakios_spmi_unlock();
-		return false;
+		return "channel mapping or owner changed";
 	}
-	wr(b->write + CHARGER_CHANNEL_WDATA0, now);
-	wr(b->write + OBSERVER_COMMAND, CHARGER_COMMAND_WRITE | (uint32_t)reg << 4);
+	wr(b->write + CHARGER_CHANNEL_WDATA0, data[0]);
+	if (count > 4) {
+		wr(b->write + CHARGER_CHANNEL_WDATA1, data[1]);
+	}
+	wr(b->write + OBSERVER_COMMAND, CHARGER_COMMAND_WRITE | (uint32_t)reg << 4 | (count - 1));
 	start = mach_absolute_time();
 	do {
 		status = rd(b->write + OBSERVER_STATUS);
 	} while (!(status & STATUS_DONE) && mach_absolute_time() - start < interval);
 	hakios_spmi_unlock();
-	problem = !(status & STATUS_DONE) ? "no answer from the arbiter" : (status & STATUS_DENIED) ? "the arbiter refuses" :
-	    (status & STATUS_FAILURE) ? "the write failed" : (status & STATUS_DROPPED) ? "the write was dropped" : NULL;
+	return !(status & STATUS_DONE) ? "no answer from the arbiter" : (status & STATUS_DENIED) ? "the arbiter refuses" :
+	       (status & STATUS_FAILURE) ? "the write failed" : (status & STATUS_DROPPED) ? "the write was dropped" : NULL;
+}
+
+/* Keep the legacy path's readback and write latch. */
+static bool
+charger_put(struct charger_block *b, uint8_t reg, uint8_t mask, uint8_t value, const char *what)
+{
+	uint8_t was = 0, now = value, back = 0;
+	const char *problem = NULL;
+
+	if (keep_broken || b->write == 0 || ((rd(arb_core + ARB_CHANNEL(b->p.channel)) >> 8) & 0xfff) != b->p.id) {
+		return false;
+	}
+	if (mask != 0) {
+		problem = spmi_read(&b->p, reg, &was, 1);
+		if (problem == NULL) {
+			now = (uint8_t)((was & ~mask) | (value & mask));
+			if (now == was) {
+				return true;
+			}
+		}
+	}
+	if (problem == NULL) {
+		problem = charger_write(b, reg, &now, 1);
+	}
 	if (problem == NULL && mask != 0) {
 		problem = spmi_read(&b->p, reg, &back, 1);
 		if (problem == NULL && (back & mask) != (now & mask)) {
@@ -731,6 +748,75 @@ charger_put(struct charger_block *b, uint8_t reg, uint8_t mask, uint8_t value, c
 		printf("battery: munch: charge: %s: %#x -> %#x\n", what, was, now);
 	}
 	return true;
+}
+
+bool hakios_munch_spmi_open(uint8_t peripheral, bool write);
+bool hakios_munch_spmi_read(uint16_t reg, uint8_t *bytes, unsigned count);
+bool hakios_munch_spmi_write(uint16_t reg, const uint8_t *bytes, unsigned count);
+
+static struct charger_block charge_blocks[] = {
+	{ .p = { .name = "PM8150B CHGR", .id = 0x210 } },
+	{ .p = { .name = "PM8150B DCDC", .id = 0x211 } },
+	{ .p = { .name = "PM8150B USBIN", .id = 0x213 } },
+	{ .p = { .name = "PM8150B TYPEC", .id = 0x215 } },
+	{ .p = { .name = "PM8150B MISC", .id = 0x216 } },
+	{ .p = { .name = "PM8150B PD PHY", .id = 0x217 } },
+	{ .p = { .name = "PM8150B ADC5", .id = 0x231 } },
+	{ .p = { .name = "PM8150B ADC5 calibration", .id = 0x237 } },
+};
+
+static struct charger_block *
+munch_spmi_block(uint8_t peripheral)
+{
+	for (unsigned i = 0; i < sizeof(charge_blocks) / sizeof(charge_blocks[0]); i++) {
+		if (charge_blocks[i].p.id == (0x200u | peripheral)) {
+			return &charge_blocks[i];
+		}
+	}
+	return NULL;
+}
+
+bool
+hakios_munch_spmi_open(uint8_t peripheral, bool write)
+{
+	struct charger_block *b = munch_spmi_block(peripheral);
+	uint8_t input, port, state;
+	uint32_t channels;
+
+	if (b == NULL || !hakios_munch_charger(&input, &port, &state)) {
+		return false;
+	}
+	channels = rd(arb_core + ARB_FEATURES) & 0x7ff;
+	if (channels == 0 || channels > ARB_MAX_CHANNELS) {
+		channels = ARB_MAX_CHANNELS;
+	}
+	if (write) {
+		return b->write != 0 || charger_block_open(b, channels);
+	}
+	if (!b->p.found) {
+		find_channel(&b->p, channels);
+	}
+	return b->p.found;
+}
+
+bool
+hakios_munch_spmi_read(uint16_t reg, uint8_t *bytes, unsigned count)
+{
+	struct charger_block *b = munch_spmi_block(reg >> 8);
+
+	return b != NULL && b->p.found && count != 0 && count <= 8 &&
+	       (reg & 0xff) + count <= 256 &&
+	       ((rd(arb_core + ARB_CHANNEL(b->p.channel)) >> 8) & 0xfff) == b->p.id &&
+	       spmi_read(&b->p, (uint8_t)reg, bytes, count) == NULL;
+}
+
+bool
+hakios_munch_spmi_write(uint16_t reg, const uint8_t *bytes, unsigned count)
+{
+	struct charger_block *b = munch_spmi_block(reg >> 8);
+
+	return b != NULL && count != 0 && count <= 8 && (reg & 0xff) + count <= 256 &&
+	       charger_write(b, (uint8_t)reg, bytes, count) == NULL;
 }
 
 /*

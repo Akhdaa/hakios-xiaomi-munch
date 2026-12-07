@@ -2,13 +2,13 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **660 arguments**: 500 read by the kernel, 25 by the loader, 170 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **764 arguments**: 592 read by the kernel, 34 by the loader, 196 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
 Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl kern.bootargs`).
 
-## GPU and display (176)
+## GPU and display (184)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -40,6 +40,8 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `bl_auto_pct` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_BL_AUTO_PCT` |  |
 | `bl_dim_ms` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_BL_DIM_MS` |  |
 | `bl_panel_dim` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_BL_PANEL_DIM` |  |
+| `board_pil_gpu` | K | `hakios.adreno.c` | `CONFIG_BOARD_PIL_GPU` |  |
+| `board_pil_gpu_size` | K | `hakios.adreno.c` | `CONFIG_BOARD_PIL_GPU_SIZE` |  |
 | `ddr_vote` | K | `hakios.cpufreq.c`, `munch_dsi.c` | `CONFIG_DDR_VOTE` |  |
 | `display_probe` | K | `hakios.adreno.c` | `CONFIG_DISPLAY_PROBE` |  |
 | `fb_back` | KL | `MiniIOMobileFramebuffer.cpp`, `loader.c` | `CONFIG_FB_BACK` |  |
@@ -48,6 +50,8 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `fb_beat` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_BEAT` |  |
 | `fb_bind` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_BIND` |  |
 | `fb_ca_hz` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_CA_HZ` |  |
+| `fb_clear_sync` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_CLEAR_SYNC` |  |
+| `fb_cmd_sync` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_CMD_SYNC` |  |
 | `fb_color` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_COLOR` |  |
 | `fb_corner` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_CORNER` |  |
 | `fb_diff` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_DIFF` |  |
@@ -68,6 +72,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `fb_queue` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_QUEUE` |  |
 | `fb_rows` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_ROWS` |  |
 | `fb_scan` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_SCAN` |  |
+| `fb_scan_miss` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_SCAN_MISS` |  |
 | `fb_sleep` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_FB_SLEEP` |  |
 | `fb_slots` | KL | `MiniIOMobileFramebuffer.cpp`, `loader.c` | `CONFIG_FB_SLOTS` |  |
 | `fb_slots_more` | KL | `MiniIOMobileFramebuffer.cpp`, `loader.c` | `CONFIG_FB_SLOTS_MORE` |  |
@@ -153,10 +158,12 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `gpugov` | K | `hakios.adreno.c` | `CONFIG_GPUGOV` |  |
 | `gpugov_down` | K | `hakios.adreno.c` | `CONFIG_GPUGOV_DOWN` |  |
 | `gpugov_down_ms` | K | `hakios.adreno.c` | `CONFIG_GPUGOV_DOWN_MS` |  |
+| `gpugov_idle` | K | `hakios.adreno.c` | `CONFIG_GPUGOV_IDLE` |  |
 | `gpugov_jump` | K | `hakios.adreno.c` | `CONFIG_GPUGOV_JUMP` |  |
 | `gpugov_touch_ms` | K | `hakios.adreno.c` | `CONFIG_GPUGOV_TOUCH_MS` |  |
 | `gpugov_up` | K | `hakios.adreno.c` | `CONFIG_GPUGOV_UP` |  |
 | `hakios_kver` | K | `MiniIOMobileFramebuffer.cpp`, `hakios.version.c` |  | the loader (from the payload's kernel.ver) |
+| `hdb_screen` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_HDB_SCREEN` |  |
 | `mdp_clk` | K | `munch_dsi.c` | `CONFIG_MDP_CLK` |  |
 | `mesa_cache` | U | `alioth_metal.m`, `gl_osmesa_app.c` | `CONFIG_MESA_CACHE` |  |
 | `metal` | KU | `HakiosMetal.m`, `MiniIOMobileFramebuffer.cpp`, `inject_alioth_metal.c`, `inject_sb.c` | `CONFIG_METAL` |  |
@@ -168,8 +175,9 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `panel_check` | K | `munch_dsi.c` | `CONFIG_PANEL_CHECK` |  |
 | `panel_dcs` | K | `munch_dsi.c` | `CONFIG_PANEL_DCS` |  |
 | `panel_hs` | K | `munch_dsi.c` | `CONFIG_PANEL_HS` |  |
-| `panel_hz` | K | `munch_dsi.c` | `CONFIG_PANEL_HZ` |  |
+| `panel_hz` | K | `hakios.munch_flip.c`, `munch_dsi.c` | `CONFIG_PANEL_HZ` |  |
 | `panel_level` | K | `MiniIOMobileFramebuffer.cpp`, `munch_dsi.c` | `CONFIG_PANEL_LEVEL` |  |
+| `panel_pause` | K | `munch_dsi.c` | `CONFIG_PANEL_PAUSE` |  |
 | `panel_sleep` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_PANEL_SLEEP` |  |
 | `panel_te120` | K | `munch_dsi.c` | `CONFIG_PANEL_TE120` |  |
 | `rec_mb` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_REC_MB` |  |
@@ -186,16 +194,17 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `surftrace_of` | K | `MiniIOSurface.cpp` | `CONFIG_SURFTRACE_OF` |  |
 | `touch_lat` | KU | `HakiosMetalCA.m`, `MiniIOMobileFramebuffer.cpp`, `eagl.c`, `eagl_app.c`, `hakios.goodix.c`, `hakios.gpu.cpp`, `hakios.input.c`, `hakios.munch_touch.c`, `inject.c`, `inject_sb.c` | `CONFIG_TOUCH_LAT` |  |
 | `touch_sync` | K | `MiniIOMobileFramebuffer.cpp`, `hakios.input.c` | `CONFIG_TOUCH_SYNC` |  |
-| `var_store` | LU | `gl_osmesa_app.c`, `gnss_bootargs.h`, `init.c`, `loader.c` | `CONFIG_VAR_STORE` |  |
+| `var_store` | KLU | `gl_osmesa_app.c`, `gnss_bootargs.h`, `hakios.munch_x55.c`, `hakios.otg.c`, `init.c`, `inject_np.m`, `inject_ui.c`, `loader.c`, `usbmount.c` | `CONFIG_VAR_STORE` |  |
 | `vblur` | U | `eagl.c`, `eagl_app.c` | `CONFIG_VBLUR` |  |
 
-## Security stand-ins (1)
+## Security stand-ins (2)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
+| `munch_passcode` | KLU | `MiniAppleKeyStore.cpp`, `init.c`, `inject_sb.c`, `loader.c` | `CONFIG_MUNCH_PASSCODE` |  |
 | `privs` | K | `kern_minimac.c` | `CONFIG_PRIVS` |  |
 
-## Wi-Fi (46)
+## Wi-Fi (50)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -207,6 +216,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `wifi_ask` | K | `hakios.wifi.c` | `CONFIG_WIFI_ASK` |  |
 | `wifi_ba` | K | `lx_80211.c` | `CONFIG_WIFI_BA` | implied by wifi=1 |
 | `wifi_cal` | K | `hakios.wlfw.c` | `CONFIG_WIFI_CAL` |  |
+| `wifi_ce_storm` | K | `lx_bus.c` | `CONFIG_WIFI_CE_STORM` |  |
 | `wifi_dirty` | K | `hakios.wifi.c` | `CONFIG_WIFI_DIRTY` |  |
 | `wifi_eap_assoc` | K | `hakios.apple80211.c` | `CONFIG_WIFI_EAP_ASSOC` |  |
 | `wifi_eap_wait` | K | `lx_80211.c` | `CONFIG_WIFI_EAP_WAIT` |  |
@@ -226,6 +236,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `wifi_mac` | K | `hakios.wifi.c` | `CONFIG_WIFI_MAC` |  |
 | `wifi_mimo` | K | `lx_80211.c` | `CONFIG_WIFI_MIMO` |  |
 | `wifi_mission` | K | `hakios.wlfw.c` | `CONFIG_WIFI_MISSION` |  |
+| `wifi_mon_ms` | K | `lx_base.c` | `CONFIG_WIFI_MON_MS` |  |
 | `wifi_new` | K | `hakios.wifi.c` | `CONFIG_WIFI_NEW` |  |
 | `wifi_off_wait` | K | `lx_bus.c` | `CONFIG_WIFI_OFF_WAIT` |  |
 | `wifi_pause` | K | `hakios.wifi.c` | `CONFIG_WIFI_PAUSE` |  |
@@ -235,8 +246,10 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `wifi_ready` | K | `hakios.wlfw.c` | `CONFIG_WIFI_READY` |  |
 | `wifi_retry` | K | `hakios.sta.c` | `CONFIG_WIFI_RETRY` |  |
 | `wifi_return` | K | `hakios.wifi.c` | `CONFIG_WIFI_RETURN` |  |
+| `wifi_rssi_event` | K | `hakios.apple80211.c` | `CONFIG_WIFI_RSSI_EVENT` |  |
 | `wifi_sae` | K | `hakios.apple80211.c`, `lx_80211.c` | `CONFIG_WIFI_SAE` |  |
 | `wifi_scan` | K | `lx_bus.c` | `CONFIG_WIFI_SCAN` |  |
+| `wifi_settings` | K | `hakios.sta.c` | `CONFIG_WIFI_SETTINGS` |  |
 | `wifi_smmu` | K | `hakios.wifi.c` | `CONFIG_WIFI_SMMU` | implied by wifi=1 (as 2) |
 | `wifi_station` | K | `lx_bus.c` | `CONFIG_WIFI_STATION` | implied by wifi=1 |
 | `wifi_step` | K | `hakios.wifi.c` | `CONFIG_WIFI_STEP` |  |
@@ -305,7 +318,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `soc_pas_mpss` | K | `hakios.mpss.c` | `CONFIG_SOC_PAS_MPSS` |  |
 | `soc_smem` | K | `hakios.mpss.c`, `hakios.socinfo.c` | `CONFIG_SOC_SMEM` |  |
 
-## Audio and battery (55)
+## Audio and battery (57)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -345,12 +358,13 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `mic_si` | K | `hakios.mic.c` | `CONFIG_MIC_SI` |  |
 | `mic_tap` | K | `hakios.mic.c` | `CONFIG_MIC_TAP` |  |
 | `mic_test` | K | `hakios.mic.c` | `CONFIG_MIC_TEST` |  |
-| `munch_modem_voice` | KU | `hakios.adsp.c`, `hakios.munch_x55.c`, `hakios.sound.c`, `hk_telephony.m` | `CONFIG_MUNCH_MODEM_VOICE` |  |
+| `munch_mic_dual` | K | `hakios.mic.c` | `CONFIG_MUNCH_MIC_DUAL` |  |
+| `munch_modem_voice` | KU | `hakios.adsp.c`, `hakios.munch_x55.c`, `hakios.sound.c`, `hk_telephony.m`, `munch_voice.m`, `munch_voice_phone.m` | `CONFIG_MUNCH_MODEM_VOICE` |  |
 | `munch_modem_voice_audio` | K | `hakios.adsp.c`, `hakios.munch_x55.c`, `hakios.sound.c` | `CONFIG_MUNCH_MODEM_VOICE_AUDIO` |  |
 | `rec_sound` | K | `hakios.audio.c` | `CONFIG_REC_SOUND` |  |
 | `rec_sound_fed` | K | `hakios.audio.c` | `CONFIG_REC_SOUND_FED` |  |
 | `rec_sound_mic` | K | `hakios.audio.c` | `CONFIG_REC_SOUND_MIC` |  |
-| `root_apfs` | KLU | `hakios.adsp.c`, `hakios.munch_x55.c`, `hakios.sound.c`, `init.c`, `loader.c` | `CONFIG_ROOT_APFS` |  |
+| `root_apfs` | KLU | `hakios.adsp.c`, `hakios.munch_x55.c`, `hakios.otg.c`, `hakios.sound.c`, `init.c`, `inject_ui.c`, `loader.c`, `usbmount.c` | `CONFIG_ROOT_APFS` |  |
 | `sound` | K | `hakios.munch_amp.c`, `hakios.sound.c` | `CONFIG_SOUND` |  |
 | `sound_below` | K | `hakios.sound.c` | `CONFIG_SOUND_BELOW` |  |
 | `sound_bits` | K | `hakios.sound.c` | `CONFIG_SOUND_BITS` |  |
@@ -362,6 +376,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `sound_rate` | K | `hakios.sound.c` | `CONFIG_SOUND_RATE` |  |
 | `sound_reclaim` | K | `hakios.sound.c` | `CONFIG_SOUND_RECLAIM` |  |
 | `sound_secs` | K | `hakios.sound.c` | `CONFIG_SOUND_SECS` |  |
+| `sound_step_pause_ms` | K | `hakios.sound.c` | `CONFIG_SOUND_STEP_PAUSE_MS` |  |
 | `speaker_probe` | K | `hakios.munch_speaker.c`, `hakios.speaker.c` | `CONFIG_SPEAKER_PROBE` |  |
 | `virtio_sound` | K | `hakios.virtio_sound.c` | `CONFIG_VIRTIO_SOUND` |  |
 
@@ -383,15 +398,17 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cam_shutter` | K | `hakios.camera.c` | `CONFIG_CAM_SHUTTER` |  |
 | `cam_vblank` | K | `hakios.camera.c` | `CONFIG_CAM_VBLANK` |  |
 
-## Touch and buttons (13)
+## Touch and buttons (15)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
 | `buttons` | K | `hakios.buttons.c` | `CONFIG_BUTTONS` |  |
 | `buttons_steps` | K | `hakios.buttons.c` | `CONFIG_BUTTONS_STEPS` |  |
+| `loader_leave` | K | `hakios.input.c` | `CONFIG_LOADER_LEAVE` |  |
 | `press_power` | K | `hakios.buttons.c` | `CONFIG_PRESS_POWER` |  |
 | `press_power_ms` | K | `hakios.buttons.c` | `CONFIG_PRESS_POWER_MS` |  |
 | `press_power_n` | K | `hakios.buttons.c` | `CONFIG_PRESS_POWER_N` |  |
+| `screen_capture` | KL | `hakios.input.c`, `hakios.munch_flip.c`, `loader.c` | `CONFIG_SCREEN_CAPTURE` |  |
 | `touch_exit` | K | `hakios.input.c` | `CONFIG_TOUCH_EXIT` |  |
 | `touch_flip` | K | `hakios.goodix.c`, `hakios.munch_touch.c` | `CONFIG_TOUCH_FLIP` |  |
 | `touch_poll_us` | K | `hakios.goodix.c`, `hakios.munch_touch.c` | `CONFIG_TOUCH_POLL_US` |  |
@@ -436,7 +453,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `apfs_write_path` | K | `hakios.apfs_check.c` | `CONFIG_APFS_WRITE_PATH` |  |
 | `ufs_bench` | K | `hakios.ufs.c` | `CONFIG_UFS_BENCH` |  |
 | `ufs_check` | K | `hakios.ufs.c` | `CONFIG_UFS_CHECK` |  |
-| `ufs_native` | KL | `hakios.ufs.c`, `loader.c` | `CONFIG_UFS_NATIVE` |  |
+| `ufs_native` | KLU | `hakios.ufs.c`, `init.c`, `loader.c` | `CONFIG_UFS_NATIVE` |  |
 | `ufs_native_bench` | K | `hakios.ufs.c` | `CONFIG_UFS_NATIVE_BENCH` |  |
 | `ufs_native_buffer` | K | `hakios.ufshc.c` | `CONFIG_UFS_NATIVE_BUFFER` |  |
 | `ufs_native_check` | K | `hakios.ufs.c` | `CONFIG_UFS_NATIVE_CHECK` |  |
@@ -445,18 +462,32 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_native_slots` | K | `hakios.ufshc.c` | `CONFIG_UFS_NATIVE_SLOTS` |  |
 | `ufs_native_spin` | K | `hakios.ufshc.c` | `CONFIG_UFS_NATIVE_SPIN` |  |
 | `ufs_shared_pa` | K | `hakios.ufs.c` |  | the loader (the address of its block-service page) |
-| `ufs_write` | KL | `hakios.ufs.c`, `loader.c` | `CONFIG_UFS_WRITE` |  |
+| `ufs_write` | KLU | `hakios.otg.c`, `hakios.ufs.c`, `init.c`, `loader.c` | `CONFIG_UFS_WRITE` |  |
 | `var_save_ms` | K | `hakios.ufs.c` | `CONFIG_VAR_SAVE_MS` |  |
 | `virtio_blk` | K | `hakios.virtio_blk.c` | `CONFIG_VIRTIO_BLK` |  |
 
-## USB (4)
+## USB (18)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
-| `hw` | KU | `hakios.usb.c`, `inject_sb.c` | `CONFIG_HW` |  |
-| `usb` | KL | `hakios.usb.c`, `loader.c` | `CONFIG_USB` |  |
+| `hw` | KU | `hakios.otg.c`, `hakios.usb.c`, `inject_sb.c`, `inject_search.m` | `CONFIG_HW` |  |
+| `ntfs_write` | KU | `hakios.fs.c`, `usbmount.c` | `CONFIG_NTFS_WRITE` |  |
+| `otg` | KL | `hakios.otg.c`, `hakios.usb.c`, `loader.c` | `CONFIG_OTG` |  |
+| `otg_debug` | K | `hakios.usbhost.c` | `CONFIG_OTG_DEBUG` |  |
+| `otg_ma` | K | `hakios.otg.c` | `CONFIG_OTG_MA` |  |
+| `otg_poll_us` | K | `hakios.usbhost.c` | `CONFIG_OTG_POLL_US` |  |
+| `otg_pool_pa` | KL | `hakios.usbhost.c`, `loader.c` | `CONFIG_OTG_POOL_PA` |  |
+| `otg_step_ms` | K | `hakios.usbhost.c` | `CONFIG_OTG_STEP_MS` |  |
+| `otg_verbose` | K | `hakios.otg.c` | `CONFIG_OTG_VERBOSE` |  |
+| `otg_xhci` | K | `hakios.otg.c` | `CONFIG_OTG_XHCI` |  |
+| `usb` | KL | `hakios.otg.c`, `hakios.usb.c`, `loader.c` | `CONFIG_USB` |  |
+| `usb_gadget` | KL | `hakios.usb.c`, `loader.c` | `CONFIG_USB_GADGET` |  |
+| `usb_host` | KL | `hakios.otg.c`, `loader.c` | `CONFIG_USB_HOST` |  |
 | `usb_name` | K | `hakios.usb.c` | `CONFIG_USB_NAME` |  |
 | `usbfree` | K | `hakios.usb.c` |  | the munch loader (UEFI USB stopped for this run) |
+| `usbmsc` | KLU | `hakios.fs.c`, `hakios.usbmsc.c`, `loader.c`, `usbmount.c` | `CONFIG_USBMSC` |  |
+| `usbmsc_write` | K | `hakios.usbmsc.c` | `CONFIG_USBMSC_WRITE` |  |
+| `var_hfs` | KLU | `hakios.munch_x55.c`, `hakios.otg.c`, `init.c`, `inject_ui.c`, `loader.c`, `usbmount.c` | `CONFIG_VAR_HFS` |  |
 
 ## Network (4)
 
@@ -467,7 +498,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `net_trace` | K | `hakios.net.c` | `CONFIG_NET_TRACE` |  |
 | `virtio_net` | K | `hakios.virtio_net.c` | `CONFIG_VIRTIO_NET` |  |
 
-## Haptics and torch (10)
+## Haptics and torch (11)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -475,6 +506,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `haptic_effect` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_EFFECT` |  |
 | `haptic_i2c_fix` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_I2C_FIX` |  |
 | `haptic_idle` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_IDLE` |  |
+| `haptic_recover` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_RECOVER` |  |
 | `haptic_tap_floor` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_TAP_FLOOR` |  |
 | `haptic_tap_wave` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_TAP_WAVE` |  |
 | `haptic_warm` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_WARM` |  |
@@ -482,7 +514,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `torch_max_s` | K | `hakios.munch_torch.c`, `hakios.torch.c` | `CONFIG_TORCH_MAX_S` |  |
 | `torch_secs` | K | `hakios.munch_torch.c`, `hakios.torch.c` | `CONFIG_TORCH_SECS` |  |
 
-## Chip, thermal and PMIC (11)
+## Chip, thermal and PMIC (13)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -492,19 +524,22 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `soc_smem_size` | K | `hakios.socinfo.c` | `CONFIG_SOC_SMEM_SIZE` |  |
 | `socinfo` | K | `hakios.socinfo.c` | `CONFIG_SOCINFO` |  |
 | `thermal` | K | `hakios.thermal.c` | `CONFIG_THERMAL` |  |
+| `thermal_battery_stop` | K | `hakios.thermal.c` | `CONFIG_THERMAL_BATTERY_STOP` |  |
 | `thermal_hold` | K | `hakios.thermal.c` | `CONFIG_THERMAL_HOLD` |  |
 | `thermal_log` | K | `hakios.thermal.c` | `CONFIG_THERMAL_LOG` |  |
 | `thermal_poll` | K | `hakios.thermal.c` | `CONFIG_THERMAL_POLL` |  |
+| `thermal_rise_stop` | K | `hakios.thermal.c` | `CONFIG_THERMAL_RISE_STOP` |  |
 | `thermal_slow` | K | `hakios.thermal.c` | `CONFIG_THERMAL_SLOW` |  |
 | `thermal_stop` | K | `hakios.thermal.c` | `CONFIG_THERMAL_STOP` |  |
 
-## CPU, memory and boot (30)
+## CPU, memory and boot (35)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
 | `applog` | K | `(patch)` | `CONFIG_APPLOG` |  |
 | `applog_name` | K | `(patch)` | `CONFIG_APPLOG_NAME` |  |
 | `bootcpu` | KL | `loader.c`, `loader_return.c` | `CONFIG_BOOTCPU` |  |
+| `cpu0_ram` | KL | `loader.c`, `loader_return.c` | `CONFIG_CPU0_RAM` |  |
 | `cpufreq_hwtop` | K | `hakios.cpufreq.c` | `CONFIG_CPUFREQ_HWTOP` |  |
 | `cpufreq_prime_mhz` | K | `hakios.cpufreq.c` | `CONFIG_CPUFREQ_PRIME_MHZ` |  |
 | `cpugov` | K | `hakios.cpufreq.c` | `CONFIG_CPUGOV` |  |
@@ -512,7 +547,11 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ddr` | K | `hakios.cpufreq.c` | `CONFIG_DDR` |  |
 | `ddr_off` | K | `hakios.cpufreq.c` | `CONFIG_DDR_OFF` |  |
 | `ddr_rest` | K | `hakios.cpufreq.c` | `CONFIG_DDR_REST` |  |
+| `ddr_sleep_tcs` | K | `hakios.cpufreq.c` | `CONFIG_DDR_SLEEP_TCS` |  |
 | `epoch` | K | `GenericARMPE.cpp` |  | xl (the host's clock) |
+| `exec_env` | K | `(patch)` | `CONFIG_EXEC_ENV` |  |
+| `gov_idle` | K | `hakios.cpufreq.c` | `CONFIG_GOV_IDLE` |  |
+| `halt_to_loader` | K | `loader_return.c` | `CONFIG_HALT_TO_LOADER` |  |
 | `hv_wdt_pet` | K | `loader_return.c` |  | the loader, when it has armed the watchdog (the runner also passes it) |
 | `loader_quiesce_irqoff` | K | `loader_return.c` | `CONFIG_LOADER_QUIESCE_IRQOFF` |  |
 | `loader_return_after` | KL | `loader.c`, `loader_return.c` |  | xl (XL_SECS) |
@@ -548,20 +587,24 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
-| `baseband` | L | `loader.c` | `CONFIG_BASEBAND` |  |
+| `baseband` | KLU | `hakios.munch_x55.c`, `init.c`, `loader.c` | `CONFIG_BASEBAND` |  |
 | `cpumask` | L | `loader.c` | `CONFIG_CPUMASK` |  |
 | `cpus` | L | `loader.c` | `CONFIG_CPUS` |  |
 | `gamut` | L | `loader.c` | `CONFIG_GAMUT` |  |
+| `munch_modem_impl` | KLU | `hakios.munch_modem.c`, `loader.c`, `munch_commcenter_sms.m`, `munch_voice.m`, `munch_voice_phone.m` | `CONFIG_MUNCH_MODEM_IMPL` |  |
 | `munch_torch` | KL | `hakios.munch_torch.c`, `loader.c` | `CONFIG_MUNCH_TORCH` |  |
 | `serial` | L | `loader.c` | `CONFIG_SERIAL` |  |
-| `ufs` | L | `loader.c` | `CONFIG_UFS` |  |
-| `ufs_probe` | L | `loader.c` | `CONFIG_UFS_PROBE` |  |
-| `var_hfs` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS` |  |
+| `ufs` | LU | `init.c`, `loader.c` | `CONFIG_UFS` |  |
+| `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 
-## User space (185)
+## User space (250)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
+| `af_fast` | U | `camera_device.c` | `CONFIG_AF_FAST` |  |
+| `af_notify` | U | `camera_device.c` | `CONFIG_AF_NOTIFY` |  |
+| `af_probe` | U | `camera_device.c` | `CONFIG_AF_PROBE` |  |
+| `af_status` | U | `camera_device.c` | `CONFIG_AF_STATUS` |  |
 | `app_images` | U | `inject_ui.c` | `CONFIG_APP_IMAGES` |  |
 | `appci` | U | `inject_appgl.c` | `CONFIG_APPCI` |  |
 | `appgl` | U | `inject_appgl.c` | `CONFIG_APPGL` |  |
@@ -574,6 +617,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `bt` | K | `hakios.bt.c` | `CONFIG_BT` |  |
 | `bt_again` | K | `hakios.bt.c` | `CONFIG_BT_AGAIN` |  |
 | `bt_idle` | K | `hakios.munch_bt.c` | `CONFIG_BT_IDLE` |  |
+| `bt_irq` | K | `hakios.munch_bt.c` | `CONFIG_BT_IRQ` |  |
 | `ca_metallib` | U | `inject.c` | `CONFIG_CA_METALLIB` |  |
 | `ca_probe` | U | `ca_probe.c` | `CONFIG_CA_PROBE` |  |
 | `ca_prof` | U | `HakiosMetalCA.m` | `CONFIG_CA_PROF` |  |
@@ -586,7 +630,9 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cam_profile` | U | `camera_device.c` | `CONFIG_CAM_PROFILE` |  |
 | `cam_rails` | K | `hakios.munch_camera.c` | `CONFIG_CAM_RAILS` |  |
 | `cam_rgb` | U | `camera_device.c` | `CONFIG_CAM_RGB` |  |
+| `cam_sat` | U | `camera_device.c` | `CONFIG_CAM_SAT` |  |
 | `cam_stats` | U | `camera_device.c` | `CONFIG_CAM_STATS` |  |
+| `cam_tone` | U | `camera_device.c` | `CONFIG_CAM_TONE` |  |
 | `cc_fade` | U | `inject_sb.c` | `CONFIG_CC_FADE` |  |
 | `cpu_suspend` | K | `psci_smp.c` | `CONFIG_CPU_SUSPEND` |  |
 | `cpu_suspend_min` | K | `psci_smp.c` | `CONFIG_CPU_SUSPEND_MIN` |  |
@@ -595,6 +641,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `fr_min_all` | U | `inject_ui.c` | `CONFIG_FR_MIN_ALL` |  |
 | `gl` | U | `inject.c`, `inject_sb.c` | `CONFIG_GL` |  |
 | `glcompile` | U | `inject.c` | `CONFIG_GLCOMPILE` |  |
+| `glink_irq` | K | `hakios.ipcc.c` | `CONFIG_GLINK_IRQ` |  |
 | `glno` | U | `inject.c` | `CONFIG_GLNO` |  |
 | `glsb3` | U | `inject.c` | `CONFIG_GLSB3` |  |
 | `glyes` | U | `inject.c` | `CONFIG_GLYES` |  |
@@ -602,12 +649,14 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `gnss_seed_for` | U | `gnss_feed.m` | `CONFIG_GNSS_SEED_FOR` |  |
 | `gnss_still` | U | `gnss_feed.m` | `CONFIG_GNSS_STILL` |  |
 | `idle_set` | K | `hakios.idle.h` | `CONFIG_IDLE_SET` |  |
+| `ipa_inspect` | U | `ipa_inspect_boot.h` | `CONFIG_IPA_INSPECT` |  |
 | `ipa_sign` | U | `ipainstall.m` | `CONFIG_IPA_SIGN` |  |
 | `jb` | U | `init.c` | `CONFIG_JB` |  |
 | `layercheck` | U | `inject_ui.c` | `CONFIG_LAYERCHECK` |  |
 | `loc_poll` | U | `loc_enable.m` | `CONFIG_LOC_POLL` |  |
 | `m2v_utrace` | U | `HakiosMetalCA.m` | `CONFIG_M2V_UTRACE` |  |
-| `mdm_idle` | K | `hakios.munch_x55.c` | `CONFIG_MDM_IDLE` |  |
+| `mdm_idle` | K | `hakios.munch_modem.c`, `hakios.munch_x55.c` | `CONFIG_MDM_IDLE` |  |
+| `mdm_irq` | K | `hakios.munch_modem.c` | `CONFIG_MDM_IRQ` |  |
 | `metal_air_cache` | U | `alioth_metal.m` | `CONFIG_METAL_AIR_CACHE` |  |
 | `metal_air_disk` | U | `alioth_metal.m` | `CONFIG_METAL_AIR_DISK` |  |
 | `metal_all` | U | `HakiosMetalCA.m` | `CONFIG_METAL_ALL` |  |
@@ -654,37 +703,68 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `metal_watch` | U | `inject.c` | `CONFIG_METAL_WATCH` |  |
 | `metal_work_pool` | U | `alioth_metal.m` | `CONFIG_METAL_WORK_POOL` |  |
 | `motion_hook` | U | `inject_motion.c` | `CONFIG_MOTION_HOOK` |  |
+| `mrui_metal` | U | `inject_alioth_metal.c`, `inject_ui.c` | `CONFIG_MRUI_METAL` |  |
+| `mrui_nobackdrop` | U | `inject_ui.c` | `CONFIG_MRUI_NOBACKDROP` |  |
+| `munch_alt_ims` | K | `hakios.munch_baseband.cpp` | `CONFIG_MUNCH_ALT_IMS` |  |
+| `munch_alt_rtpok` | K | `hakios.munch_baseband.cpp` | `CONFIG_MUNCH_ALT_RTPOK` |  |
+| `munch_alt_vops` | K | `hakios.munch_baseband.cpp` | `CONFIG_MUNCH_ALT_VOPS` |  |
 | `munch_bt` | K | `hakios.munch_bt.c` | `CONFIG_MUNCH_BT` |  |
 | `munch_bt_audio` | U | `init.c` | `CONFIG_MUNCH_BT_AUDIO` |  |
 | `munch_bt_rfr` | K | `hakios.munch_bt.c` | `CONFIG_MUNCH_BT_RFR` |  |
 | `munch_cam` | K | `hakios.munch_camera.c` | `CONFIG_MUNCH_CAM` |  |
+| `munch_cell_page` | U | `munch_cell_settings.m` | `CONFIG_MUNCH_CELL_PAGE` |  |
 | `munch_charge` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGE` |  |
 | `munch_charge_limit` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGE_LIMIT` |  |
+| `munch_charge_pd` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGE_PD` |  |
+| `munch_charge_qc` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGE_QC` |  |
+| `munch_charge_typec` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGE_TYPEC` |  |
 | `munch_charger_look` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGER_LOOK` |  |
+| `munch_commcenter` | KU | `hakios.munch_x55.c`, `init.c`, `munch_commcenter_sms.m`, `munch_voice.m`, `munch_voice_phone.m` | `CONFIG_MUNCH_COMMCENTER` |  |
+| `munch_dsds` | U | `munch_commcenter_dsds.c` | `CONFIG_MUNCH_DSDS` |  |
 | `munch_flip` | K | `hakios.munch_flip.c` | `CONFIG_MUNCH_FLIP` |  |
 | `munch_loc_enable` | U | `loc_enable.m` | `CONFIG_MUNCH_LOC_ENABLE` |  |
 | `munch_loc_test` | U | `loc_enable.m` | `CONFIG_MUNCH_LOC_TEST` |  |
-| `munch_modem` | KU | `hakios.munch_modem.c`, `net_test.m` | `CONFIG_MUNCH_MODEM` |  |
+| `munch_modem` | KU | `hakios.munch_modem.c`, `hakios.munch_x55.c`, `hk_telephony.m`, `init.c`, `inject_sb.c`, `inject_sms.m`, `munch_cell_settings.m`, `munch_voice_phone.m`, `net_test.m` | `CONFIG_MUNCH_MODEM` |  |
 | `munch_modem_ap2mdm` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_AP2MDM` |  |
 | `munch_modem_assist` | KU | `gnss_feed.m`, `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_ASSIST` |  |
 | `munch_modem_ats` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_ATS` |  |
 | `munch_modem_cached` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_CACHED` |  |
+| `munch_modem_cold` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_COLD` |  |
+| `munch_modem_crash_reason` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_CRASH_REASON` |  |
 | `munch_modem_cycle` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_CYCLE` |  |
-| `munch_modem_data` | KU | `hakios.munch_x55.c`, `net_test.m` | `CONFIG_MUNCH_MODEM_DATA` |  |
-| `munch_modem_ipv6` | KU | `hakios.munch_x55.c`, `net_test.m` | `CONFIG_MUNCH_MODEM_IPV6` |  |
+| `munch_modem_data` | KU | `hakios.munch_x55.c`, `hk_telephony.m`, `inject_sms.m`, `munch_cell_settings.m`, `munch_voice_phone.m`, `net_test.m` | `CONFIG_MUNCH_MODEM_DATA` |  |
+| `munch_modem_done_cycle` | K | `hakios.munch_pcie2.c`, `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_DONE_CYCLE` |  |
+| `munch_modem_dsd_probe` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_DSD_PROBE` |  |
+| `munch_modem_impl2_dump` | K | `hakios.munch_pcie2.c` | `CONFIG_MUNCH_MODEM_IMPL2_DUMP` |  |
+| `munch_modem_ipv6` | KU | `hakios.munch_x55.c`, `hk_telephony.m`, `net_test.m` | `CONFIG_MUNCH_MODEM_IPV6` |  |
 | `munch_modem_keep` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_KEEP` |  |
+| `munch_modem_l23_rounds` | K | `hakios.munch_modem.c`, `hakios.munch_pcie2.c` | `CONFIG_MUNCH_MODEM_L23_ROUNDS` |  |
+| `munch_modem_live_handoff` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_LIVE_HANDOFF` |  |
 | `munch_modem_loc` | KU | `gnss_feed.m`, `hakios.munch_x55.c`, `loc_enable.m` | `CONFIG_MUNCH_MODEM_LOC` |  |
+| `munch_modem_m3_linux` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_M3_LINUX` |  |
 | `munch_modem_m3_ms` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_M3_MS` |  |
+| `munch_modem_m3_nowake` | K | `hakios.munch_pcie2.c`, `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_M3_NOWAKE` |  |
+| `munch_modem_m3_retry_ms` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_M3_RETRY_MS` |  |
+| `munch_modem_m3_strict` | K | `hakios.munch_pcie2.c`, `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_M3_STRICT` |  |
+| `munch_modem_m3_wait_ms` | K | `hakios.munch_pcie2.c`, `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_M3_WAIT_MS` |  |
 | `munch_modem_manifest` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_MANIFEST` |  |
+| `munch_modem_mission_cycle` | K | `hakios.munch_pcie2.c`, `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_MISSION_CYCLE` |  |
 | `munch_modem_msi` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_MSI` |  |
 | `munch_modem_online` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_ONLINE` |  |
 | `munch_modem_online_prep` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_ONLINE_PREP` |  |
 | `munch_modem_opmode` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_OPMODE` |  |
 | `munch_modem_phys` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_PHYS` |  |
+| `munch_modem_pm_aspm` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_PM_ASPM` |  |
+| `munch_modem_pm_legacy` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_PM_LEGACY` |  |
 | `munch_modem_qrtr_rehello` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_QRTR_REHELLO` |  |
+| `munch_modem_refgen_100` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_REFGEN_100` |  |
+| `munch_modem_restart_secs` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_RESTART_SECS` |  |
+| `munch_modem_sahara_echo_mode` | K | `hakios.munch_pcie2.c`, `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_SAHARA_ECHO_MODE` |  |
 | `munch_modem_sahara_secs` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_SAHARA_SECS` |  |
+| `munch_modem_secondary_gw` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_SECONDARY_GW` |  |
 | `munch_modem_secs` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_SECS` |  |
-| `munch_modem_sms` | KU | `hakios.munch_x55.c`, `hk_telephony.m`, `inject_sms.m` | `CONFIG_MUNCH_MODEM_SMS` |  |
+| `munch_modem_sim` | KU | `hakios.munch_x55.c`, `hk_telephony.m`, `init.c`, `inject_sb.c`, `inject_sms.m`, `munch_cell_settings.m`, `munch_voice_phone.m`, `net_test.m` | `CONFIG_MUNCH_MODEM_SIM` |  |
+| `munch_modem_sms` | KU | `hakios.munch_x55.c`, `hk_telephony.m`, `inject_sms.m`, `munch_commcenter_sms.m`, `munch_voice.m`, `munch_voice_phone.m` | `CONFIG_MUNCH_MODEM_SMS` |  |
 | `munch_modem_socreset` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_SOCRESET` |  |
 | `munch_modem_tbu` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_TBU` |  |
 | `munch_modem_telephony` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_TELEPHONY` |  |
@@ -692,6 +772,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `munch_modem_tftp_harden` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_TFTP_HARDEN` |  |
 | `munch_modem_tftp_window` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_TFTP_WINDOW` |  |
 | `munch_modem_time` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_TIME` |  |
+| `munch_modem_warm_retrain` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_WARM_RETRAIN` |  |
 | `munch_modem_watch` | K | `hakios.munch_modem.c` | `CONFIG_MUNCH_MODEM_WATCH` |  |
 | `munch_modem_xtra` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_XTRA` |  |
 | `munch_modem_xtra_msg` | K | `hakios.munch_x55.c` | `CONFIG_MUNCH_MODEM_XTRA_MSG` |  |
@@ -701,8 +782,28 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `munch_wifi_autojoin` | U | `hk_wifijoin.c` | `CONFIG_MUNCH_WIFI_AUTOJOIN` |  |
 | `munch_wifi_irq` | K | `hakios.munch_mhi.c` | `CONFIG_MUNCH_WIFI_IRQ` |  |
 | `notify_ask` | U | `inject_notify.c` | `CONFIG_NOTIFY_ASK` |  |
+| `np_probe` | U | `inject_np.m` | `CONFIG_NP_PROBE` |  |
 | `orient_heartbeat` | K | `hakios.munch_slpi.c` | `CONFIG_ORIENT_HEARTBEAT` |  |
 | `pb_store` | U | `inject_pb.m` | `CONFIG_PB_STORE` |  |
+| `pcie2_cardsub` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_CARDSUB` |  |
+| `pcie2_dsds_probe` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_DSDS_PROBE` |  |
+| `pcie2_eetrace` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_EETRACE` |  |
+| `pcie2_ims_f0v4` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_IMS_F0V4` |  |
+| `pcie2_ims_v4` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_IMS_V4` |  |
+| `pcie2_imsdcm_ask_family` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_IMSDCM_ASK_FAMILY` |  |
+| `pcie2_imsdcm_keep_ask` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_IMSDCM_KEEP_ASK` |  |
+| `pcie2_imsdcm_nobind` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_IMSDCM_NOBIND` |  |
+| `pcie2_keep` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_KEEP` |  |
+| `pcie2_no_sms` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_NO_SMS` |  |
+| `pcie2_nr` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_NR` |  |
+| `pcie2_pdc_cmcc` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_PDC_CMCC` |  |
+| `pcie2_pdc_keep` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_PDC_KEEP` |  |
+| `pcie2_perst` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_PERST` |  |
+| `pcie2_perst_early` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_PERST_EARLY` |  |
+| `pcie2_pon_late` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_PON_LATE` |  |
+| `pcie2_power` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_POWER` |  |
+| `pcie2_survey` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_SURVEY` |  |
+| `pcie2_uiswitch` | K | `hakios.munch_pcie2.c` | `CONFIG_PCIE2_UISWITCH` |  |
 | `pcie_hold` | K | `hakios.munch_pcie.c` | `CONFIG_PCIE_HOLD` |  |
 | `pcie_mhi_wait` | K | `hakios.munch_mhi.c` | `CONFIG_PCIE_MHI_WAIT` |  |
 | `pcie_probe` | K | `hakios.munch_pcie.c` | `CONFIG_PCIE_PROBE` |  |
@@ -710,6 +811,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `pcie_rddm` | K | `hakios.munch_mhi.c` | `CONFIG_PCIE_RDDM` |  |
 | `pcie_slow` | K | `hakios.munch_pcie.c` | `CONFIG_PCIE_SLOW` |  |
 | `pcie_wait` | K | `hakios.munch_pcie.c` | `CONFIG_PCIE_WAIT` |  |
+| `pointer_ctx` | U | `inject.c` | `CONFIG_POINTER_CTX` |  |
 | `prof` | K | `hakios_prof.c` | `CONFIG_PROF` |  |
 | `prof_after` | K | `hakios_prof.c` | `CONFIG_PROF_AFTER` |  |
 | `prof_name` | K | `hakios_prof.c` | `CONFIG_PROF_NAME` |  |
@@ -721,6 +823,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ramfs_swap` | K | `ramfs.c` | `CONFIG_RAMFS_SWAP` |  |
 | `return_trace` | K | `hakios.munch_flip.c` | `CONFIG_RETURN_TRACE` |  |
 | `sb_delay` | U | `inject_sb.c` |  | xl (XL_SB_DELAY) |
+| `sb_reflect` | U | `inject_sb.c` | `CONFIG_SB_REFLECT` |  |
 | `search_model` | U | `inject_search.m` | `CONFIG_SEARCH_MODEL` |  |
 | `slpi` | K | `hakios.munch_slpi.c` | `CONFIG_SLPI` |  |
 | `slpi_again` | K | `hakios.munch_slpi.c` | `CONFIG_SLPI_AGAIN` |  |
@@ -744,6 +847,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `touch_stat` | K | `hakios.munch_touch.c` | `CONFIG_TOUCH_STAT` |  |
 | `tu_debug` | U | `HakiosMetalCA.m` | `CONFIG_TU_DEBUG` |  |
 | `ui_lite` | U | `inject_sb.c` | `CONFIG_UI_LITE` |  |
+| `usb_trust_retry` | U | `usbmux.c` | `CONFIG_USB_TRUST_RETRY` |  |
 | `wallpaper_cache` | U | `inject_sb.c` | `CONFIG_WALLPAPER_CACHE` |  |
 | `wallpaper_freeze` | U | `inject_sb.c` | `CONFIG_WALLPAPER_FREEZE` |  |
 | `weather_standin` | U | `weather_standin.m` | `CONFIG_WEATHER_STANDIN` |  |

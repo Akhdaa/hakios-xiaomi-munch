@@ -1,5 +1,8 @@
+/* Matched 60/90 Hz soak support adapted from printlndarling/hakios-thyme ff33411. */
+/* Command-mode copy window adapted from printlndarling/hakios-thyme 62229fa. */
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_dsi.c), APSL 2.0.
+ * Scan-out tracking adapted from xiongnemo/hakios-alioth b7f7206.
  *
  * The POCO F4's display engine as Mu-Silicium leaves it, read only: step 1 of page flips without a CPU copy (the
  * Redmi K40's way, xiongnemo/hakios-alioth bsd/dev/alioth_dsi.c: the frame drawn into another buffer, or CoreAnimation's
@@ -22,10 +25,12 @@
  * sde_hw_lm.c, sde_hw_intf.c); INTF_1 at 0xae6b800, the one the POCO F4's DSI0 panel is on (MiniIOMobileFramebuffer).
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/startup.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/hakios.version.h>
@@ -36,11 +41,14 @@ extern kern_return_t thread_terminate(thread_t thread);
 
 #define MDSS_PHYS               0x0ae00000UL
 #define INTF1_PHYS              0x0ae6b800UL
+#define TEAR_CHECK_EN           0x284
 #define TEAR_SYNC_CONFIG_VSYNC  0x288
 #define TEAR_SYNC_CONFIG_HEIGHT 0x28c
 #define TEAR_LINE_COUNT         0x2b0
 #define TEAR_AUTOREFRESH_CONFIG 0x2b4
 #define INTF_FRAME_COUNT        0x0ac
+#define INTF_LINE_COUNT         0x0b0
+#define TEAR_INT_COUNT_VAL      0x298
 #define INTF_MISR_CTRL          0x180
 #define INTF_MISR_SIGNATURE     0x184
 #define MISR_ENABLE             (1u << 8)
@@ -139,6 +147,75 @@ static uint32_t pcc_saved[PCC_LAST / 4 + 1];
 static uint32_t silicium_src_size, silicium_stride, silicium_qs_op, silicium_pe[9];
 static const uint32_t pe_regs[9] = { 0x100, 0x104, 0x108, 0x110, 0x114, 0x118, 0x120, 0x124, 0x128 };
 
+/* screen_capture=1: keep the VIG0 source without reading MMIO during a screenshot. */
+static TUNABLE(uint32_t, screen_capture, "screen_capture", 0);
+static LCK_GRP_DECLARE(screen_group, "hakios-scanout");
+static LCK_SPIN_DECLARE(screen_source_lock, &screen_group);
+static struct scan_source {
+	uint32_t addr, size, stride;
+} pending_source, shown_source;
+
+static bool
+boot_screen_source(struct scan_source *source)
+{
+	PE_Video video;
+
+	if (PE_current_console(&video) != 0 || video.v_baseAddr != FB_PHYS ||
+	    video.v_width > UINT16_MAX || video.v_height > UINT16_MAX || video.v_rowBytes > UINT16_MAX) {
+		return false;
+	}
+	*source = (struct scan_source){ FB_PHYS, ((uint32_t)video.v_height << 16) | (uint32_t)video.v_width,
+	    (uint32_t)video.v_rowBytes };
+	return true;
+}
+
+static void
+track_screen_write(uint32_t off, uint32_t value)
+{
+	/* Quiesce can run with other CPUs stopped. It has no subsequent readers. */
+	if (!ml_get_interrupts_enabled()) {
+		return;
+	}
+	lck_spin_lock(&screen_source_lock);
+	if (off == VIG0_OFF + SSPP_SRC0_ADDR) {
+		if (pending_source.size == 0 && pending_source.stride == 0) {
+			(void)boot_screen_source(&pending_source);
+		}
+		pending_source.addr = value;
+	} else if (off == VIG0_OFF + SSPP_SRC_SIZE) {
+		pending_source.size = value;
+	} else if (off == VIG0_OFF + SSPP_SRC_YSTRIDE0) {
+		pending_source.stride = value & 0xffff;
+	} else if (value & CTL_FLUSH_VIG0) {
+		shown_source = pending_source;
+	}
+	lck_spin_unlock(&screen_source_lock);
+}
+
+bool hakios_munch_screen_source(uint64_t *phys, uint32_t *width, uint32_t *height, uint32_t *stride);
+
+bool
+hakios_munch_screen_source(uint64_t *phys, uint32_t *width, uint32_t *height, uint32_t *stride)
+{
+	struct scan_source source;
+
+	if (screen_capture != 1 || !hakios_soc_is("sm8250")) {
+		return false;
+	}
+	lck_spin_lock(&screen_source_lock);
+	source = shown_source;
+	lck_spin_unlock(&screen_source_lock);
+	/* Without a recorded flip, the front-buffer path still uses the boot console. */
+	if (source.addr == 0 && !boot_screen_source(&source)) {
+		return false;
+	}
+	*phys = source.addr;
+	*width = source.size & 0xffff;
+	*height = source.size >> 16;
+	*stride = source.stride;
+	return true;
+}
+
 static inline uint32_t md_rd(uint32_t off) { return *(volatile uint32_t *)(mdss + off); }
 static inline void
 md_wr(uint32_t off, uint32_t v)
@@ -146,6 +223,10 @@ md_wr(uint32_t off, uint32_t v)
 	__asm__ volatile("dsb sy" ::: "memory");       /* the pixels before the address */
 	*(volatile uint32_t *)(mdss + off) = v;
 	__asm__ volatile("dsb sy" ::: "memory");
+	if (screen_capture == 1 && (off == VIG0_OFF + SSPP_SRC0_ADDR || off == VIG0_OFF + SSPP_SRC_SIZE ||
+	    off == VIG0_OFF + SSPP_SRC_YSTRIDE0 || off == CTL0_OFF + CTL_FLUSH)) {
+		track_screen_write(off, v);
+	}
 }
 /* Preserve a pending post-processing flush when the presenter also changes the source. */
 static void
@@ -262,6 +343,12 @@ hakios_munch_refresh_hz(void)
 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
 	uint64_t hz = elapsed != 0 ? (uint64_t)frames * NSEC_PER_SEC / elapsed : 0;
 
+	uint32_t panel_hz = 0;
+
+	PE_parse_boot_argn("panel_hz", &panel_hz, sizeof(panel_hz));
+	if (panel_hz == 90 && hz >= 75 && hz < 100) {
+		return 90;
+	}
 	return hz >= 100 && hz <= 140 ? 120 : hz >= 48 && hz <= 72 ? 60 : 0;
 }
 
@@ -283,6 +370,52 @@ uint32_t
 hakios_munch_scan_line(void)
 {
 	return intf != 0 ? if_rd(TEAR_LINE_COUNT) & 0xffff : 0;
+}
+
+/*
+ * Observe a whole TE and the end of its transfer before permitting a CPU copy
+ * to the single scan-out buffer. All hardware access uses the Munch flip probe's
+ * existing mapping. The display lock excludes panel power changes.
+ */
+bool hakios_munch_wait_copy(uint64_t copy_ns, uint32_t hz);
+
+bool
+hakios_munch_wait_copy(uint64_t copy_ns, uint32_t hz)
+{
+	uint64_t period, copy, edge = 0;
+	uint32_t previous;
+	bool sending = false;
+
+	if (hz < 60 || hz > 120 || !maps() || !(if_rd(TEAR_CHECK_EN) & 1u) ||
+	    if_rd(TEAR_AUTOREFRESH_CONFIG) != 0x80000001u) {
+		return false;
+	}
+	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &period);
+	nanoseconds_to_absolutetime(copy_ns + 250 * NSEC_PER_USEC, &copy);
+	uint64_t limit = mach_absolute_time() + 2 * period;
+	previous = if_rd(TEAR_INT_COUNT_VAL) & 0xffffu;
+	for (uint64_t now = mach_absolute_time(); now < limit; now = mach_absolute_time()) {
+		uint32_t before = if_rd(TEAR_INT_COUNT_VAL) & 0xffffu;
+		uint32_t line = if_rd(INTF_LINE_COUNT);
+		uint32_t phase = if_rd(TEAR_INT_COUNT_VAL) & 0xffffu;
+
+		if (before < previous || phase < before) {
+			edge = now;
+			sending = false;
+		}
+		previous = phase;
+		if (phase < before) {
+			continue;
+		}
+		if (edge != 0 && line > 1 && now - edge < period) {
+			sending = true;
+		}
+		if (sending && line <= 1 && now - edge + copy < period) {
+			return true;
+		}
+		delay_for_interval(10, NSEC_PER_USEC);
+	}
+	return false;
 }
 
 /* VIG0 as Silicium sets it: `fb_phys`, the panel's size, unscaled. Taken at the next frame. */
@@ -324,6 +457,11 @@ hakios_munch_flip_probe(uint64_t fb_phys, uint32_t stride, uint32_t width, uint3
 	uint32_t addr = md_rd(VIG0_OFF + SSPP_SRC0_ADDR), ys = md_rd(VIG0_OFF + SSPP_SRC_YSTRIDE0) & 0xffff;
 	uint32_t size = md_rd(VIG0_OFF + SSPP_SRC_SIZE), layer = md_rd(CTL0_OFF + CTL_LAYER0), refresh = if_rd(TEAR_AUTOREFRESH_CONFIG);
 
+	if (screen_capture == 1) {
+		lck_spin_lock(&screen_source_lock);
+		shown_source = pending_source = (struct scan_source){ addr, size, ys };
+		lck_spin_unlock(&screen_source_lock);
+	}
 	hakios_tl("munch flip: VIG0 addr %#x stride %u size %ux%u, CTL0 layer0 %#x, autorefresh %#x\n", addr, ys, size & 0xffff,
 	    size >> 16, layer, refresh);
 	if (addr != (uint32_t)fb_phys || ys != stride || (size & 0xffff) != width || (size >> 16) != height || (layer & 7) == 0 ||

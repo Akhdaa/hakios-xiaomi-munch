@@ -47,7 +47,7 @@ if [ -d xnu-src/xnu-8796.121.2 ]; then
 	python3 tools/hakios-config.py kernel --tree xnu-src/xnu-8796.121.2 || exit 1
 fi
 log=${KERNEL_LOG:-xnu-build.log}
-./xnu-build.sh -k "$@" 2>&1 | tee "$log"
+LC_ALL=C ./xnu-build.sh -k "$@" 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 # The kernel's name is HakiOS's: XNU's build calls its output mach.<config>.<machine>, and the copy every tool takes
 # (xl, make phone, make qemu-open, tools/update-prebuilt.sh) is ./hakios-kernel

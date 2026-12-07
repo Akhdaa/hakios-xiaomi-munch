@@ -30,6 +30,27 @@ char *adhoc_entitlements(const char *path, size_t *len);
  */
 int adhoc_sign(const char *path, const char *identifier, const char *entitlements, size_t len, char *err, size_t errlen);
 
+/*
+ * Read-only inspection from xiongnemo/hakios-alioth 86bbc2b, MIT.
+ * (2026-12-02) What an installer shows before it installs (ipainstall's inspect): the architectures of PATH; whether
+ * one is plain arm64 (runs 1), only arm64e (2) or none of them (0: 32-bit, x86); and, of its selected slice, whether the
+ * code is still encrypted, whether its signature matches its pages (0 none, 1 it does, 2 it does not -- changed after
+ * signing, a decrypted App Store binary for one -- 3 no SHA-256 code directory to tell by), the minimum OS it was built
+ * for and the libraries it loads (weak ones marked). 0, or -1 if it cannot be read safely.
+ * The signature result describes SHA-256 page integrity alone.
+ */
+struct adhoc_report {
+	char archs[96];
+	int runs, encrypted, signature;
+	char minos[16];
+	int nlibs;
+	char libs[96][192];
+	unsigned char libs_weak[96];
+	char libs_version[96][16];
+};
+/* Pass XML and XML_LEN to retrieve the selected slice's malloc'd XML entitlements, or pass NULL for both. */
+int adhoc_inspect(const char *path, struct adhoc_report *r, char **xml, size_t *xml_len);
+
 /* the DER form of an XML entitlements plist (as CoreEntitlements and ldid write it), malloc'd; 0 or -1 and ERR */
 int adhoc_der(const char *xml, size_t len, unsigned char **der, size_t *der_len, char *err, size_t errlen);
 

@@ -1,4 +1,7 @@
 /*
+ * Munch PCIe Wi-Fi defaults from xiongnemo/hakios-alioth (6ea1b80, 8f4b0b0, b0b440c).
+ * Wi-Fi setup follows xiongnemo/hakios-alioth 86b5b99.
+ *
  * The Wi-Fi of the POCO X5 Pro (redwood), from nothing and step by step. Every address below
  * belongs to this phone, and nothing here is touched unless a boot-arg asks for it.
  *
@@ -120,7 +123,7 @@
  *                      below; xl takes it from a file that is not in the repository)
  *   wifi_scan=1        with wifi_lx=2: once the driver is up, an interface in station mode is
  *                      made and the radio scans, listening only; what it heard goes to the log
- *                      (other people's networks by name and address: the log is not for
+ *                      (channel, security kind, and signal measurements: the log is not for
  *                      passing on)
  *   wifi_join=1        with wifi_lx=2: the station joins the network named in fw/network of
  *                      the small image (hakios_wifi_network() below) and the driver stays
@@ -128,7 +131,7 @@
  *                      else until the steps are over (wifi_hold=S: S seconds longer)
  *   wifi_station=1     with wifi_lx=2: the driver stays up and its station is the kernel's to
  *                      ask (sys/hakios.sta.h); nothing is joined by the driver itself
- *   wifi_file=0        with wifi=1: the network of fw/network is not joined at the start
+ *   wifi_file=0        wait for Settings instead of joining fw/network at startup (default 1)
  *   wifi_irq=1         the radio's interrupts (MSI through its SMMU context to the GIC) instead
  *                      of looking at its rings every millisecond (lx_bus.c); wifi=1 stands for it
  *   wifi_ba=1          block ack: the access point's requests to send aggregates are answered
@@ -390,6 +393,14 @@ hakios_wifi_option(const char *name)
 	}
 	if (PE_parse_boot_argn(name, &value, sizeof(value))) {
 		return value;
+	}
+	if (whole && hakios_soc_is("sm8250")) {
+		if (strcmp(name, "wifi_he") == 0 || strcmp(name, "wifi_answers") == 0) {
+			return 1;
+		}
+		if (strcmp(name, "wifi_off_wait") == 0) {
+			return 300;
+		}
 	}
 	for (unsigned i = 0; whole && i < sizeof(stands_for) / sizeof(stands_for[0]); i++) {
 		if (strcmp(name, stands_for[i].name) == 0) {
@@ -4501,12 +4512,12 @@ join_given(uint64_t began)
 	unsigned count = 0;
 	int error;
 
-	if (image_file("network", &size) == NULL) {
-		tell("wifi: no network to join was given (fw-wifi/network, see the README): the radio waits to be asked\n");
-		return;
-	}
 	if (PE_parse_boot_argn("wifi_file", &given, sizeof(given)) && given == 0) {
 		tell("wifi: the network of the file is not joined at the start (wifi_file=0): the radio waits to be asked\n");
+		return;
+	}
+	if (image_file("network", &size) == NULL) {
+		tell("wifi: no network to join was given (fw-wifi/network, see the README): the radio waits to be asked\n");
 		return;
 	}
 	/* The station tries the file's networks in order. */

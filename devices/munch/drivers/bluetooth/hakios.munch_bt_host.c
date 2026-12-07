@@ -1,3 +1,4 @@
+/* Ported from xiongnemo/hakios-alioth 68a17ba (devices/redmi-k40/overlays/xnu/files/bsd/dev/umi_bluetooth.c), APSL 2.0. */
 /*
  * iOS 16.5's bluetoothd reaches the controller through a kernel control
  * and a Skywalk H4BC channel. The control ABI also works on the MTK port.
@@ -30,6 +31,7 @@ bool munch_bt_host_start(const uint8_t *address);
 bool munch_bt_queue_tx(const uint8_t *bytes, unsigned length);
 unsigned munch_bt_read_tx(uint8_t *bytes, bool consume);
 void munch_bt_wake_tx(void);
+void munch_bt_rx_interrupt(void);
 wait_result_t munch_bt_wait_for_tx(uint32_t idle_ms);
 unsigned munch_bt_h4_length(const uint8_t *bytes, unsigned have);
 
@@ -84,6 +86,13 @@ munch_bt_wait_for_tx(uint32_t idle_ms)
 	}
 	lck_mtx_unlock(&bt_tx_lock);
 	return result;
+}
+
+/* RX shares the armed TX wait. Interrupt context cannot take bt_tx_lock. */
+void
+munch_bt_rx_interrupt(void)
+{
+	thread_wakeup((event_t)&tx_count);
 }
 
 static void
