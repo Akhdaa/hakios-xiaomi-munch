@@ -45,7 +45,77 @@ extern kern_return_t thread_terminate(thread_t);
 extern lck_mtx_t hakios_smmu_lock;
 extern char loader_log_tee[];
 extern volatile uint64_t loader_log_tee_total;
-#define LOADER_LOG_TEE          (64 * 1024)     /* (osfmk/arm64/loader_return.c) */
+#define LOADER_LOG_TEE          (4 * 1024 * 1024) /* (osfmk/arm64/loader_return.c: the same size) */
+
+/*
+ * (12-03) kern.hakios.conslog: the console's characters -- everything the loader's log gets -- for userland logsave,
+ * which keeps them whole in files on the data volume (the log handed back to the loader keeps a run's first 256 KB
+ * and its last 1 MB only: the middle of a long run was lost). Write the position wanted (uint64_t, characters since
+ * the kernel started); read back { first, total } -- the position the characters start at, later than asked when
+ * those were overwritten already (the reader notes the gap), and how many there are so far -- and then the
+ * characters from first on, as many as fit (at most CONSLOG_MAX a call). Root only (a write: the position).
+ */
+#include <sys/sysctl.h>
+#include <kern/kalloc.h>
+SYSCTL_DECL(_kern_hakios);
+
+struct hakios_conslog_head {
+	uint64_t first, total;
+};
+#define CONSLOG_MAX             (256 * 1024)
+#define CONSLOG_SLACK           4096            /* (what the writers may add while a copy is made) */
+
+static int
+sysctl_hakios_conslog SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	struct hakios_conslog_head h;
+	uint64_t want = 0, n = 0;
+	char *buf;
+	int error;
+
+	if (req->newptr == USER_ADDR_NULL || req->newlen != sizeof(want) || req->oldptr == USER_ADDR_NULL ||
+	    req->oldlen < sizeof(h)) {
+		return EINVAL;
+	}
+	if ((error = SYSCTL_IN(req, &want, sizeof(want))) != 0) {
+		return error;
+	}
+	buf = kalloc_data(CONSLOG_MAX, Z_WAITOK);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	/* copy, then look again whether the writers went past the start meanwhile: if so, from a later start */
+	for (int tries = 0; tries < 4; tries++) {
+		h.total = __atomic_load_n(&loader_log_tee_total, __ATOMIC_ACQUIRE);
+		h.first = MIN(want, h.total);
+		if (h.total - h.first > LOADER_LOG_TEE - CONSLOG_SLACK) {
+			h.first = h.total - (LOADER_LOG_TEE - CONSLOG_SLACK);
+		}
+		n = MIN(MIN(h.total - h.first, (uint64_t)CONSLOG_MAX), (uint64_t)(req->oldlen - sizeof(h)));
+		for (uint64_t done = 0; done < n;) {
+			uint32_t at = (uint32_t)((h.first + done) % LOADER_LOG_TEE);
+			uint32_t piece = (uint32_t)MIN(n - done, (uint64_t)(LOADER_LOG_TEE - at));
+
+			memcpy(buf + done, &loader_log_tee[at], piece);
+			done += piece;
+		}
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&loader_log_tee_total, __ATOMIC_ACQUIRE) - h.first <= LOADER_LOG_TEE) {
+			break;                                  /* nothing copied was overwritten */
+		}
+		want = 0;                                       /* (overwritten: the oldest still there, next try) */
+		n = 0;
+	}
+	error = SYSCTL_OUT(req, &h, sizeof(h));
+	if (error == 0 && n != 0) {
+		error = SYSCTL_OUT(req, buf, (size_t)n);
+	}
+	kfree_data(buf, CONSLOG_MAX);
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, conslog, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_hakios_conslog, "S,hakios_conslog_head", "the console's characters from a position (userland logsave)");
 
 #define GCC_BASE                0x00100000ull
 #define GCC_USB30_PRIM_BCR      0xf000
@@ -312,6 +382,7 @@ struct hakios_usb_note {
 extern int hakios_usbmux_publish(void);
 extern void hakios_usbmux_host(bool connected);
 extern void thread_set_thread_name(thread_t thread, const char *name);
+extern int hakios_otg_vbus(void);              /* hakios.otg.c: -1 not known, 0 no VBUS from outside, 1 VBUS */
 static volatile bool usb_taken;         /* /dev/hakios-usb is there, the thread runs */
 static volatile bool mux_asked;         /* usb=3: a program gave the serial: the device side may start */
 static char mux_serial[48];
@@ -592,6 +663,14 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 		say("usb: THE CONTROLLER IS THE KERNEL'S: a serial port (%04x:%04x \"%s\") from here on; its DMA at %#llx\n",
 		    USB_VID, USB_PID, usb_name, usb_dma_pa);
 	}
+	/* Ported from xiongnemo/hakios-alioth 8c3ae66 overlays/xnu/files/bsd/dev/hakios.usb.c. */
+	extern int hakios_otg_vbus(void);
+	uint32_t idle_ms = 0;
+	PE_parse_boot_argn("usb_idle_ms", &idle_ms, sizeof(idle_ms));
+	if (idle_ms != 0 && (idle_ms < 5 || idle_ms > 200)) {
+		say("usb: usb_idle_ms must be in 5..200 milliseconds\n");
+		idle_ms = 0;
+	}
 	log_at = loader_log_tee_total > LOG_BACKLOG ? loader_log_tee_total - LOG_BACKLOG : 0;
 	while (!usb_stopping) {
 		bool readable = false, writable, restarted = false;
@@ -728,7 +807,8 @@ usb_thread(__unused void *parameter, __unused wait_result_t result)
 			selwakeup(&usb_wsel);
 		}
 		lck_mtx_unlock(&usb_lock);
-		assert_wait_timeout(&usb_poll_event, THREAD_UNINT, POLL_US, NSEC_PER_USEC);
+		assert_wait_timeout(&usb_poll_event, THREAD_UNINT,
+		    idle_ms != 0 && !readable && hakios_otg_vbus() == 0 ? idle_ms * 1000 : POLL_US, NSEC_PER_USEC);
 		thread_block(THREAD_CONTINUE_NULL);
 	}
 	thread_terminate(current_thread());

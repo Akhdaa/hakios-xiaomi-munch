@@ -254,6 +254,10 @@ static uint8_t pon_subtype = PON_SUBTYPE_HLOS, pon_kpdpwr = PON_KPDPWR, pon_resi
 #define GPIO_REG_PULL           0x42            /* [2:0]: 0 to 3 up (30, 1.5, 31.5 uA, 1.5 with a boost), 4 down, 5 none */
 #define GPIO_REG_ENABLE         0x46            /* [7] */
 
+/* Ported from xiongnemo/hakios-alioth 8c3ae66 overlays/xnu/files/bsd/dev/umi_keys.c. */
+extern bool hakios_munch_panel_dark(void) __attribute__((weak));
+static uint32_t keys_dark_ms;
+
 #define POLL_MS                 16
 #define MINUTE_TICKS            (60 * 1000 / POLL_MS)
 
@@ -517,7 +521,8 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			printf("buttons: more than half of %llu reads have failed: giving up\n", bus.reads);
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		delay_for_interval(keys_dark_ms != 0 && hakios_munch_panel_dark != NULL && hakios_munch_panel_dark() ?
+		    keys_dark_ms : POLL_MS, NSEC_PER_MSEC);
 	}
 out:
 	if (steps < 5) {
@@ -975,6 +980,10 @@ hakios_buttons_init(void)
 	uint32_t enabled = 0, steps = 5;
 	thread_t thread;
 
+	PE_parse_boot_argn("keys_dark_ms", &keys_dark_ms, sizeof(keys_dark_ms));
+	if (keys_dark_ms < 20 || keys_dark_ms > 100) {
+		keys_dark_ms = 0;
+	}
 	press_power_init();
 
 	/*

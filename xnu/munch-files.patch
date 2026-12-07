@@ -1,0 +1,227 @@
+--- a/bsd/hfs/hfs_readwrite.c
++++ b/bsd/hfs/hfs_readwrite.c
+@@ -49,6 +49,8 @@
+ #include <sys/fsctl.h>
+ #include <sys/ubc.h>
+ #include <sys/fsevents.h>
++#include <sys/xattr.h>
++#include <pexpert/pexpert.h>
+ #include <uuid/uuid.h>
+ 
+ #include <libkern/OSDebug.h>
+@@ -1648,6 +1650,104 @@
+ #endif
+ 
+ 	return 0;
++}
++
++/* Ported from xiongnemo/hakios-alioth b40f280 hfs/hfs.patch.
++ * File Provider uses APFS's sync-root ioctls. Store the HFS+ mark in a
++ * directory xattr, and return the nearest ancestor's file ID.
++ */
++/* (the kernel's own extended-attribute calls, bsd/sys/vnode_internal.h: HFS is built into this kernel) */
++extern int vn_getxattr(vnode_t, const char *, uio_t, size_t *, int, vfs_context_t);
++extern int vn_setxattr(vnode_t, const char *, uio_t, int, vfs_context_t);
++extern int vn_removexattr(vnode_t, const char *, int, vfs_context_t);
++#define HFS_SYNCROOT_XATTR              "com.apple.hakios.syncroot"
++#define HFS_APFSIOC_SYNCROOT_SET        _IOW('J', 72, uint32_t)
++#define HFS_APFSIOC_SYNCROOT_GET        _IOR('J', 72, uint32_t)
++#define HFS_APFSIOC_PARENT_SYNCROOT     _IOR('J', 74, uint64_t)
++
++static int
++hfs_is_syncroot(vnode_t vp, vfs_context_t ctx)
++{
++	size_t size = 0;
++
++	if (!vnode_isdir(vp)) {
++		return 0;
++	}
++	return vn_getxattr(vp, HFS_SYNCROOT_XATTR, NULL, &size, 0, ctx) == 0;
++}
++
++static int
++hfs_apfs_fsctl(vnode_t vp, u_long command, caddr_t data, vfs_context_t ctx)
++{
++	static int enabled = -1;
++
++	if (enabled < 0) {
++		int value = 1;
++
++		(void)PE_parse_boot_argn("hfs_fpfs", &value, sizeof(value));
++		enabled = value != 0;
++	}
++	if (!enabled) {
++		return ENOTTY;
++	}
++	if (command == HFS_APFSIOC_SYNCROOT_GET) {
++		*(uint32_t *)data = hfs_is_syncroot(vp, ctx) ? 1 : 0;
++		return 0;
++	}
++	if (command == HFS_APFSIOC_SYNCROOT_SET) {
++		int error;
++
++		if (!vnode_isdir(vp)) {
++			return ENOTDIR;
++		}
++		if (vfs_isrdonly(vnode_mount(vp))) {
++			return EROFS;
++		}
++		error = vnode_authorize(vp, NULL, KAUTH_VNODE_WRITE_EXTATTRIBUTES, ctx);
++		if (error != 0) {
++			return error;
++		}
++		if (*(uint32_t *)data == 0) {
++			error = vn_removexattr(vp, HFS_SYNCROOT_XATTR, 0, ctx);
++			return error == ENOATTR ? 0 : error;
++		}
++		uint8_t one = 1;
++		uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++
++		if (uio == NULL) {
++			return ENOMEM;
++		}
++		uio_addiov(uio, CAST_USER_ADDR_T(&one), sizeof(one));
++		error = vn_setxattr(vp, HFS_SYNCROOT_XATTR, uio, 0, ctx);
++		uio_free(uio);
++		return error;
++	}
++	if (command == HFS_APFSIOC_PARENT_SYNCROOT) {
++		vnode_t cur = vnode_getparent(vp);
++		uint64_t found = 0;
++
++		/* up through the parents the name cache knows (a file opened by id may have none: then "none") */
++		for (int depth = 0; cur != NULLVP && depth < 256; depth++) {
++			vnode_t up;
++
++			if (hfs_is_syncroot(cur, ctx)) {
++				found = VTOC(cur)->c_fileid;
++				break;
++			}
++			if (vnode_isvroot(cur)) {
++				break;
++			}
++			up = vnode_getparent(cur);
++			vnode_put(cur);
++			cur = up;
++		}
++		if (cur != NULLVP) {
++			vnode_put(cur);
++		}
++		*(uint64_t *)data = found;
++		return 0;
++	}
++	return ENOTSUP;
+ }
+ 
+ /*
+@@ -1708,6 +1808,10 @@
+ 		}
+ 	}
+ #endif /* CONFIG_PROTECT */
++
++	if (IOCGROUP(ap->a_command) == 'J') {
++		return hfs_apfs_fsctl(vp, ap->a_command, ap->a_data, context);
++	}
+ 
+ 	switch (ap->a_command) {
+ 
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -12779,8 +12779,21 @@
+ 			error = EINVAL;
+ 			goto outdrop;
+ 		}
+-		/* Invoke the filesystem-specific code */
++		/* Invoke the filesystem-specific code. */
+ 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
++		/*
++		 * Ported from xiongnemo/hakios-alioth 213a9e8/ebefcca xnu-device.patch.
++		 * Files can browse non-APFS volumes whose drivers lack sync roots.
++		 */
++		if (error == ENOTTY && (cmd == _IOR('J', 72, uint32_t) || cmd == _IOR('J', 74, uint64_t))) {
++			int enabled = 1;
++
++			(void)PE_parse_boot_argn("hfs_fpfs", &enabled, sizeof(enabled));
++			if (enabled != 0) {
++				bzero(data, size);
++				error = 0;
++			}
++		}
+ 	}
+ 	} /* end switch stmt */
+ 
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -1,3 +1,4 @@
++#include <pexpert/pexpert.h>
+ /*
+  * Copyright (c) 1998-2019 Apple Inc. All rights reserved.
+  *
+@@ -2599,6 +2600,44 @@
+ 	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
+ }
+ 
++/* Ported from xiongnemo/hakios-alioth 4572ed8 xnu-device.patch. */
++static void
++hakios_iokit_miss(OSDictionary *dict)
++{
++	static volatile UInt32 hits[256];
++	int enabled = 1;
++
++	(void)PE_parse_boot_argn("iokit_miss", &enabled, sizeof(enabled));
++	if (!enabled || dict == NULL) {
++		return;
++	}
++	const OSString *service = OSDynamicCast(OSString, dict->getObject("IOProviderClass"));
++	if (service == NULL) {
++		return;
++	}
++	const char *name = service->getCStringNoCopy();
++	UInt32 hash = 2166136261u;
++	for (unsigned i = 0; name[i] != 0; i++) {
++		unsigned char c = name[i];
++		if (i >= 72 || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_')) {
++			return;
++		}
++		hash = (hash ^ c) * 16777619u;
++	}
++	if (hash == 0) {
++		hash = 1;
++	}
++	for (unsigned i = 0; i < 256; i++) {
++		if (hits[i] == hash) {
++			return;
++		}
++		if (hits[i] == 0 && OSCompareAndSwap(0, hash, &hits[i])) {
++			IOLog("iokit_miss: no service for class %s\n", name);
++			return;
++		}
++	}
++}
++
+ static kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+@@ -2619,7 +2658,11 @@
+ 
+ 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+-		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
++		OSIterator *matchingServices = IOService::getMatchingServices(dict);
++		if (matchingServices == NULL) {
++			hakios_iokit_miss(dict);
++		}
++		*existing = IOUserIterator::withIterator(matchingServices);
+ 		kr = kIOReturnSuccess;
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+@@ -2704,6 +2747,9 @@
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
++		if (*service == NULL) {
++			hakios_iokit_miss(dict);
++		}
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+ 	}

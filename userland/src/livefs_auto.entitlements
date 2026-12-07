@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Ported from xiongnemo/hakios-alioth 1f11ae3 overlays/userland/src/livefs_auto.entitlements. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- (src/livefs_auto.m) userfsd's client (as livefs_probe) and, for "reconcile", the stand-in livefileproviderd's
+	     identity: FileProvider lets it list and remove the external-drive provider's domains -->
+	<key>application-identifier</key>
+	<string>com.apple.filesystems.livefileproviderd</string>
+	<key>com.apple.application-identifier</key>
+	<string>com.apple.filesystems.livefileproviderd</string>
+	<key>com.apple.fileprovider.enumerate</key>
+	<true/>
+	<key>com.apple.private.LiveFS.connection</key>
+	<true/>
+	<key>com.apple.private.userfsd.UVFSService</key>
+	<true/>
+	<key>com.apple.private.allow-external-storage</key>
+	<true/>
+	<key>platform-application</key>
+	<true/>
+</dict>
+</plist>

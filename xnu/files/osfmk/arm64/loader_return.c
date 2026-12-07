@@ -85,6 +85,7 @@ extern void hakios_munch_display_trace(const char *where) __attribute__((weak));
 extern void hakios_mic_quiesce(void);
 extern void hakios_ufs_quiesce(void);
 extern void hakios_usb_quiesce(void);
+extern void hakios_nfc_quiesce(void) __attribute__((weak));
 extern void hakios_otg_quiesce(void);
 extern void hakios_var_save_on_return(void);   /* drivers/storage/hakios.ufs.c: the data volume into the flash */
 void loader_checkpoint(uint64_t n);
@@ -114,7 +115,7 @@ static uint32_t loader_log_lock;
 static bool loader_log_lock_broken;
 
 /* The CDC console drains a separate tail of the loader log in usb=2. */
-#define LOADER_LOG_TEE (64 * 1024)
+#define LOADER_LOG_TEE (4 * 1024 * 1024) /* kern.hakios.conslog, alioth 950e868 */
 char loader_log_tee[LOADER_LOG_TEE];
 volatile uint64_t loader_log_tee_total;
 static bool loader_log_tee_enabled;
@@ -461,6 +462,9 @@ loader_return(void)
 	/* loader_quiesce_irqoff=1  Mask interrupts before driver quiesce, including on single-core boots (default 0). */
 	if (PE_parse_boot_argn("loader_quiesce_irqoff", &mask_irqs, sizeof(mask_irqs)) && mask_irqs == 1) {
 		(void) ml_set_interrupts_enabled(FALSE);
+	}
+	if (hakios_nfc_quiesce != NULL) {
+		hakios_nfc_quiesce();
 	}
 	hakios_otg_quiesce();          /* halt host DMA before the gadget and firmware get the controller */
 	hakios_usb_quiesce();          /* stop USB DMA before handing the controller back */

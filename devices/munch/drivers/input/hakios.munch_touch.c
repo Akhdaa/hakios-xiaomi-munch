@@ -32,6 +32,7 @@
 #include <kern/locks.h>
 #include <kern/startup.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -775,7 +776,14 @@ static bool (*spi_transfer)(const uint8_t *tx, uint8_t *rx, uint32_t length);
 #define FOCALTECH_TOUCH_DATA        0x01
 #define FOCALTECH_MAX_TOUCHES       10
 #define FOCALTECH_TOUCH_REPORT_LEN  (2 + 6 * FOCALTECH_MAX_TOUCHES)
-#define FOCALTECH_MAX_TRANSFER      (7 + FOCALTECH_TOUCH_REPORT_LEN + 2)
+#define FOCALTECH_MAX_DUMMY         12
+#define FOCALTECH_MAX_TRANSFER      (4 + FOCALTECH_MAX_DUMMY + FOCALTECH_TOUCH_REPORT_LEN + 2)
+
+/* Ported from xiongnemo/hakios-alioth eb1eecf, 0bea560, 422f4b0 and e27e362
+ * overlays/xnu/files/bsd/dev/hakios.goodix.c, with FT3658U coordinates.
+ */
+static uint32_t report_dummy = 3, report_ctrl = FOCALTECH_READ_CTRL, touch_crc0;
+static const char *read_trigger = "probe";
 
 static uint8_t focaltech_tx[FOCALTECH_MAX_TRANSFER], focaltech_rx[FOCALTECH_MAX_TRANSFER];
 
@@ -794,11 +802,81 @@ focaltech_crc(const uint8_t *data, uint32_t length)
 	return crc;
 }
 
+/* Accept recovery frames only when their contacts and the entire tail validate. */
+static uint32_t
+focaltech_report_prefix(const uint8_t *report)
+{
+	unsigned count = report[1] & 0x0f, slots = 0;
+	uint32_t ids = 0;
+	bool idle_tail = false;
+
+	if (count > FOCALTECH_MAX_TOUCHES) {
+		return 0;
+	}
+	for (unsigned i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
+		const uint8_t *point = report + 2 + 6 * i;
+		unsigned id = point[2] >> 4;
+
+		if (id == 15 || (touch_crc0 == 2 && point[0] == 0xff)) {
+			break;
+		}
+		uint32_t x = ((uint32_t)(point[0] & 0xf) << 12 | (uint32_t)point[1] << 4 | point[4] >> 4) * 10 / 16;
+		uint32_t y = ((uint32_t)(point[2] & 0xf) << 12 | (uint32_t)point[3] << 4 | (point[4] & 0xf)) * 10 / 16;
+		if (id >= FOCALTECH_MAX_TOUCHES || (ids & (1u << id)) != 0 ||
+		    (point[0] >> 6) == 3 || x >= 10800 || y >= 24000 || (x == 0 && y == 0)) {
+			return 0;
+		}
+		ids |= 1u << id;
+		slots++;
+	}
+	if (slots == 0 || slots < count) {
+		return 0;
+	}
+	uint32_t prefix = 2 + 6 * slots;
+	for (unsigned i = prefix; i < FOCALTECH_TOUCH_REPORT_LEN; i++) {
+		if (touch_crc0 == 2 && i > prefix && report[i] == 0x01) {
+			idle_tail = true;
+		} else if (idle_tail || report[i] != 0xff) {
+			return 0;
+		}
+	}
+	return prefix;
+}
+
+static void
+focaltech_dump_failed_frame(uint32_t length)
+{
+	static unsigned dumped;
+	bool mixed = false;
+
+	for (unsigned i = 1; i < length && !mixed; i++) {
+		mixed = focaltech_rx[i] != focaltech_rx[0];
+	}
+	if (!mixed || dumped >= 8) {
+		return;
+	}
+	printf("munch-touch: failed read from %s, IRQ %s (%u bytes, dump %u/8)\n",
+	    read_trigger, gpio_get(PIN_INT) ? "high" : "low", length, ++dumped);
+	for (unsigned at = 0; at < length;) {
+		char line[24 * 3 + 1];
+		unsigned end = MIN(at + 24, length);
+		size_t n = 0;
+
+		for (; at < end; at++) {
+			n += snprintf(line + n, sizeof(line) - n, " %02x", focaltech_rx[at]);
+		}
+		printf("munch-touch: %s\n", line);
+	}
+}
+
 static bool
 focaltech_read(uint8_t address, uint8_t *data, uint32_t length)
 {
-	const uint32_t data_offset = 7;
-	uint32_t transfer_length = data_offset + length + 2;
+	const bool report = address == FOCALTECH_TOUCH_DATA && length == FOCALTECH_TOUCH_REPORT_LEN;
+	const uint8_t ctrl = report ? (uint8_t)report_ctrl : FOCALTECH_READ_CTRL;
+	const bool crc = (ctrl & 0x20) != 0;
+	const uint32_t data_offset = 4 + (report ? report_dummy : 3);
+	const uint32_t transfer_length = data_offset + length + (crc ? 2 : 0);
 
 	if (length == 0 || transfer_length > sizeof(focaltech_tx)) {
 		return false;
@@ -807,19 +885,43 @@ focaltech_read(uint8_t address, uint8_t *data, uint32_t length)
 		memset(focaltech_tx, 0, transfer_length);
 		memset(focaltech_rx, 0, transfer_length);
 		focaltech_tx[0] = address;
-		focaltech_tx[1] = FOCALTECH_READ_CTRL;
+		focaltech_tx[1] = ctrl;
 		focaltech_tx[2] = (uint8_t)(length >> 8);
 		focaltech_tx[3] = (uint8_t)length;
-		if (spi_transfer(focaltech_tx, focaltech_rx, transfer_length) && !(focaltech_rx[3] & 0xa0)) {
-			uint16_t expected = focaltech_crc(focaltech_rx + data_offset, length);
-			uint16_t received = (uint16_t)(focaltech_rx[data_offset + length] |
-			    focaltech_rx[data_offset + length + 1] << 8);
+		bool answered = spi_transfer(focaltech_tx, focaltech_rx, transfer_length);
+		if (answered && !(focaltech_rx[3] & (crc ? 0xa0 : 0x80))) {
+			const uint8_t *payload = focaltech_rx + data_offset;
+			uint16_t expected = crc ? focaltech_crc(payload, length) : 0;
+			uint16_t received = crc ? (uint16_t)(payload[length] | payload[length + 1] << 8) : 0;
+			bool valid = expected == received;
+			uint32_t prefix = length;
 
-			if (expected == received) {
-				memcpy(data, focaltech_rx + data_offset, length);
-				sleep_us(150);          /* the vendor driver's least time with chip select high */
+			if (!valid && report && touch_crc0 != 0) {
+				prefix = 0;
+				if (received == 0 || (touch_crc0 == 2 && received == 0x0101)) {
+					prefix = focaltech_report_prefix(payload);
+				}
+				if (prefix == 0 && touch_crc0 == 2 && payload[0] == 0x01 && payload[length + 1] == 0) {
+					prefix = focaltech_report_prefix(++payload);
+				}
+				valid = prefix != 0;
+				if (valid) {
+					static bool told;
+					if (!told) {
+						printf("munch-touch: accepted a complete report using touch_crc0=%u\n", touch_crc0);
+						told = true;
+					}
+				}
+			}
+			if (valid) {
+				memcpy(data, payload, prefix);
+				memset(data + prefix, 0xff, length - prefix);
+				sleep_us(150);
 				return true;
 			}
+		}
+		if (report && answered) {
+			focaltech_dump_failed_frame(transfer_length);
 		}
 		sleep_us(150);
 	}
@@ -1093,17 +1195,41 @@ bring_up(void)
 	return false;
 }
 
+/* Ported from xiongnemo/hakios-alioth b2bd9d7 overlays/xnu/files/bsd/dev/hakios.goodix.c. */
+extern uint32_t hakios_touch_dark_idle;
+extern bool hakios_munch_panel_dark(void) __attribute__((weak));
+
+static bool
+touch_poll_suspended(void)
+{
+	return hakios_munch_panel_dark != NULL && hakios_munch_panel_dark() &&
+	    __atomic_load_n(&hakios_touch_dark_idle, __ATOMIC_ACQUIRE) != 0;
+}
+
 static void
 touch_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned idle = 0, idle_looks;
 	uint32_t poll_us = 1000, latency = 0, stat_seconds = 60, edge = 0, dark = 0;
 	uint64_t before = 0, reading = 0, reads = 0, last_stat;
+	uint32_t dark_stop = 0;
 	bool latching;
 
+	uint32_t value;
+	if (PE_parse_boot_argn("touch_dummy", &value, sizeof(value)) && value <= FOCALTECH_MAX_DUMMY) {
+		report_dummy = value;
+	}
+	if (PE_parse_boot_argn("touch_read_ctrl", &value, sizeof(value)) && (value == 0x80 || value == 0xa0)) {
+		report_ctrl = value;
+	}
+	PE_parse_boot_argn("touch_crc0", &touch_crc0, sizeof(touch_crc0));
+	if (touch_crc0 > 2) {
+		touch_crc0 = 0;
+	}
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
 	PE_parse_boot_argn("touch_edge", &edge, sizeof(edge));
+	PE_parse_boot_argn("touch_dark_stop", &dark_stop, sizeof(dark_stop));
 	PE_parse_boot_argn("touch_dark", &dark, sizeof(dark));
 	if (PE_parse_boot_argn("touch_stat", &stat_seconds, sizeof(stat_seconds)) && stat_seconds < 1) {
 		stat_seconds = 1;
@@ -1134,6 +1260,15 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 	    edge == 0 ? "" : latching ? ", its falling edges latched in between" : "; edges could not be latched");
 	last_stat = micros_now();
 	for (;;) {
+		if (dark_stop == 1 && touch_poll_suspended() && !touching()) {
+			(void)assert_wait_timeout((event_t)&hakios_touch_dark_idle, THREAD_UNINT, 5000, NSEC_PER_MSEC);
+			if (touch_poll_suspended()) {
+				(void)thread_block(THREAD_CONTINUE_NULL);
+			} else {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			}
+			continue;
+		}
 		uint64_t looked = micros_now();
 		bool edge_seen = latching && gpio_latched(PIN_INT), low = !gpio_get(PIN_INT);
 		bool active = !low && touching();
@@ -1143,6 +1278,7 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 			uint64_t read_at;
 
 			idle = 0;
+			read_trigger = low ? "IRQ low" : edge_seen ? "a latched edge" : "active touch";
 			seen.latched += edge_seen && !low && !active;
 			touch_poll();
 			read_at = micros_now();
@@ -1153,6 +1289,7 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		} else if (++idle >= idle_looks) {
 			idle = 0;
+			read_trigger = "periodic poll";
 			reading_idle = true;
 			touch_poll();
 			reading_idle = false;

@@ -1126,6 +1126,103 @@ restore_scanout_locked(void)
 	    rd(intf + TEAR_CHECK_EN), rd(intf + TEAR_AUTOREFRESH_CONFIG));
 }
 
+/* Ported from xiongnemo/hakios-alioth 54a5119, 43092fd and 81faafd
+ * overlays/xnu/files/bsd/dev/alioth_dsi.c. The existing full scan-out pause owns
+ * these registers when panel_pause is enabled.
+ */
+extern uint32_t hakios_touch_dark_idle;
+extern int lx_station_ps(int on) __attribute__((weak_import));
+static bool panel_dark;
+static bool autorefresh_disabled;
+static uint32_t sleep_autorefresh;
+static thread_call_t census_call, wifi_ps_call;
+static uint32_t census_frames;
+static uint64_t census_at;
+
+bool hakios_munch_panel_dark(void);
+bool
+hakios_munch_panel_dark(void)
+{
+	return __atomic_load_n(&panel_dark, __ATOMIC_ACQUIRE);
+}
+
+static void
+panel_dark_set(bool dark)
+{
+	__atomic_store_n(&panel_dark, dark, __ATOMIC_RELEASE);
+	if (!dark) {
+		wakeup(&hakios_touch_dark_idle);
+	}
+}
+
+static void
+census_work(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	uint64_t ns;
+	uint32_t frames;
+
+	lck_mtx_lock(&panel_lock);
+	if (power_state == PANEL_ASLEEP) {
+		frames = rd(intf + INTF_FRAME_COUNT);
+		absolutetime_to_nanoseconds(mach_absolute_time() - census_at, &ns);
+		say("munch-panel: disp_census: %u frames in %llu ms asleep, autorefresh %#x\n",
+		    frames - census_frames, ns / NSEC_PER_MSEC, rd(intf + TEAR_AUTOREFRESH_CONFIG));
+		if (ns < 2 * NSEC_PER_SEC) {
+			uint64_t later;
+
+			nanoseconds_to_absolutetime(30 * NSEC_PER_SEC, &later);
+			thread_call_enter_delayed(census_call, census_at + later);
+		}
+	}
+	lck_mtx_unlock(&panel_lock);
+}
+
+static void
+wifi_ps_work(__unused thread_call_param_t p0, thread_call_param_t p1)
+{
+	int error = lx_station_ps((uintptr_t)p1 != 0);
+
+	if (error != 0 && (uintptr_t)p1 != 0) {
+		say("munch-panel: wifi_ps_dark: station power save unavailable (%d)\n", error);
+	}
+}
+
+static void
+panel_sleep_features(void)
+{
+	uint32_t option = 0;
+	uint64_t later;
+
+	if (!panel_paused && !autorefresh_disabled &&
+	    PE_parse_boot_argn("disp_off_ar", &option, sizeof(option)) && option == 1) {
+		sleep_autorefresh = rd(intf + TEAR_AUTOREFRESH_CONFIG);
+		if ((sleep_autorefresh & (1u << 31)) != 0) {
+			wr(intf + TEAR_AUTOREFRESH_CONFIG, sleep_autorefresh & ~(1u << 31));
+			__builtin_arm_dsb(15);
+			autorefresh_disabled = true;
+		}
+	}
+	if (PE_parse_boot_argn("disp_census", &option, sizeof(option)) && option == 1) {
+		if (census_call == NULL) {
+			census_call = thread_call_allocate_with_options(census_work, NULL, THREAD_CALL_PRIORITY_USER, 0);
+		}
+		if (census_call != NULL) {
+			census_frames = rd(intf + INTF_FRAME_COUNT);
+			census_at = mach_absolute_time();
+			nanoseconds_to_absolutetime(NSEC_PER_SEC, &later);
+			thread_call_enter_delayed(census_call, census_at + later);
+		}
+	}
+	if (wifi_ps_call == NULL && lx_station_ps != NULL &&
+	    PE_parse_boot_argn("wifi_ps_dark", &option, sizeof(option)) && option == 1) {
+		wifi_ps_call = thread_call_allocate_with_options(wifi_ps_work, NULL, THREAD_CALL_PRIORITY_USER,
+		    THREAD_CALL_OPTIONS_ONCE);
+	}
+	if (wifi_ps_call != NULL) {
+		thread_call_enter1(wifi_ps_call, (thread_call_param_t)(uintptr_t)1);
+	}
+}
+
 /* Display off and sleep in follow the L11R delays. Keep a blanked state if only the first write completes. */
 static int
 sleep_locked(void)
@@ -1138,6 +1235,7 @@ sleep_locked(void)
 			return error;
 		}
 		power_state = PANEL_BLANKED;
+		panel_dark_set(true);
 		delay_for_interval(20, NSEC_PER_MSEC);
 	}
 	if (panel_ctrl == 0x28 || (brightness_ramp && __atomic_load_n(&hakios_bl_panel_dim, __ATOMIC_RELAXED))) {
@@ -1153,6 +1251,7 @@ sleep_locked(void)
 		if (panel_pause == 1) {
 			pause_scanout_locked();
 		}
+		panel_sleep_features();
 	}
 	return error;
 }
@@ -1193,10 +1292,23 @@ wake_locked(bool inherited)
 		}
 		restore_timing = false;
 	}
+	if (autorefresh_disabled) {
+		wr(intf + TEAR_AUTOREFRESH_CONFIG, sleep_autorefresh);
+		__builtin_arm_dsb(15);
+		autorefresh_disabled = false;
+		delay_for_interval(panel_hz == 60 ? 17 : panel_hz == 90 ? 12 : 9, NSEC_PER_MSEC);
+	}
 	error = send_short_locked(0x29);
 	if (error == 0) {
 		restore_scanout_locked();
 		power_state = PANEL_AWAKE;
+		panel_dark_set(false);
+		if (census_call != NULL) {
+			thread_call_cancel(census_call);
+		}
+		if (wifi_ps_call != NULL) {
+			thread_call_enter1(wifi_ps_call, NULL);
+		}
 		if (brightness_ramp) {
 			clock_interval_to_deadline(120, NSEC_PER_MSEC, &panel_dim_ready_at);
 			brightness_resume = true;
@@ -1225,9 +1337,15 @@ panel_power(bool on, bool *awake)
 		error = ENXIO;
 	} else if (on && power_state != PANEL_AWAKE) {
 		if (hakios_screen_restore_ddr != NULL && !hakios_screen_restore_ddr()) {
-			error = EIO;
+				error = EIO;
 		} else {
+			uint64_t started = mach_absolute_time(), ns;
+
 			error = wake_locked(false);
+			if (census_call != NULL) {
+				absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
+				say("munch-panel: disp_census: wake took %llu ms (status %d)\n", ns / NSEC_PER_MSEC, error);
+			}
 			if (error != 0) {
 				restore_scanout_locked();
 			}

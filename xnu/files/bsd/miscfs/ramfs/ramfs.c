@@ -38,6 +38,7 @@
 #include <sys/mount_internal.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
+#include <sys/kauth.h>
 #include <sys/queue.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -83,6 +84,7 @@ struct ramfs_node {
 	uid_t               rn_uid;
 	gid_t               rn_gid;
 	uint32_t            rn_bsdflags;
+	bool                rn_syncroot;        /* File Provider sync root */
 	uint32_t            rn_nlink;
 	uint32_t            rn_state;
 	vnode_t             rn_vp;
@@ -1560,10 +1562,75 @@ ramfs_readlink(struct vnop_readlink_args *ap)
 	return uiomove(node->rn_target, (int)node->rn_size, ap->a_uio);
 }
 
+/*
+ * RAM-backed counterpart to the HFS+ implementation ported from
+ * xiongnemo/hakios-alioth b40f280 hfs/hfs.patch.
+ */
 static int
-ramfs_ioctl(__unused struct vnop_ioctl_args *ap)
+ramfs_ioctl(struct vnop_ioctl_args *ap)
 {
-	return ENOTTY;
+	struct ramfs_node *node = RAMFS_NODE(ap->a_vp);
+	struct ramfs_mount *rm = node->rn_mount;
+	int enabled = 1, error = 0;
+	vnode_t parent = NULLVP;
+
+	if (IOCGROUP(ap->a_command) != 'J') {
+		return ENOTTY;
+	}
+	(void)PE_parse_boot_argn("hfs_fpfs", &enabled, sizeof(enabled));
+	if (!enabled) {
+		return ENOTTY;
+	}
+	if (ap->a_command == _IOW('J', 72, uint32_t)) {
+		if (node->rn_type != VDIR) {
+			return ENOTDIR;
+		}
+		error = vnode_authorize(ap->a_vp, NULL, KAUTH_VNODE_WRITE_EXTATTRIBUTES, ap->a_context);
+		if (error != 0) {
+			return error;
+		}
+	}
+	if (ap->a_command == _IOR('J', 74, uint64_t) && node->rn_type != VDIR) {
+		parent = vnode_getparent(ap->a_vp);
+	}
+	lck_mtx_lock(&rm->rm_lock);
+	switch (ap->a_command) {
+	case _IOW('J', 72, uint32_t):
+		node->rn_syncroot = *(uint32_t *)ap->a_data != 0;
+		break;
+	case _IOR('J', 72, uint32_t):
+		*(uint32_t *)ap->a_data = node->rn_syncroot ? 1 : 0;
+		break;
+	case _IOR('J', 74, uint64_t): {
+		uint64_t ino = 0;
+		struct ramfs_node *dir = node != node->rn_parent ? node->rn_parent : NULL;
+
+		if (parent != NULLVP && vnode_mount(parent) == vnode_mount(ap->a_vp)) {
+			dir = RAMFS_NODE(parent);
+		}
+
+		for (unsigned depth = 0; dir != NULL && depth < 256; depth++) {
+			if (dir->rn_syncroot) {
+				ino = dir->rn_ino;
+				break;
+			}
+			if (dir == dir->rn_parent) {
+				break;
+			}
+			dir = dir->rn_parent;
+		}
+		*(uint64_t *)ap->a_data = ino;
+		break;
+	}
+	default:
+		error = ENOTTY;
+		break;
+	}
+	lck_mtx_unlock(&rm->rm_lock);
+	if (parent != NULLVP) {
+		vnode_put(parent);
+	}
+	return error;
 }
 
 /* Last reference gone: a node without a name has no reason to linger in the vnode cache. */

@@ -105,6 +105,7 @@ void	 lx_stop(void);
 int	 lx_transmit(const unsigned char *frame, unsigned long length);
 /* A transport worker in thread context can wake the Wi-Fi ring poller. */
 void	 lx_bus_kick(void);
+int	 lx_station_ps(int on);
 /* before lx_start(), if the kernel wants it early: take the memory the radio will be shown. 0, or an errno. */
 int	 lx_prepare(void);
 

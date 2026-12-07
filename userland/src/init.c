@@ -1660,6 +1660,24 @@ configure_vnodes(void)
 	}
 }
 
+/*
+ * Ported from xiongnemo/hakios-alioth 4661261 overlays/userland/src/init.c.
+ * Discard a MobileGestalt cache restored into RAM so it reflects this boot's
+ * device tree, including /buttons and /arm-io/multi-touch.
+ */
+#define GESTALT_CACHE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/" \
+	"Caches/com.apple.MobileGestalt.plist"
+
+static void
+fresh_gestalt_cache(void)
+{
+	const char *hw = boot_arg("hw");
+
+	if (hw != NULL && strcmp(hw, "munch") == 0 && unlink(GESTALT_CACHE) == 0) {
+		printf("  MobileGestalt's answer cache removed: made again from this boot's device tree\n");
+	}
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -1715,6 +1733,9 @@ main(int argc, char **argv, char **envp)
 		return 1;
 	}
 	restore_var();
+	if (!var_kept && !flash_root_mode && boot_arg("root_apfs") == NULL) {
+		fresh_gestalt_cache();
+	}
 	if (!flash_root_mode && boot_arg("root_apfs") == NULL) {
 		select_ram_telephony_jobs(passcode);
 	}

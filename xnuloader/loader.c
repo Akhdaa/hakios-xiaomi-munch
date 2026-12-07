@@ -1672,6 +1672,8 @@ static void block_io2_probe(efi_handle h, efi_block_io *bio);
 static int block_probe_requested;       /* ufs_probe=1: block_io2_probe() at block_start() */
 static efi_block_io *block_bios[BLOCK_MAX_PARTS];
 static const struct filemap *storage_map;
+/* Ported from xiongnemo/hakios-alioth 85d4914 loader/loader.c. */
+static int blk_wfe;
 static int block_enabled;
 static int block_write_requested;       /* ufs_write=1 on the command line */
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
@@ -2461,6 +2463,8 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
 	int64_t status;
 	int arrived = 0, watching_only = 0;
+	int event_stream = 0;
+	uint64_t saved_cntkctl = 0;
 
 	running_live = live;
 	run_active = 1;
@@ -2510,6 +2514,13 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 		 */
 		if (!watching_only && seconds_since(started) >= NOTE_SECONDS) {
 			watching_only = 1;
+			if (blk_wfe && block_enabled && (READ_SYSREG(CurrentEL) >> 2) == 1) {
+				/* EVNTEN and EVNTI=9, a rising edge about every 53 us at 19.2 MHz. */
+				saved_cntkctl = READ_SYSREG(CNTKCTL_EL1);
+				uint64_t cntkctl = (saved_cntkctl & ~0x200fcuLL) | (9u << 4) | (1u << 2);
+				__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" (cntkctl) : "memory");
+				event_stream = 1;
+			}
 			daif = READ_SYSREG(DAIF);
 			__asm__ volatile ("msr daifset, #0xf");
 			group1 = READ_SYSREG(S3_0_C12_C12_7);          /* ICC_IGRPEN1_EL1 */
@@ -2557,7 +2568,10 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 			block_poll();
 		}
 		usb_poll_command();
-		if (block_enabled) {
+		if (block_enabled && event_stream) {
+			block_poll();
+			__asm__ volatile ("wfe" ::: "memory");
+		} else if (block_enabled) {
 			/*
 			 * The pause is spent looking at the kernel's mailbox: with one look a pass, a
 			 * request waited 60-75 us on average before this core noticed it, more than a
@@ -2576,6 +2590,9 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	running_live = NULL;
 	run_active = 0;
 
+	if (event_stream) {
+		__asm__ volatile ("msr cntkctl_el1, %0\nisb" : : "r" (saved_cntkctl) : "memory");
+	}
 	if (watching_only) {
 		__asm__ volatile ("msr S3_0_C12_C12_7, %0\nisb" : : "r" (group1));
 		__asm__ volatile ("msr daif, %0" : : "r" (daif));
@@ -3411,6 +3428,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	int camera_requested = 0;
 	/* "baseband=1" there too: the phone has a modem Darwin is to know of (a "baseband" node, below) */
 	int baseband_requested = 0;
+	int buttons_off = 0;
 	int modem_impl = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
@@ -3434,8 +3452,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	int passcode_requested = 0, passcode_storage_args = 0, passcode_args = 0;
 	int otg_mode = -1, usb_host = -1, usbmsc = 0;
 	const char *pool_arg = NULL;
+	blk_wfe = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (PLAT == &platform_munch && (c == pi.cmdline || c[-1] == ' ' || c[-1] == '\t')) {
+			if (starts_with(c, "dt_buttons=0") && (c[12] == 0 || c[12] == ' ' || c[12] == '\t')) {
+				buttons_off = 1;
+			}
+			if (starts_with(c, "blk_wfe=1") && (c[9] == 0 || c[9] == ' ' || c[9] == '\t')) {
+				blk_wfe = 1;
+			}
 			if (!modem_impl && starts_with(c, "munch_modem_impl=")) {
 				const char *value = c + sizeof("munch_modem_impl=") - 1;
 				modem_impl = value[0] == '2' && (value[1] == 0 || value[1] == ' ' || value[1] == '\t') ? 2 : 1;
@@ -3962,6 +3987,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	dt_end(&w);
 
 	/* the product: screen class, artwork scale, name ... as on the real phone */
+	/* Ported from xiongnemo/hakios-alioth b9be7fd loader/loader.c. */
+	if (plat == &platform_munch && !buttons_off) {
+		dt_begin(&w, "buttons");
+		dt_prop_u32(&w, "home-button-type", 2);
+		dt_end(&w);
+	}
 	dt_begin(&w, "product");
 	dt_identity(&w, identity_product, sizeof(identity_product) / sizeof(identity_product[0]), identity_product_data,
 	    baseband_requested && modem_impl == 2 ? "baseband-chipset" : NULL);
@@ -4078,6 +4109,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	if (camera_requested) {
 		dt_begin(&w, "isp");
 		dt_prop_u32(&w, "camera-rear", 1);
+		dt_end(&w);
+	}
+	if (plat == &platform_munch && !buttons_off) {
+		dt_begin(&w, "multi-touch");
+		dt_prop(&w, "ttw-supported", "", 0);
 		dt_end(&w);
 	}
 	dt_begin(&w, "gic");
@@ -4802,6 +4838,43 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "oem hang")) {
 			fb_reply("OKAY", "watchdog test: not petting any more");
 			for (;;) {
+			}
+		} else if (starts_with(cmd, "oem peek ")) {
+			/* Ported from xiongnemo/hakios-alioth 7a97bc0 loader/loader.c. */
+			const char *arg = cmd + sizeof("oem peek ") - 1;
+			uint64_t addr = 0;
+			unsigned digits = 0;
+
+			while (*arg != 0 && digits < 8) {
+				unsigned d = *arg >= '0' && *arg <= '9' ? (unsigned)(*arg - '0') :
+				    *arg >= 'a' && *arg <= 'f' ? (unsigned)(*arg - 'a' + 10) :
+				    *arg >= 'A' && *arg <= 'F' ? (unsigned)(*arg - 'A' + 10) : 16;
+				if (d >= 16) {
+					break;
+				}
+				addr = addr * 16 + d;
+				digits++;
+				arg++;
+			}
+			if (PLAT != &platform_munch || *arg != 0 || (addr & 3) != 0 ||
+			    addr < 0x14680000ULL || addr > 0x146c0000ULL - 32) {
+				fb_reply("FAIL", "use an aligned hex address within Munch system IMEM");
+			} else {
+				static const char hex[] = "0123456789abcdef";
+				const volatile uint32_t *words = (const volatile uint32_t *)(uintptr_t)addr;
+
+				for (unsigned i = 0; i < 2; i++) {
+					char line[36];
+					for (unsigned j = 0; j < 4; j++) {
+						uint32_t word = words[i * 4 + j];
+						for (unsigned k = 0; k < 8; k++) {
+							line[j * 9 + k] = hex[(word >> (28 - 4 * k)) & 15];
+						}
+						line[j * 9 + 8] = j == 3 ? 0 : ' ';
+					}
+					fb_reply("INFO", line);
+				}
+				fb_reply("OKAY", "");
 			}
 		} else if (starts_with(cmd, "oem memmap")) {
 			/* the firmware's memory map into the log (then "oem log" and fetch it) */

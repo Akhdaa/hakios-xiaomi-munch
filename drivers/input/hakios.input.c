@@ -409,10 +409,91 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	wakeup(&touch_queue);
 }
 
+/* Ported from xiongnemo/hakios-alioth 6578686 overlays/xnu/files/bsd/dev/hakios.input.c. */
+extern bool hakios_munch_panel_dark(void) __attribute__((weak));
+static uint32_t touch_wake = 1;
+static struct { bool swallowed; uint64_t down_at; uint32_t x, y; } wake_finger[TOUCH_FINGERS];
+static uint64_t wake_tap_at;                    /* the last short tap's end, while the panel slept (0: none) */
+static uint32_t wake_tap_x, wake_tap_y;
+static uint32_t wake_swallowed;                 /* touches kept from iOS since the last double tap */
+#define WAKE_PASS       0
+#define WAKE_SWALLOW    1
+#define WAKE_TAP        2                       /* the double tap's second tap: a down and an up to iOS */
+
+static uint32_t
+wake_dist(uint32_t a, uint32_t b)
+{
+	return a > b ? a - b : b - a;
+}
+
+static int
+touch_wake_gate(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+{
+	uint64_t now, ns;
+	bool tap;
+
+	if (type > HAKIOS_TOUCH_UP || touch_wake == 1 || touch_wake == 3 || finger >= TOUCH_FINGERS) {
+		return WAKE_PASS;
+	}
+	if (type == HAKIOS_TOUCH_DOWN) {
+		wake_finger[finger].swallowed = hakios_munch_panel_dark != NULL && hakios_munch_panel_dark();
+		if (!wake_finger[finger].swallowed) {
+			return WAKE_PASS;
+		}
+		wake_finger[finger].down_at = mach_absolute_time();
+		wake_finger[finger].x = x;
+		wake_finger[finger].y = y;
+		wake_swallowed++;
+		return WAKE_SWALLOW;
+	}
+	if (!wake_finger[finger].swallowed) {
+		return WAKE_PASS;                       /* (down before the panel slept, or while it was on) */
+	}
+	if (type != HAKIOS_TOUCH_UP) {
+		return WAKE_SWALLOW;
+	}
+	wake_finger[finger].swallowed = false;
+	if (touch_wake != 2) {
+		return WAKE_SWALLOW;
+	}
+	now = mach_absolute_time();
+	absolutetime_to_nanoseconds(now - wake_finger[finger].down_at, &ns);
+	tap = ns <= 300ull * NSEC_PER_MSEC && wake_dist(x, wake_finger[finger].x) < 65535 * 3 / 100 &&
+	    wake_dist(y, wake_finger[finger].y) < 65535 * 3 / 100;
+	if (!tap) {
+		wake_tap_at = 0;
+		return WAKE_SWALLOW;
+	}
+	if (wake_tap_at != 0) {
+		absolutetime_to_nanoseconds(now - wake_tap_at, &ns);
+		if (ns <= 500ull * NSEC_PER_MSEC && wake_dist(x, wake_tap_x) < 65535 * 8 / 100 &&
+		    wake_dist(y, wake_tap_y) < 65535 * 8 / 100) {
+			printf("hakios-touch: a double tap while the panel slept: on to iOS, to wake it (touch_wake=2; %u touches "
+			    "kept from it since the last one)\n", wake_swallowed);
+			wake_tap_at = 0;
+			wake_swallowed = 0;
+			return WAKE_TAP;
+		}
+	}
+	wake_tap_at = now;
+	wake_tap_x = x;
+	wake_tap_y = y;
+	return WAKE_SWALLOW;
+}
+
 void
 hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	touch_post(type, finger, x, y, true);
+	switch (touch_wake_gate(type, finger, x, y)) {
+	case WAKE_SWALLOW:
+		return;
+	case WAKE_TAP:
+		touch_post(HAKIOS_TOUCH_DOWN, finger, x, y, true);
+		touch_post(HAKIOS_TOUCH_UP, finger, x, y, true);
+		break;
+	default:
+		touch_post(type, finger, x, y, true);
+	}
 	/* Paired with the GPU governor's arm, publish and recheck sequence. */
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	if (__atomic_load_n(&hakios_gpu_gov_napping, __ATOMIC_RELAXED)) {
@@ -690,6 +771,27 @@ leave_sysctl(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, st
 SYSCTL_PROC(_kern_hakios, OID_AUTO, leave, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, leave_sysctl, "I", "Write 1 to return to the loader (loader_leave=1)");
 
+
+/* Ported from xiongnemo/hakios-alioth b2bd9d7 overlays/xnu/files/bsd/dev/hakios.input.c. */
+uint32_t hakios_touch_dark_idle;
+static int
+touch_dark_idle_sysctl SYSCTL_HANDLER_ARGS
+{
+	int value = __atomic_load_n(&hakios_touch_dark_idle, __ATOMIC_RELAXED);
+	int error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		__atomic_store_n(&hakios_touch_dark_idle, value == 1, __ATOMIC_RELEASE);
+		wakeup(&hakios_touch_dark_idle);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, touch_dark_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, touch_dark_idle_sysctl, "I", "1: backboardd has requested no touch");
+
+extern void hakios_nfc_init(void) __attribute__((weak));
+
 void
 hakios_input_init(void)
 {
@@ -699,6 +801,14 @@ hakios_input_init(void)
 		printf("hakios-touch: cannot create the device\n");
 	}
 	{
+		if (hakios_munch_panel_dark != NULL) {
+			touch_wake = 3;
+		}
+		PE_parse_boot_argn("touch_wake", &touch_wake, sizeof(touch_wake));
+		if (touch_wake > 3) {
+			touch_wake = hakios_munch_panel_dark != NULL ? 3 : 1;
+		}
+		printf("hakios-touch: touch_wake=%u\n", touch_wake);
 		/* the five-finger way out: off unless touch_exit=1 (in daily use a five-finger grab ended iOS; 20 November) */
 		uint32_t touch_exit = 0;
 
@@ -724,6 +834,9 @@ hakios_input_init(void)
 	hakios_cpufreq_init();
 	hakios_virtio_input_init();
 	hakios_goodix_init();
+	if (hakios_nfc_init != NULL) {
+		hakios_nfc_init();
+	}
 	hakios_buttons_init();
 	hakios_otg_init();
 	hakios_battery_init();

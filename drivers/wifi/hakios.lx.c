@@ -596,6 +596,12 @@ lx_bus_kick(void)
 {
 }
 
+__attribute__((weak)) int
+lx_station_ps(__unused int on)
+{
+	return ENXIO;
+}
+
 int
 hakios_lx_start(void)
 {

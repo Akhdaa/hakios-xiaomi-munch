@@ -34,3 +34,7 @@ standard bsd/dev/hakios.usbhost.c
 # xiongnemo/hakios-alioth ff55025
 standard bsd/dev/hakios.usbmsc.c
 	help    read-only USB mass storage unless the boot arguments allow writes
+
+
+standard iokit/Kernel/hakios.media.cpp iokitcpp
+	help    IOMedia services for external USB disks in Files (usb_live=1)

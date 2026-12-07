@@ -392,6 +392,15 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 	uint32_t gov_idle = 0, looks = 0, naps = 0, nap_touches = 0;
 	uint64_t last_input = hakios_input_activity(), touch_lag_max = 0;
 	bool nap_next = false;
+	/*
+	 * (gov_why, 2026-12-06: why gov_idle never naps -- the 12-05 power test: 2874 looks a minute, not one after a nap.
+	 * A diagnostic, on whenever gov_idle is; gov_why=0 off. Each minute: of the looks that could have napped (no touch),
+	 * how many each group refused and why -- its row not the bottom, a step down pending, its busiest core at
+	 * GOV_IDLE_PCT or more -- the spread of that busiest core's share, and each core's busy share of the minute.)
+	 */
+	uint32_t idle_pct = GOV_IDLE_PCT, gov_why = 1, refused = 0, why_row[EPSS_DOMAINS] = { 0 }, why_lower[EPSS_DOMAINS] = { 0 };
+	uint32_t why_busy[EPSS_DOMAINS] = { 0 }, busy_hist[EPSS_DOMAINS][5] = { 0 };
+	uint64_t busy_sum[MAX_CPUS] = { 0 };
 
 	if (PE_parse_boot_argn("gov_idle", &gov_idle, sizeof(gov_idle)) && gov_idle != 0 &&
 	    (gov_idle < GOV_IDLE_MIN || gov_idle > GOV_IDLE_MAX)) {
@@ -408,6 +417,11 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 	nanoseconds_to_absolutetime((uint64_t)report_seconds * NSEC_PER_SEC, &note_every);
 	nanoseconds_to_absolutetime(GOV_ALIOTH_TOUCH * NSEC_PER_MSEC, &touch_window);
 	nanoseconds_to_absolutetime(GOV_ALIOTH_DOWN * NSEC_PER_MSEC, &down_window);
+	PE_parse_boot_argn("gov_why", &gov_why, sizeof(gov_why));
+	PE_parse_boot_argn("gov_idle_pct", &idle_pct, sizeof(idle_pct));
+	if (idle_pct < 10 || idle_pct > 90) {
+		idle_pct = GOV_IDLE_PCT;
+	}
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
 		(void)ml_cpu_idle_time((int)i, &idle_before[i]);
 	}
@@ -453,6 +467,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 			busy = span > idle - idle_before[i] ? span - (idle - idle_before[i]) : 0;
 			idle_before[i] = idle;
+			busy_sum[i] += busy;
 			/* Keep Munch's 1/1024 load precision for the legacy policy. */
 			busy_pct[d] = MAX(busy_pct[d], (uint32_t)(1024 * busy / span));
 		}
@@ -509,12 +524,27 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 			gov_apply_locked(d);
 			changes += gov_now[d] != running;
 		}
-		for (uint32_t d = 0; d < EPSS_DOMAINS && nap_next; d++) {
-			if (gov_base[d] != 0 && (gov_now[d] != gov_bottom[d] || gov_want[d] != gov_bottom[d] ||
-			    down_since[d] != 0 || busy_pct[d] * 100 >= GOV_IDLE_PCT * 1024)) {
-				nap_next = false;
+		bool can_nap = nap_next;
+		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+			if (gov_base[d] == 0) {
+				continue;
+			}
+			uint32_t pct = busy_pct[d] * 100 / 1024;
+			bool row_high = gov_now[d] != gov_bottom[d] || gov_want[d] != gov_bottom[d];
+			bool lowering = down_since[d] != 0;
+			bool busy = pct >= idle_pct;
+
+			nap_next &= !(row_high || lowering || busy);
+			if (gov_idle != 0 && gov_why != 0) {
+				busy_hist[d][pct < 10 ? 0 : pct < 30 ? 1 : pct < 60 ? 2 : pct < 80 ? 3 : 4]++;
+				if (can_nap) {
+					why_row[d] += row_high;
+					why_lower[d] += lowering;
+					why_busy[d] += busy;
+				}
 			}
 		}
+		refused += can_nap && !nap_next;
 		lck_spin_unlock(&cpufreq_lock);
 
 		then = now;
@@ -538,6 +568,35 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 				tell("cpugov: gov_idle: %u looks in %u s, %u idle waits of up to %u ms, %u ended by input "
 				    "(longest wake latency %llu us)\n", looks, report_seconds, naps, gov_idle, nap_touches, lag_ns / 1000);
 			}
+			if (gov_idle != 0 && gov_why != 0) {
+				char why[480];
+				int w = snprintf(why, sizeof(why), "cpugov: gov_why: the last %u s: %u looks refused a nap:", report_seconds,
+				    refused);
+
+				for (uint32_t d = 0; d < EPSS_DOMAINS && w < (int)sizeof(why) - 120; d++) {
+					if (gov_base[d] == 0) {
+						continue;
+					}
+					w += snprintf(why + w, sizeof(why) - w, " %s: row %u, step down %u, busy>=%u %u (busiest core "
+					    "<10/<30/<60/<80/more %%: %u/%u/%u/%u/%u);", d == 0 ? "small" : d == 1 ? "big" : "biggest", why_row[d],
+					    why_lower[d], idle_pct, why_busy[d], busy_hist[d][0], busy_hist[d][1], busy_hist[d][2],
+					    busy_hist[d][3], busy_hist[d][4]);
+				}
+				tell("%s\n", why);
+				w = snprintf(why, sizeof(why), "cpugov: gov_why: each core's busy share of the last %u s:", report_seconds);
+				for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS && w < (int)sizeof(why) - 40; i++) {
+					uint64_t permille = 1000 * busy_sum[i] / window_time;
+
+					w += snprintf(why + w, sizeof(why) - w, " cpu%u %llu.%llu%%", i, permille / 10, permille % 10);
+				}
+				tell("%s\n", why);
+			}
+			refused = 0;
+			bzero(why_row, sizeof(why_row));
+			bzero(why_lower, sizeof(why_lower));
+			bzero(why_busy, sizeof(why_busy));
+			bzero(busy_hist, sizeof(busy_hist));
+			bzero(busy_sum, sizeof(busy_sum));
 			looks = naps = nap_touches = 0;
 			touch_lag_max = 0;
 			bzero(khz_time, sizeof(khz_time));

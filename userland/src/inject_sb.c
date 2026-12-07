@@ -2178,6 +2178,28 @@ display_link_rates(void)
  * set. Reduce Transparency puts plain colours where CoreAnimation would blur what is behind (the dock, folders, an
  * application opening over the home screen): the blurs are what the GPU spends most of an application's opening on.
  */
+/* Ported from xiongnemo/hakios-alioth 6578686 overlays/userland/src/inject_sb.c. */
+static void
+tap_to_wake_default(void)
+{
+	char args[2048] = "";
+	size_t size = sizeof(args) - 1;
+	CFPropertyListRef value;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (!boot_arg(args, "hw=munch") || boot_arg(args, "tap_to_wake=1"))) {
+		return;
+	}
+	value = CFPreferencesCopyAppValue(CFSTR("SBSupportTapToWake"), CFSTR("com.apple.springboard"));
+	if (value != NULL) {
+		CFRelease(value);
+		return;
+	}
+	CFPreferencesSetAppValue(CFSTR("SBSupportTapToWake"), kCFBooleanFalse, CFSTR("com.apple.springboard"));
+	CFPreferencesAppSynchronize(CFSTR("com.apple.springboard"));
+	say("hakios: Tap to Wake off by default (SBSupportTapToWake was not set: written false; tap_to_wake=1 keeps "
+	    "iOS's own)\n");
+}
+
 static void
 accessibility_settings(void)
 {
@@ -2458,6 +2480,7 @@ hakios_springboard_init(void)
 	}
 	caenv();
 	display_link_rates();
+	tap_to_wake_default();
 	accessibility_settings();
 	idle_timer_without_attention();
 	autolock_start();

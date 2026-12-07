@@ -267,6 +267,8 @@ The RAM-boot USB host port follows xiongnemo/hakios-alioth 086d6e3, 4a893b6,
 | `otg_pool_pa=PA` | Normally set by the loader. It reserves 2 MiB below 3 GiB with 64 KiB alignment after the display reservation. An explicit address must be claimable by EFI and match the handoff in the device tree. Without a loader reservation the kernel tries to allocate contiguous DMA memory below 4 GiB. |
 | `pointer_ctx=0` | The pointer conversion fallback defaults on for USB mice. Use 0 to disable it. |
 | `usbmsc=1` | Off by default. Publish a USB Bulk-Only disk at `/dev/usbdisk0` and primary MBR or GPT partitions at `/dev/usbdisk0sN`, with `r`-prefixed raw nodes. The daemon mounts supported volumes in Files under **On My iPhone**. |
+| `usb_live=1` | Use an image built with `LIVEFS=1` for the external drive's own **Locations** entry. USB mass storage publishes `disk9[sN]` and its IOMedia entry. The mount daemon attaches, detaches and reconciles the corresponding Files locations. |
+| `otg_fast_ms=10 usb_hsphy=1 usbmsc_quiet=1` | USB disk diagnostics. Sample Type-C/boost fault latches more often, read PHY tuning and delay the first mass-storage command. Each setting defaults to off. |
 | `usbmsc_write=1`, `ntfs_write=1` | Both default off. The first allows writes to external USB media and enables read-write FAT and HFS Plus mounts. NTFS also needs the second flag and a non-browsable VFS mount, which makes its experimental write mode unsuitable as a Files acceptance test. APFS and exFAT are mounted read-only by the daemon. |
 
 When testing, boot from the matching loader's live fastboot session and keep the system and
@@ -282,3 +284,25 @@ checkouts of Apple `msdosfs-788.100.31` and `ntfs-168` at the revisions recorded
 `xnu/usbfs/usbfs.sh`. Put them at those names under `xnu-src/` or set `MSDOSFS_SRC`
 and `NTFS_SRC` before preparing the kernel. The importer reports which sources it found.
 A kernel built without those sources logs FAT or NTFS as unavailable when `usbmsc=1`.
+
+### Alioth feature port for the next RAM boot
+
+These features are integrated for the next Munch test. The observed results in alioth's
+status and screenshots apply to alioth. See the [boot-argument catalogue](../../docs/boot-args.md)
+for options and defaults.
+
+| Feature | Munch test |
+|---|---|
+| NFC and Core NFC | Start with `nfc=1` for the NCI handshake. Use `nfc=2` with a test tag for Core NFC, and add `corenfc_ndef=1` for NDEF. The board describes an NCI controller at I²C address `0x28`. Confirm the chip and NCI version from the handshake. |
+| Touch and side button | The FT3658U now follows the iOS Tap to Wake setting by default. Turn it on under **Settings > Accessibility > Touch** to exercise the path. `touch_wake=0` disables touch wake. `touch_crc0=1` and `2` are opt-in FocalTech report-recovery modes for replacement screens. |
+| Proximity | `slpi=1 prox=1` asks SEE for its proximity service and leases it when needed. The DSP has to publish a compatible service for HID proximity and pocket suppression to work. |
+| Files and diagnostics | **On My iPhone** uses the RAM-backed data volume. `fpd_hfs=0` and `hfs_fpfs=0` disable the compatibility paths. The console keeper writes under `/private/var/log/hakios` in RAM. `logsave_rotate=4` splits it into 4 MiB segments, with compression while idle. |
+| Power at rest | Exercise each option against the same baseline. `wifi_ps_dark=1`, `touch_dark_stop=1`, `disp_off_ar=1`, `sensor_dark=1` and the poll-interval options are opt-in. `disp_census=1` measures frame delivery while blanked and panel wake time. |
+| Metal | The compositor test is opt-in with `ca_metal=1` on a Metal image. The offscreen `ca_metal_probe` exercises the renderer independently. `surf_events=1` enables shared-event listeners. |
+| Wi-Fi Settings | `wifi_leave_quiet=1` suppresses a duplicate link-down notification when there is no active association. Exercise **Forget This Network** and rejoin on an authorized test network. |
+
+For a patch from an issue, include the Munch hardware variant, the boot arguments involved,
+the expected behavior and a privacy-scrubbed log. State whether the screen or other relevant
+hardware was replaced. Include a link to the source change or issue when carrying a fix forward.
+Replacement hardware is supported on a best-effort basis.
+[Alioth FocalTech report issue](https://github.com/xiongnemo/hakios-alioth/issues/4)

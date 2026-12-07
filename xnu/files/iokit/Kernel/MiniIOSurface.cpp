@@ -60,6 +60,15 @@ enum {
 	kSurfaceMethodSetIndexedTimestamp = 33,
 	kSurfaceMethodLookupFromPort    = 34,
 	kSurfaceMethodCreatePort        = 35,
+	/* (12-04, surf_events=1) IOSurfaceSharedEvent: MTLSharedEvent's kernel half (see "Shared events" below) */
+	kSurfaceMethodEventCreate       = 36,
+	kSurfaceMethodEventSetValue     = 37,
+	kSurfaceMethodEventLookup       = 38,
+	kSurfaceMethodEventNotify       = 39,
+	kSurfaceMethodEventAddListener  = 40,
+	kSurfaceMethodEventRemoveListener = 41,
+	kSurfaceMethodEventSignalSurface = 42,
+	kSurfaceMethodEventWait         = 45,
 	kSurfaceMethodDetachModeCode    = 43,
 	kSurfaceMethodSetOwnershipIdentity = 44,
 };
@@ -197,6 +206,8 @@ static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
 /* (the K40's, 11-16) boot-arg surf_wrap=0: surfaces around a client's pictures refused, as before methodWrapClientImage */
 static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);
+/* (12-04) boot-arg surf_events=1: IOSurface shared events (selectors 36..42, 45); 0, the default: refused, as before */
+static TUNABLE(uint32_t, gSurfaceEvents, "surf_events", 0);
 
 void
 MiniIOSurfaceClearKept(void)
@@ -1055,6 +1066,73 @@ IOSurfaceSendRight::free(void)
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+/*
+ * Shared events (12-04, boot-arg surf_events=1; issue: "IOSurfaceSharedEventAddEventListener failed: e00002c7" in
+ * every Metal app that listens on an MTLSharedEvent -- SystemCheck, SpringBoard, Maps, Telegram, Flutter). What
+ * IOSurface.framework (20F66) asks of IOSurfaceRootUserClient, read from its code:
+ *   36 create: out { the event's port (a send right in the caller), the user address of its 64-bit value }
+ *   38 look up from its port: in { port }; out { 0, the value's address in this task, a trace id }
+ *   37 set value: in { port, value }                  45 wait: in { port, value, timeout ms } (reached: success)
+ *   40 add listener (asynchronous: reference [1] the framework's callback, [2] the listener): kept
+ *   41 remove listener: in { listener }                39 notify: in { port, listener, event, block, value }
+ *   42 signal from a surface: in { surface, b, port, a } (a taken for the value: a guess)
+ * The value is read by the framework itself from the page (signaledValue makes no call): one page, mapped read only
+ * into each task that has the event. A notification is one async result per registration, kIOReturnSuccess (the
+ * framework asserts it) with { block, event, value }, sent once the value has reached the one asked for.
+ */
+class IOSurfaceSharedEventObj : public OSObject
+{
+	OSDeclareDefaultStructors(IOSurfaceSharedEventObj);
+
+public:
+	IOBufferMemoryDescriptor *      page;
+	volatile uint64_t *             value;          /* (in the page) */
+	uint64_t                        traceID;
+
+	virtual bool
+	init(void) APPLE_KEXT_OVERRIDE
+	{
+		return OSObject::init();
+	}
+	virtual void free(void) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(IOSurfaceSharedEventObj, OSObject);
+
+void
+IOSurfaceSharedEventObj::free(void)
+{
+	OSSafeReleaseNULL(page);
+	value = NULL;
+	OSObject::free();
+}
+
+static IOLock * gEventLock;
+static uint64_t gEventTraceIDs;
+
+static IOSurfaceSharedEventObj *
+eventCreate(void)
+{
+	IOSurfaceSharedEventObj * ev = OSTypeAlloc(IOSurfaceSharedEventObj);
+
+	if (ev == NULL || !ev->init()) {
+		OSSafeReleaseNULL(ev);
+		return NULL;
+	}
+	ev->page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared,
+	    page_size, page_size);
+	if (ev->page == NULL) {
+		ev->release();
+		return NULL;
+	}
+	ev->value = (volatile uint64_t *) ev->page->getBytesNoCopy();
+	bzero(ev->page->getBytesNoCopy(), page_size);
+	ev->traceID = OSIncrementAtomic64((volatile SInt64 *) &gEventTraceIDs) + 1;
+	return ev;
+}
+
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
 class IOCoreSurfaceRoot : public IOService
 {
 	OSDeclareDefaultStructors(IOCoreSurfaceRoot);
@@ -1084,6 +1162,7 @@ MiniIOSurfaceStart(IOService * provider)
 
 	gSurfaceLock = IOLockAlloc();
 	gSurfaceKeptLock = IOLockAlloc();
+	gEventLock = IOLockAlloc();
 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
 		gSurfaceTraceOf[0] = 0;
 	}
@@ -1147,7 +1226,31 @@ class IOSurfaceRootUserClient : public IOUserClient
 	IOReturn lockCommon(uint32_t sid, uint32_t options, user_addr_t seedOut);
 	IOReturn useCountCommon(uint32_t sid, uint32_t category, int delta);
 
+	/* (surf_events=1) the shared events this task has mapped, and its listeners (both under gEventLock) */
+	struct minisurf_event_map {
+		IOSurfaceSharedEventObj *       event;          /* held */
+		IOMemoryMap *                   map;            /* its page in this task, read only */
+	}                               fEventMaps[64];
+	uint32_t                        fEventMapCount;
+	struct minisurf_listener {
+		uint64_t                        listener;       /* the framework's IOSurfaceSharedEventListener */
+		OSAsyncReference64              ref;            /* its wake port and callback (released at removal) */
+	}                               fListeners[32];
+	uint32_t                        fListenerCount;
+
+	IOReturn eventMethod(uint32_t selector, IOExternalMethodArguments * args);
+	IOSurfaceSharedEventObj * eventFromPort(uint64_t port);
+	mach_vm_address_t eventAddress(IOSurfaceSharedEventObj * ev);
+	void eventsClose(void);
+
 public:
+	io_user_reference_t * eventListenerRef(uint64_t listener);     /* (gEventLock held; NULL: none) */
+	/* (IOUserClient's sendAsyncResult64 is protected: its subclass passes it on) */
+	static void
+	eventSendResult(io_user_reference_t * ref, io_user_reference_t * result, UInt32 count)
+	{
+		sendAsyncResult64(ref, kIOReturnSuccess, result, count);
+	}
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
@@ -1191,6 +1294,7 @@ IOSurfaceRootUserClient::start(IOService * provider)
 IOReturn
 IOSurfaceRootUserClient::clientClose(void)
 {
+	eventsClose();                          /* (surf_events=1: its listeners, registrations, event pages) */
 	IOLockLock(gSurfaceLock);
 	while (fRefCount != 0) {
 		dropRef(&fRefs[fRefCount - 1]);
@@ -1920,6 +2024,285 @@ IOSurfaceRootUserClient::methodSetBulkAttachments(const uint8_t * in, size_t inS
 	return ret;
 }
 
+/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+
+/* Shared events (surf_events=1): what waits for a value, from every client (under gEventLock) */
+struct minisurf_event_reg {
+	IOSurfaceRootUserClient *       client;         /* (its own registrations go at its close) */
+	IOSurfaceSharedEventObj *       event;          /* held */
+	uint64_t                        listener, eventPtr, block, value;
+};
+#define MINISURF_EVENT_REGS 256
+static struct minisurf_event_reg gEventRegs[MINISURF_EVENT_REGS];
+static uint32_t gEventRegCount;
+static uint64_t gEventSent, gEventLost;
+
+io_user_reference_t *
+IOSurfaceRootUserClient::eventListenerRef(uint64_t listener)
+{
+	for (uint32_t i = 0; i < fListenerCount; i++) {
+		if (fListeners[i].listener == listener) {
+			return fListeners[i].ref;
+		}
+	}
+	return NULL;
+}
+
+/* (gEventLock held) one registration answered: { block, event, the value now }, kIOReturnSuccess as the framework wants */
+static void
+eventSend(struct minisurf_event_reg * reg, uint64_t now)
+{
+	io_user_reference_t * ref = reg->client->eventListenerRef(reg->listener);
+	io_user_reference_t result[3] = { (io_user_reference_t) reg->block, (io_user_reference_t) reg->eventPtr,
+		                          (io_user_reference_t) now };
+
+	if (ref == NULL) {
+		gEventLost++;   /* (its listener went first: the framework frees the block at the listener's end itself) */
+		return;
+	}
+	IOSurfaceRootUserClient::eventSendResult(ref, result, 3);
+	gEventSent++;
+}
+
+/* (gEventLock held) the event's value changed: what has been reached sent, waiters woken */
+static void
+eventFire(IOSurfaceSharedEventObj * ev)
+{
+	uint64_t now = *ev->value;
+
+	for (uint32_t i = 0; i < gEventRegCount;) {
+		struct minisurf_event_reg * reg = &gEventRegs[i];
+
+		if (reg->event == ev && now >= reg->value) {
+			eventSend(reg, now);
+			reg->event->release();
+			gEventRegs[i] = gEventRegs[--gEventRegCount];
+			continue;
+		}
+		i++;
+	}
+	IOLockWakeup(gEventLock, (event_t) ev, false);
+}
+
+/* the event behind a port name of this task, held (NULL: none) */
+IOSurfaceSharedEventObj *
+IOSurfaceRootUserClient::eventFromPort(uint64_t port)
+{
+	OSObject * obj = NULL;
+	IOSurfaceSharedEventObj * ev;
+
+	if (copyObjectForPortNameInTask(fTask, (mach_port_name_t) port, &obj) != kIOReturnSuccess) {
+		return NULL;
+	}
+	ev = OSDynamicCast(IOSurfaceSharedEventObj, obj);
+	if (ev == NULL) {
+		OSSafeReleaseNULL(obj);
+	}
+	return ev;
+}
+
+/* (gEventLock held) where the event's value is in this task: its page mapped once, read only */
+mach_vm_address_t
+IOSurfaceRootUserClient::eventAddress(IOSurfaceSharedEventObj * ev)
+{
+	IOMemoryMap * map;
+
+	for (uint32_t i = 0; i < fEventMapCount; i++) {
+		if (fEventMaps[i].event == ev) {
+			return fEventMaps[i].map->getAddress();
+		}
+	}
+	if (fEventMapCount >= sizeof(fEventMaps) / sizeof(fEventMaps[0])) {
+		return 0;
+	}
+	map = ev->page->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
+	if (map == NULL) {
+		return 0;
+	}
+	ev->retain();
+	fEventMaps[fEventMapCount].event = ev;
+	fEventMaps[fEventMapCount].map = map;
+	fEventMapCount++;
+	return map->getAddress();
+}
+
+/* (at the client's close) its listeners, registrations and mappings let go */
+void
+IOSurfaceRootUserClient::eventsClose(void)
+{
+	if (gEventLock == NULL) {
+		return;
+	}
+	IOLockLock(gEventLock);
+	for (uint32_t i = 0; i < gEventRegCount;) {
+		if (gEventRegs[i].client == this) {
+			gEventRegs[i].event->release();
+			gEventRegs[i] = gEventRegs[--gEventRegCount];
+			continue;
+		}
+		i++;
+	}
+	for (uint32_t i = 0; i < fListenerCount; i++) {
+		releaseAsyncReference64(fListeners[i].ref);
+	}
+	fListenerCount = 0;
+	for (uint32_t i = 0; i < fEventMapCount; i++) {
+		fEventMaps[i].map->release();
+		fEventMaps[i].event->release();
+	}
+	fEventMapCount = 0;
+	IOLockUnlock(gEventLock);
+}
+
+IOReturn
+IOSurfaceRootUserClient::eventMethod(uint32_t selector, IOExternalMethodArguments * args)
+{
+	IOSurfaceSharedEventObj * ev = NULL;
+	IOReturn ret = kIOReturnSuccess;
+	static unsigned said;
+
+	if (said < 8) {
+		char procname[32] = "?";
+
+		said++;
+		proc_selfname(procname, sizeof(procname));
+		traceLine("MiniIOSurface: %s[%d] shared event request %u (surf_events=1)\n", procname, proc_selfpid(), selector);
+	}
+	switch (selector) {
+	case kSurfaceMethodEventCreate: {               /* out: port, value's address */
+		mach_port_name_t name = 0;
+
+		if (args->scalarOutputCount < 2 || (ev = eventCreate()) == NULL) {
+			return args->scalarOutputCount < 2 ? kIOReturnBadArgument : kIOReturnNoMemory;
+		}
+		IOLockLock(gEventLock);
+		mach_vm_address_t address = eventAddress(ev);
+		IOLockUnlock(gEventLock);
+		if (address != 0) {
+			copyPortNameForObjectInTask(fTask, ev, &name);
+		}
+		ev->release();
+		if (address == 0 || name == 0) {
+			return kIOReturnNoResources;
+		}
+		args->scalarOutput[0] = name;
+		args->scalarOutput[1] = address;
+		args->scalarOutputCount = 2;
+		return kIOReturnSuccess;
+	}
+	case kSurfaceMethodEventLookup:                 /* in: port; out: 0, value's address, trace id */
+		if (args->scalarInputCount < 1 || args->scalarOutputCount < 3 || (ev = eventFromPort(args->scalarInput[0])) == NULL) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gEventLock);
+		args->scalarOutput[0] = 0;
+		args->scalarOutput[1] = eventAddress(ev);
+		args->scalarOutput[2] = ev->traceID;
+		IOLockUnlock(gEventLock);
+		args->scalarOutputCount = 3;
+		ret = args->scalarOutput[1] != 0 ? kIOReturnSuccess : kIOReturnNoResources;
+		break;
+	case kSurfaceMethodEventSetValue:               /* in: port, value */
+	case kSurfaceMethodEventSignalSurface:          /* in: surface, b, port, value (a guess) */
+		if (selector == kSurfaceMethodEventSetValue ? args->scalarInputCount < 2 : args->scalarInputCount < 4) {
+			return kIOReturnBadArgument;
+		}
+		ev = eventFromPort(selector == kSurfaceMethodEventSetValue ? args->scalarInput[0] : args->scalarInput[2]);
+		if (ev == NULL) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gEventLock);
+		*ev->value = selector == kSurfaceMethodEventSetValue ? args->scalarInput[1] : args->scalarInput[3];
+		eventFire(ev);
+		IOLockUnlock(gEventLock);
+		break;
+	case kSurfaceMethodEventWait: {                 /* in: port, value, timeout ms */
+		uint64_t deadline;
+
+		if (args->scalarInputCount < 3 || (ev = eventFromPort(args->scalarInput[0])) == NULL) {
+			return kIOReturnBadArgument;
+		}
+		clock_interval_to_deadline((uint32_t) MIN(args->scalarInput[2], 3600000ULL), kMillisecondScale, &deadline);
+		IOLockLock(gEventLock);
+		ret = kIOReturnSuccess;
+		while (*ev->value < args->scalarInput[1]) {
+			if (IOLockSleepDeadline(gEventLock, (event_t) ev, deadline, THREAD_ABORTSAFE) != THREAD_AWAKENED &&
+			    *ev->value < args->scalarInput[1]) {
+				ret = kIOReturnTimeout;
+				break;
+			}
+		}
+		IOLockUnlock(gEventLock);
+		break;
+	}
+	case kSurfaceMethodEventAddListener:            /* asynchronous: the reference's [2] is the listener */
+		if (args->asyncWakePort == MACH_PORT_NULL || args->asyncReference == NULL || args->asyncReferenceCount < 3) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gEventLock);
+		if (fListenerCount >= sizeof(fListeners) / sizeof(fListeners[0])) {
+			ret = kIOReturnNoSpace;
+		} else {
+			bzero(fListeners[fListenerCount].ref, sizeof(OSAsyncReference64));
+			bcopy(args->asyncReference, fListeners[fListenerCount].ref,
+			    MIN(args->asyncReferenceCount, (uint32_t) kOSAsyncRef64Count) * sizeof(io_user_reference_t));
+			fListeners[fListenerCount].listener = (uint64_t) args->asyncReference[kIOAsyncCalloutRefconIndex];
+			fListenerCount++;
+		}
+		IOLockUnlock(gEventLock);
+		return ret;     /* (success: the wake port's right is ours until the listener's removal) */
+	case kSurfaceMethodEventRemoveListener:         /* in: listener */
+		if (args->scalarInputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gEventLock);
+		for (uint32_t i = 0; i < gEventRegCount;) {
+			if (gEventRegs[i].client == this && gEventRegs[i].listener == args->scalarInput[0]) {
+				gEventRegs[i].event->release();
+				gEventRegs[i] = gEventRegs[--gEventRegCount];
+				continue;
+			}
+			i++;
+		}
+		for (uint32_t i = 0; i < fListenerCount; i++) {
+			if (fListeners[i].listener == args->scalarInput[0]) {
+				releaseAsyncReference64(fListeners[i].ref);
+				fListeners[i] = fListeners[--fListenerCount];
+				break;
+			}
+		}
+		IOLockUnlock(gEventLock);
+		return kIOReturnSuccess;
+	case kSurfaceMethodEventNotify:                 /* in: port, listener, event, block, value */
+		if (args->scalarInputCount < 5 || (ev = eventFromPort(args->scalarInput[0])) == NULL) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gEventLock);
+		if (eventListenerRef(args->scalarInput[1]) == NULL) {
+			ret = kIOReturnNotFound;
+		} else if (gEventRegCount >= MINISURF_EVENT_REGS) {
+			ret = kIOReturnNoSpace;
+		} else {
+			struct minisurf_event_reg * reg = &gEventRegs[gEventRegCount++];
+
+			reg->client = this;
+			reg->event = ev;
+			ev->retain();
+			reg->listener = args->scalarInput[1];
+			reg->eventPtr = args->scalarInput[2];
+			reg->block = args->scalarInput[3];
+			reg->value = args->scalarInput[4];
+			eventFire(ev);          /* (reached already: answered at once) */
+		}
+		IOLockUnlock(gEventLock);
+		break;
+	default:
+		return kIOReturnUnsupported;
+	}
+	OSSafeReleaseNULL(ev);
+	return ret;
+}
+
 IOReturn
 IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
     IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
@@ -1931,6 +2314,18 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	IOReturn ret;
 
 	switch (selector) {
+	case kSurfaceMethodEventCreate:
+	case kSurfaceMethodEventSetValue:
+	case kSurfaceMethodEventLookup:
+	case kSurfaceMethodEventNotify:
+	case kSurfaceMethodEventAddListener:
+	case kSurfaceMethodEventRemoveListener:
+	case kSurfaceMethodEventSignalSurface:
+	case kSurfaceMethodEventWait:
+		if (gSurfaceEvents && gEventLock != NULL) {
+			return eventMethod(selector, args);
+		}
+		break;
 	case kSurfaceMethodInit:
 		return methodInit(args);
 	case kSurfaceMethodCreate:

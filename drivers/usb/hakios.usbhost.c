@@ -465,6 +465,44 @@ utmi_as_pipe_clock(bool on)
  * so that one taken over Wi-Fi has it before the next step runs). 12-01 run 204150 (the first otg=3): with only the
  * last two of these steps, at the kernel's start, the phone was reset 34 s in, before any log.
  */
+/* Ported from xiongnemo/hakios-alioth f73181f overlays/xnu/files/bsd/dev/hakios.usbhost.c.
+ * Kona's primary USB PHY uses PM8150 L2 (kona-usb.dtsi).
+ * usb_hsphy=1 reads tuning. Mode 2 also votes for the existing 3.072 V rail.
+ */
+#define HS_PHY_BASE     0x088e3000UL
+extern bool hakios_munch_vreg(const char *, uint32_t, bool, uint32_t) __attribute__((weak_import));
+static uint32_t hsphy_mode;
+
+static void
+hs_phy_look(void)
+{
+	static vm_offset_t phy;
+
+	if (hsphy_mode == 0) {
+		return;
+	}
+	if (phy == 0) {
+		phy = ml_io_map(HS_PHY_BASE, 0x1000);
+	}
+	if (phy == 0) {
+		lp_say("usbhost: usb_hsphy: the HS PHY could not be mapped\n");
+		return;
+	}
+	lp_say("usbhost: usb_hsphy: HS PHY tune 6c %#x 70 %#x 74 %#x 78 %#x\n", rd(phy + 0x6c),
+	    rd(phy + 0x70), rd(phy + 0x74), rd(phy + 0x78));
+	if (hsphy_mode >= 2) {
+		static bool voted;
+
+		if (!voted) {
+			uint32_t pd = 0;
+			(void)PE_parse_boot_argn("munch_charge_pd", &pd, sizeof(pd));
+			voted = hakios_munch_vreg != NULL && pd == 0 && hakios_munch_vreg("ldoa2", 3072, true, 7);
+			lp_say("usbhost: usb_hsphy=2: PM8150 L2 vote %s\n", voted ? "active" : "unavailable");
+
+		}
+	}
+}
+
 static bool
 switch_to_host(void)
 {
@@ -506,6 +544,7 @@ switch_to_host(void)
 	wr(dwc + QSCRATCH_SS_PHY_CTRL, rd(dwc + QSCRATCH_SS_PHY_CTRL) & ~SS_PHY_PWR_PRESENT);
 	lp_say("usbhost: step 6: the wrapper's VBUS override off (HS_PHY_CTRL %#x, SS_PHY_CTRL %#x); xHCI CAPLENGTH %#x, "
 	    "HCIVERSION %#x\n", rd(dwc + QSCRATCH_HS_PHY_CTRL), rd(dwc + QSCRATCH_SS_PHY_CTRL), rd(dwc) & 0xff, rd(dwc) >> 16);
+	hs_phy_look();
 	return true;
 }
 
@@ -679,6 +718,7 @@ hakios_usbhost_start(bool automatic_roles)
 
 	automatic = automatic_roles;
 	PE_parse_boot_argn("otg_debug", &lp_debugging, sizeof(lp_debugging));
+	PE_parse_boot_argn("usb_hsphy", &hsphy_mode, sizeof(hsphy_mode));
 	PE_parse_boot_argn("otg_poll_us", &poll_us, sizeof(poll_us));
 	poll_us = poll_us < 500 ? 500 : poll_us > 20000 ? 20000 : poll_us;
 	if (!hakios_usb_controller_lent()) {

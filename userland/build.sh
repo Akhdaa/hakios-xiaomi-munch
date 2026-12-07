@@ -185,6 +185,22 @@ if [ -z "$INJECT_SET" ] && [ -z "$FLASHBOOT" ]; then
 /redwood/lib/libhakios.pb.dylib PosterBoard
 /redwood/lib/libhakios.search.dylib searchd"
 fi
+# Ported from xiongnemo/hakios-alioth 687ed2d, 309861a and 803ca79 overlays/userland/build.sh.
+if is_munch && [ -z "$FLASHBOOT" ] && [ -z "$PREBUILT" ] && [ -d "$DARWIN/rootfs/usr/lib" ]; then
+	DARWIN_JOBS="$DARWIN_JOBS com.apple.apsd com.apple.FileProvider"
+	if [ "${LIVEFS:-0}" = 1 ]; then
+		DARWIN_JOBS="$DARWIN_JOBS com.apple.filesystems.userfsd com.apple.filesystems.userfs_helper com.apple.filesystems.livefileproviderd"
+	fi
+	if [ -z "$INJECT_SET" ]; then
+		INJECT="$INJECT
+/redwood/lib/libhakios.mad.dylib apsd
+/redwood/lib/libhakios.fpd.dylib fileproviderd"
+		if [ "${LIVEFS:-0}" = 1 ]; then
+			INJECT="$INJECT
+/redwood/lib/libhakios.uvfs.dylib UVFSService"
+		fi
+	fi
+fi
 mkdir -p obj
 
 USB_IPHONE=${USB_IPHONE:-0}
@@ -444,6 +460,24 @@ if [ "${MUNCH_PASSCODE:-0}" = 1 ]; then
 	    -o root/lib/libhakios.munch-passcode.dylib src/munch_passcode_relock.c
 fi
 if is_munch && [ -z "$FLASHBOOT" ] && [ -z "$PREBUILT" ] && [ -d "$DARWIN/rootfs/usr/lib" ]; then
+	$DYN -o obj/logsave src/logsave.c -lz
+	install -m 0755 obj/logsave root/bin/
+	install -m 0644 com.hakios.logsave.plist root/LaunchDaemons/
+	mkdir -p root/lib
+	for hook in mad fpd uvfs; do
+		$DYN -dynamiclib -framework Foundation -install_name "/redwood/lib/libhakios.$hook.dylib" \
+		    -o "root/lib/libhakios.$hook.dylib" "src/inject_$hook.m"
+	done
+	$DYN -fobjc-arc -framework Foundation -I../xnu/files/bsd/sys -o root/bin/corenfc_server src/corenfc_server.m src/ndef.c
+	"${LDID:-ldid}" -Ssrc/corenfc_server.entitlements root/bin/corenfc_server
+	$DYN -fobjc-arc -framework Foundation -framework CoreNFC -sectcreate __TEXT __info_plist src/corenfc_probe-Info.plist \
+	    -o root/bin/corenfc_probe src/corenfc_probe.m
+	"${LDID:-ldid}" -Ssrc/corenfc_probe.entitlements root/bin/corenfc_probe
+	install -m 0644 com.hakios.corenfc.plist root/LaunchDaemons/
+	for tool in livefs_probe livefs_auto livefs_mounter; do
+		$DYN -fobjc-arc -framework Foundation -o "root/bin/$tool" "src/$tool.m"
+		"${LDID:-ldid}" "-Ssrc/$tool.entitlements" "root/bin/$tool"
+	done
 	$DYN -o obj/usbmount src/usbmount.c
 	cp obj/usbmount root/bin/
 	install -m 0644 com.hakios.usbmount.plist root/LaunchDaemons/
@@ -544,7 +578,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.tweaks.dylib -framework CoreFoundation -lobjc \
-			-o obj/libhakios.tweaks.dylib src/inject_tweaks.c
+			-o obj/libhakios.tweaks.dylib src/inject_tweaks.c src/inject_prefs.c
 		if [ "${METAL:-0}" = 1 ]; then
 			MM=../xnu-deps/build/mesa-metal/out
 			[ -s "$MM/libhakios.air.dylib" ] &&
@@ -554,6 +588,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.metal.dylib -framework Foundation \
 				-framework IOKit -framework Metal -lobjc -Wno-deprecated-declarations -o obj/libhakios.metal.dylib \
 				src/alioth_metal.m src/alioth_drawable.m src/alioth_mps.m
+			# Ported from xiongnemo/hakios-alioth 830e03c overlays/userland/build.sh.
+			$DYN -fobjc-arc -framework Foundation -framework QuartzCore -framework CoreGraphics -framework Metal \
+			    -framework IOSurface -framework ImageIO -framework IOKit -o obj/ca_metal_probe src/ca_metal_probe.m
 			$DYN -dynamiclib -install_name /redwood/lib/libhakios.alioth-app.dylib -lobjc \
 				-o obj/libhakios.alioth-app.dylib src/inject_alioth_metal.c
 		fi
@@ -793,6 +830,9 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		done
 	fi
 	[ -f obj/libhakios.bt.dylib ] && [ -n "${BT_INJECT:-}" ] && cp obj/libhakios.bt.dylib root/lib/
+	if [ "${METAL:-0}" = 1 ] && [ -f obj/ca_metal_probe ]; then
+		install -m 0755 obj/ca_metal_probe root/bin/
+	fi
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
 	if [ -f obj/HakiosAudio ]; then
 		mkdir -p root/lib/HakiosAudio.driver
@@ -939,7 +979,11 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	fi
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $DARWIN/rootfs.slt ] && VOLUME="--root-volume $DARWIN/rootfs.slt"
-	[ -n "$DARWIN_JOBS" ] && USB_IPHONE="$USB_IPHONE" OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME "${STAGED_JOBS[@]}" $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
+	[ -n "$DARWIN_JOBS" ] && USB_IPHONE="$USB_IPHONE" OSLOG=${OSLOG-com.apple.backboardd} OSLOG_DEBUG="${OSLOG_DEBUG:-}" ./mkjobs.py ${REST:+--rest} $VOLUME "${STAGED_JOBS[@]}" $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
+	if is_munch && [ "${LIVEFS:-0}" = 1 ] && [ -x root/bin/livefs_mounter ]; then
+		install -m 0644 com.apple.filesystems.livefileproviderd.livefs.plist \
+		    root/LaunchDaemons/com.apple.filesystems.livefileproviderd.plist
+	fi
 	if [ "${GNSS:-0}" = 1 ]; then
 		install -m 0644 com.hakios.gnss.plist com.hakios.location.plist root/LaunchDaemons/
 		mkdir -p root/LocationBundles/HakiosGNSS.bundle
@@ -989,6 +1033,54 @@ for label in labels:
 PYTHON
 	fi
 fi
+# Ported from xiongnemo/hakios-alioth 2e06102 overlays/userland/build.sh.
+if is_munch && [ -z "$FLASHBOOT" ] && [ -d ../jb/extra ]; then
+	for deb in ../jb/extra/*.deb; do
+		[ -f "$deb" ] || continue
+		dpkg-deb --fsys-tarfile "$deb" | python3 - root/LaunchDaemons 3<&0 <<'PYTHON'
+import os, plistlib, sys, tarfile
+from pathlib import PurePosixPath
+
+with os.fdopen(3, 'rb') as archive, tarfile.open(fileobj=archive, mode='r|*') as tar:
+    for member in tar:
+        path = PurePosixPath(member.name)
+        if (not member.isfile() or path.parts[:-1] != ('var', 'jb', 'Library', 'LaunchDaemons')
+                or path.suffix != '.plist' or member.size > 1024 * 1024):
+            continue
+        job = plistlib.load(tar.extractfile(member))
+        if job.get('Label') != path.stem or not job.get('MachServices'):
+            continue
+        for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval',
+                    'WatchPaths', 'QueueDirectories', 'StartOnMount', 'LaunchEvents'):
+            job.pop(key, None)
+        try:
+            with open(os.path.join(sys.argv[1], path.name), 'xb') as out:
+                plistlib.dump(job, out)
+        except FileExistsError:
+            continue
+PYTHON
+	done
+fi
+# (12-05) our long-running jobs kept alive under memory pressure: iOS gives every job EnablePressuredExit and
+# EnableTransactions, so a daemon with no transaction open counts as idle -- jetsam's JETSAM_REASON_MEMORY_IDLE_EXIT
+# took com.hakios.usbmux, logsave and bluetool in battery run [masked] (camera in use), and a pressured exit is a clean
+# one: KeepAlive does not bring it back (the PC lost the phone's usbmux, the console's file stopped). Each com.hakios.*
+# job that runs at load or is kept alive gets both false; jobs started on demand by a Mach service keep the default.
+python3 - root/LaunchDaemons <<'PYEOF'
+# (as text, before the last </dict>: our plists' comments hold "--", which launchd takes and an XML parser does not)
+import glob, os, re, sys
+for path in sorted(glob.glob(os.path.join(sys.argv[1], 'com.hakios.*.plist'))):
+    text = open(path, encoding='utf-8').read()
+    if not (re.search(r'<key>RunAtLoad</key>\s*<true/>', text) or re.search(r'<key>KeepAlive</key>\s*<(true/|dict)', text)):
+        continue
+    if '<key>EnablePressuredExit</key>' in text:
+        continue
+    at = text.rindex('</dict>')
+    text = (text[:at] + '\t<key>EnablePressuredExit</key>\n\t<false/>\n\t<key>EnableTransactions</key>\n\t<false/>\n'
+            + text[at:])
+    open(path, 'w', encoding='utf-8').write(text)
+    print('  %s: kept under memory pressure (EnablePressuredExit, EnableTransactions false)' % os.path.basename(path))
+PYEOF
 # firmware of the phone's own hardware, where somebody has pulled it from the phone's Android into ../fw-gpu
 # (it is the vendor's and never in the repository): the kernel's GPU bring-up, drivers/gpu/hakios.adreno.c, finds it in fw/
 if [ -d ../fw-gpu ]; then

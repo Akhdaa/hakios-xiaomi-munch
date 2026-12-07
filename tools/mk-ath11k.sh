@@ -178,7 +178,7 @@ done
 [ -z "$missing" ] || exit 1
 $CC -c out/stubs.s -o out/stubs.o
 # Export the entry points declared in hakios.lx.h.
-printf '_lx_prepare\n_lx_start\n_lx_stop\n_lx_transmit\n_lx_bus_kick\n' > out/exported.txt
+printf '_lx_prepare\n_lx_start\n_lx_stop\n_lx_transmit\n_lx_bus_kick\n_lx_station_ps\n' > out/exported.txt
 $LD -r -arch arm64 -exported_symbols_list out/exported.txt out/all.o out/stubs.o -o out/ath11k.o 2> out/ld.err ||
 	{ cat out/ld.err; exit 1; }
 rm -f out/all.o

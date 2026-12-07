@@ -59,9 +59,10 @@ LOADER = re.compile(r'starts_with\((?:c|cmd|p|a|s), "([a-z][a-z0-9_.]*)=')
 # strstr(arguments, "gltrace_at="), strstr(args, "touch_lat=1"): the name is what stands before the =
 USER = re.compile(r'(?:strstr|boot_arg_number(?:_default)?)\(\s*(?:arguments|args|argument)\s*,\s*"([a-z][a-z0-9_]*)=')
 # usbmount's boot_value parser takes the whole boot string and a bare key.
-BOOT_VALUE = re.compile(r'\bboot_value\(\s*args,\s*"([a-z][a-z0-9_]*)"')
+BOOT_VALUE = re.compile(r'\bboot_value\(\s*(?:args,\s*)?"([a-z][a-z0-9_]*)"')
 # ... and the Metal plug-in has a helper that is given the whole word: hm_boot_arg_set("metal_m2v=1") in HakiosMetalCA.m
-HM_ARG = re.compile(r'\bhm_boot_arg_set\(\s*"([a-z][a-z0-9_]*)=')
+HM_ARG = re.compile(r'\b(?:hm_boot_arg_set|boot_word)\(\s*"([a-z][a-z0-9_]*)=')
+WORD_ARG = re.compile(r'\b(?:has_boot_arg|boot_arg)\(\s*(?:arguments|args),\s*"([a-z][a-z0-9_]*)=')
 
 # the group an argument is listed under: by the file that reads it (the first match decides)
 GROUPS = [
@@ -71,7 +72,8 @@ GROUPS = [
     ("Cellular", r"hakios\.(mpss|ipa|cell|nas|qmi)\."),
     ("Audio and battery", r"hakios\.(adsp|audio|sound|speaker|mic|virtio_sound|battery|battguard)\."),
     ("Cameras", r"hakios\.camera\."),
-    ("Touch and buttons", r"hakios\.(goodix|input|buttons|virtio_input)\."),
+    ("Touch and buttons", r"hakios\.(goodix|input|buttons|virtio_input|munch_touch)\."),
+    ("NFC and sensors", r"hakios\.munch_(nfc|slpi)\.|corenfc_server\.m"),
     ("Storage and APFS", r"hakios\.(ufs|ufshc|virtio_blk|sparse|apfs_check)\.|apfs_vfsops\."),
     ("USB", r"hakios\.(otg|usb|usbhost|usbhid|usbmsc|fs|exfat)\.|^usbmount\.c$"),
     ("Network", r"hakios\.(net|virtio_net)\."),
@@ -107,7 +109,8 @@ SET_BY = {
 
 
 def tracked(root):
-    result = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
+    result = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+                             "drivers", "devices", "socs", "xnu", "xnuloader", "userland/src", "wifi/lx/src"],
                             cwd=root, capture_output=True)
     files = {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
     if not files:
@@ -115,7 +118,7 @@ def tracked(root):
         for top in ("drivers", "wifi/lx/src", "xnuloader", "xnu/files", "userland/src"):
             for dirpath, _, names in os.walk(os.path.join(root, top)):
                 files.update(os.path.relpath(os.path.join(dirpath, name), root) for name in names)
-        files.add("xnu/hakios.patch")
+        files.update(("xnu/hakios.patch", "xnu/munch-files.patch"))
     # ... and the drivers of the SoC and device repositories checked out here (socs/*/drivers/, devices/*/drivers/, their
     # SoC layers): repositories of their own, which this one ignores, whose drivers read arguments all the same
     for top in ("socs", "devices"):
@@ -140,7 +143,7 @@ def scan(root, keep=None):
         base = os.path.basename(f)
         if keep is not None and f != "xnu/hakios.patch":
             keep[base] = text
-        if f == "xnu/hakios.patch":
+        if f.startswith("xnu/") and f.endswith(".patch"):
             text = "\n".join(l[1:] for l in text.splitlines() if l.startswith("+") and not l.startswith("+++"))
             base = "(patch)"
         # the kernel's side: where the drivers are kept (xnu/files/ until they moved to drivers/<subsystem>/) and the Linux layer
@@ -160,7 +163,7 @@ def scan(root, keep=None):
             for m in LOADER.finditer(text):
                 found[m.group(1)]["loader"].add(base)
         if f.startswith("userland/src/"):
-            for m in (*USER.finditer(text), *BOOT_VALUE.finditer(text)):
+            for m in (*USER.finditer(text), *BOOT_VALUE.finditer(text), *WORD_ARG.finditer(text)):
                 found[m.group(1)]["user"].add(base)
             for m in HM_ARG.finditer(text):
                 found[m.group(1)]["user"].add(base)
@@ -220,10 +223,51 @@ def _sentence(text, limit=150):
 # a description that ends like this was cut in the middle of a sentence: it is not used
 UNFINISHED = re.compile(r"(,|\band|\bor|\bwhich is what|\bthe|\bof|\bto|\bwith|\bin|\bfor|\bis|\bas|\ba|\bby|\bwhere|\bthat|\bnot|\bit|\(\w*)$")
 
+MUNCH_FEATURE_ARGS = {
+    "blk_wfe": "1 enables an event-stream wait in the loader's block mailbox loop. Default 0.",
+    "ca_metal": "1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0.",
+    "corenfc": "Core NFC service is enabled when nfc=2. Set 0 to disable the service.",
+    "corenfc_ndef": "1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0.",
+    "disp_census": "1 logs frame delivery while the panel sleeps and measures panel wake time. Default 0.",
+    "disp_off_ar": "1 pauses display autorefresh while the panel sleeps. Default 0.",
+    "dt_buttons": "0 suppresses the loader's buttons and multi-touch nodes on Munch. Default 1.",
+    "fpd_hfs": "0 disables File Provider eligibility for the Munch RAM or HFS+ data volume. Default 1.",
+    "gov_idle_pct": "Set the CPU load threshold for governor idle waits to 10–90%. Omit to keep the built-in threshold.",
+    "gov_why": "Report why the CPU governor could not take an idle wait. Set 0 to suppress the report.",
+    "hfs_fpfs": "0 disables the HFS+ and RAM sync-root compatibility and the two neutral VFS read replies. Default 1.",
+    "iokit_miss": "0 suppresses the bounded IOKit missing-provider class census. Default 1.",
+    "keys_dark_ms": "Poll buttons every 20–100 ms while the panel is blanked. Omit for the normal interval.",
+    "logsave": "Capture the console into RAM-backed /private/var/log/hakios on Munch. Set 0 to disable.",
+    "logsave_dark_ms": "Poll the console every 200–2000 ms while blanked. Omit for the normal 100 ms interval.",
+    "logsave_rotate": "Rotate logs at the requested size in MiB and compress closed segments. Default 0.",
+    "mad_fast": "0 disables the immediate unactivated identity reply to apsd. Default 1.",
+    "metal_memoryless": "0 disables the Metal memoryless render-target capability. Default 1.",
+    "nfc": "0 disables NFC, 1 runs the NCI handshake, and 2 starts the reader. Default 0 on Munch.",
+    "nfc_poll_v": "1 adds diagnostic NFC-V polling with nfc=2. Default 0.",
+    "otg_fast_ms": "Sample USB host faults every 2–100 ms. Omit for the normal 250 ms interval.",
+    "prox": "1 looks up SEE proximity and enables HID proximity if the service is available. Default 0.",
+    "sensor_dark": "1 samples orientation and light once per second while blanked. Default 0.",
+    "surf_events": "1 enables MiniIOSurface shared events and listener delivery. Default 0.",
+    "tap_to_wake": "1 retains the iOS initial setting. By default Munch seeds the switch off if it has no saved value.",
+    "touch_crc0": "1 accepts complete zero-CRC FT3658U frames. 2 also tries shifted or idle-tail frames. Default 0.",
+    "touch_dark_stop": "1 pauses FT3658U reports while blanked and touch detection is disabled. Default 0.",
+    "touch_dummy": "Override the number of SPI dummy bytes in FT3658U report reads. Default 3.",
+    "touch_read_ctrl": "Override the FT3658U report read control byte. Default 0xA0. 0x80 reads without CRC.",
+    "touch_wake": "0 disables wake, 1 allows a tap, 2 requires two taps, and 3 follows the iOS setting. Default 3 on Munch.",
+    "usb_hsphy": "1 reads USB HS PHY tuning. 2 also votes on its existing rail. Default 0.",
+    "usb_idle_ms": "Poll USB every 5–200 ms while detached. Omit to keep the normal interval.",
+    "usb_live": "1 publishes USB volumes as separate Files locations. Build with LIVEFS=1. Default 0.",
+    "usbmsc_quiet": "1 delays commands after attach and reduces health-check traffic. Default 0.",
+    "wifi_leave_quiet": "1 suppresses link-down when a Wi-Fi leave finds no active link. Default 0.",
+    "wifi_ps_dark": "1 enables station power saving while the panel is blanked. Default 0.",
+}
+
 
 def describe(name, files, texts):
     """The one-line meaning of an argument, when a file that reads it has a documentation line for it: a comment that starts
     with `name=value` (or just the name) and then, after two spaces or a colon or a dash, says what it does. "" if not."""
+    if name in MUNCH_FEATURE_ARGS:
+        return MUNCH_FEATURE_ARGS[name]
     pattern = re.compile(r"^(?:boot-?args?[:\s]+)?(?:the )?" + re.escape(name) + r"(?:=[^\s:]*)?(?:\s{2,}|\s*:\s+|\s+--?\s+)(?:[-:]\s*)?"
                          r"([A-Za-z(].{9,})$", re.I)
     for f in sorted(files):
@@ -297,7 +341,13 @@ def markdown(found, config):
         "",
         "Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl kern.bootargs`).",
         "",
+        "## Munch feature options",
+        "",
+        "| Argument | Behavior |",
+        "|---|---|",
     ]
+    lines += ["| `%s` | %s |" % (name, desc) for name, desc in sorted(MUNCH_FEATURE_ARGS.items()) if name in found]
+    lines.append("")
     for group in [g for g, _ in GROUPS if g in groups]:
         rows = sorted(groups[group])
         lines += ["## %s (%d)" % (group, len(rows)), "", "| Argument | Layer | Read by | Configuration | Set by |", "|---|---|---|---|---|"]

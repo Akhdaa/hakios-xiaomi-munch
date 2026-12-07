@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Ported from xiongnemo/hakios-alioth 48bca5e overlays/userland/src/livefs_probe.entitlements. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- (src/livefs_probe.m) what userfsd checks its LiveFS clients for, and what diskarbitrationd holds to ask it -->
+	<key>com.apple.private.LiveFS.connection</key>
+	<true/>
+	<key>com.apple.private.userfsd.UVFSService</key>
+	<true/>
+	<key>com.apple.private.allow-external-storage</key>
+	<true/>
+	<key>platform-application</key>
+	<true/>
+</dict>
+</plist>

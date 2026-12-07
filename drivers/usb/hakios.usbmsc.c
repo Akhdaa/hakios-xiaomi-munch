@@ -77,8 +77,20 @@ typedef struct {
 	bool dead;              /* (12-03) it did not answer a reset: left alone until it is unplugged */
 	u8 asc;                /* the last REQUEST SENSE's additional code: 0x3a means no medium */
 	char product[48];
+	uint64_t born;          /* (usbmsc_quiet) when usb_msc_init took it */
+	uint32_t commands;      /* commands sent to it */
+	bool ever_disk;
 } msc_inst_t;
 #define MSC_INST(dev) ((msc_inst_t *)(dev)->data)
+
+/*
+ * (2026-12-06, PLAN W5; notes/usb-disk-drops-1206.md cause 2: about half the SSD's attaches died 0.03-1.5 s in, with no
+ * traffic beyond ours -- does our attach sequence feed its drop loop?) Boot-arg usbmsc_quiet=1: no command until 2 s after
+ * enumeration (the first ready check comes from the poll), no START STOP UNIT, an attached disk's ready check every 10 s
+ * instead of each second, the GPT's entries in one read (about 7 reads at attach instead of 134), and a device that goes
+ * before it became a disk is said ("went before it was used", with its age and its commands). 0 / absent: as before.
+ */
+static uint32_t msc_quiet;
 
 static uint32_t msc_on, msc_write, msc_looked;
 static uint32_t msc_tag;
@@ -148,6 +160,7 @@ execute(usbdev_t *dev, bool data_in, const u8 *cb, int cblen, u8 *buf, int bufle
 	if (MSC_INST(dev)->dead) {
 		return MSC_DETACHED;                    /* (no more traffic to a device that stopped answering) */
 	}
+	MSC_INST(dev)->commands++;
 	memset(cbw, 0, sizeof(cbw));
 	OSWriteLittleInt32(cbw, 0, 0x43425355);
 	OSWriteLittleInt32(cbw, 4, ++msc_tag);
@@ -280,8 +293,8 @@ check_ready(usbdev_t *dev, bool wait)
 	if (r != MSC_OK) {
 		return MSC_FAIL;                        /* (an empty card reader: looked at again by the poll) */
 	}
-	for (int i = 0; i < 30; i++) {
-		u8 cb[6] = { 0x1b, 0, 0, 0, 1, 0 };     /* START STOP UNIT: start */
+	for (int i = 0; i < (msc_quiet == 1 ? 0 : 30); i++) {
+		u8 cb[6] = { 0x1b, 0, 0, 0, 1, 0 };     /* START STOP UNIT: start (usbmsc_quiet=1: not sent) */
 
 		if ((r = execute(dev, false, cb, sizeof(cb), NULL, 0, 0)) != MSC_FAIL) {
 			break;
@@ -339,10 +352,18 @@ static struct {
 	unsigned unit;
 	bool published;                         /* msc_mtx protects published disk state */
 	void *bnode[MSC_PARTS], *cnode[MSC_PARTS];
+	void *media[MSC_PARTS];                 /* usb_live=1: its IOMedia in the IOKit registry (iokit/Kernel/hakios.media.cpp) */
+	void *lbnode[MSC_PARTS], *lcnode[MSC_PARTS];    /* usb_live=1: the same as disk9[sN] / rdisk9[sN] */
 	uint32_t generation;
 	bool writable;
+	bool live;                              /* usb_live=1 (read at each attach) */
 } disk;
 static int msc_bmajor = -1, msc_cmajor = -1;
+#define MSC_LIVE_DISK   9                       /* usb_live=1: /dev/disk9[sN], for iOS's external-drive chain */
+
+extern void *hakios_media_publish(const char *bsd_name, uint64_t bytes, uint32_t block, int whole, int writable,
+    int major, int minor);
+extern void hakios_media_remove(void *handle);
 
 static LCK_GRP_DECLARE(msc_grp, "hakios-usbmsc");
 static LCK_MTX_DECLARE(msc_mtx, &msc_grp);
@@ -548,6 +569,30 @@ read_partitions(u8 *b)
 		    usable_first < entries_lba + entries_blocks || usable_last < usable_first || usable_last >= disk.blocks) {
 			return;
 		}
+		/* (usbmsc_quiet=1: the entries in one read when they fit 16 KB -- 128 of 128 bytes do -- instead of a block each) */
+		if (msc_quiet == 1 && (uint64_t)count * size <= 16384 && 16384 % n == 0) {
+			u8 *e = kalloc_data(16384, Z_WAITOK | Z_ZERO);
+			uint32_t blocks = (uint32_t)(((uint64_t)count * size + n - 1) / n);
+
+			if (e != NULL && disk_rw_here(OP_READ, entries_lba, blocks, e) == 0) {
+				for (uint32_t i = 0; i < count && disk.parts < MSC_PARTS; i++) {
+					const u8 *p = e + (uint64_t)i * size;
+					bool unused = true;
+
+					for (int k = 0; k < 16; k++) {
+						unused = unused && p[k] == 0;
+					}
+					if (!unused && OSReadLittleInt64(p, 40) >= OSReadLittleInt64(p, 32)) {
+						add_part(OSReadLittleInt64(p, 32), OSReadLittleInt64(p, 40) - OSReadLittleInt64(p, 32) + 1);
+					}
+				}
+				kfree_data(e, 16384);
+				return;
+			}
+			if (e != NULL) {
+				kfree_data(e, 16384);
+			}
+		}
 		for (uint32_t i = 0; i < count && disk.parts < MSC_PARTS; i++) {
 			uint64_t at = (uint64_t)i * size, lba = entries_lba + at / n;
 			const u8 *entry = b + at % n;
@@ -623,10 +668,14 @@ disk_attach(usbdev_t *dev)
 	disk.writable = msc_write == 1;
 	disk.dev = dev;                 /* (the host thread: nobody else asks yet -- no nodes) */
 	m->disk = true;
+	m->ever_disk = true;
 	read_partitions(b);
 	lp_say("usbmsc: a disk%s%s: %llu MB (%llu blocks of %u bytes), %u partition(s), %s\n", m->product[0] ? ": " : "",
 	    m->product, (unsigned long long)(disk.blocks * disk.native >> 20), (unsigned long long)disk.blocks, disk.native,
 	    disk.parts - 1, disk.writable ? "READ AND WRITE (usbmsc_write=1)" : "read only");
+	int live = 0;
+	PE_parse_boot_argn("usb_live", &live, sizeof(live));
+	disk.live = live == 1;
 	for (unsigned p = 0; p < disk.parts; p++) {
 		char name[32];
 
@@ -648,19 +697,36 @@ disk_attach(usbdev_t *dev)
 			snprintf(name, sizeof(name), "usbdisk0s%u", p);
 		}
 		unsigned node_minor = disk.unit * MSC_PARTS + p;
+		uid_t owner = disk.live ? 501 : UID_ROOT;
 		int mode = disk.writable ? 0640 : 0440;
 
-		disk.bnode[p] = devfs_make_node(makedev(msc_bmajor, node_minor), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, mode,
+		disk.bnode[p] = devfs_make_node(makedev(msc_bmajor, node_minor), DEVFS_BLOCK, owner, GID_OPERATOR, mode,
 		    "%s", name);
-		disk.cnode[p] = devfs_make_node(makedev(msc_cmajor, node_minor), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, mode,
+		disk.cnode[p] = devfs_make_node(makedev(msc_cmajor, node_minor), DEVFS_CHAR, owner, GID_OPERATOR, mode,
 		    "r%s", name);
+		if (disk.live) {
+			char live_name[32];
+
+			if (p == 0) {
+				snprintf(live_name, sizeof(live_name), "disk%d", MSC_LIVE_DISK);
+			} else {
+				snprintf(live_name, sizeof(live_name), "disk%ds%u", MSC_LIVE_DISK, p);
+			}
+			disk.lbnode[p] = devfs_make_node(makedev(msc_bmajor, node_minor), DEVFS_BLOCK, owner, GID_OPERATOR, mode, "%s",
+			    live_name);
+			disk.lcnode[p] = devfs_make_node(makedev(msc_cmajor, node_minor), DEVFS_CHAR, owner, GID_OPERATOR, mode, "r%s",
+			    live_name);
+			disk.media[p] = hakios_media_publish(live_name, disk.part[p].count * disk.native, disk.native, p == 0,
+			    disk.writable, msc_bmajor, (int)node_minor);
+		}
 		if (disk.bnode[p] == NULL || disk.cnode[p] == NULL) {
 			break;
 		}
 	}
 	kfree_data(b, 4096);
 	for (unsigned p = 0; p < disk.parts; p++) {
-		if (disk.bnode[p] == NULL || disk.cnode[p] == NULL || m->dead) {
+		if (disk.bnode[p] == NULL || disk.cnode[p] == NULL || m->dead ||
+		    (disk.live && (disk.lbnode[p] == NULL || disk.lcnode[p] == NULL || disk.media[p] == NULL))) {
 			disk_detach(dev);
 			return;
 		}
@@ -682,13 +748,23 @@ disk_detach(usbdev_t *dev)
 	disk_disable();
 	disk.dev = NULL;
 	for (unsigned p = 0; p < MSC_PARTS; p++) {
+		if (disk.media[p] != NULL) {
+			hakios_media_remove(disk.media[p]);     /* (its watchers told first: the disk goes) */
+			disk.media[p] = NULL;
+		}
 		if (disk.bnode[p] != NULL) {
 			devfs_remove(disk.bnode[p]);
 		}
 		if (disk.cnode[p] != NULL) {
 			devfs_remove(disk.cnode[p]);
 		}
-		disk.bnode[p] = disk.cnode[p] = NULL;
+		if (disk.lbnode[p] != NULL) {
+			devfs_remove(disk.lbnode[p]);
+		}
+		if (disk.lcnode[p] != NULL) {
+			devfs_remove(disk.lcnode[p]);
+		}
+		disk.bnode[p] = disk.cnode[p] = disk.lbnode[p] = disk.lcnode[p] = NULL;
 	}
 	lck_mtx_lock(&msc_mtx);
 	if (disk.generation & 1) {
@@ -715,6 +791,13 @@ static void
 usb_msc_destroy(usbdev_t *dev)
 {
 	if (dev->data != NULL) {
+		if (msc_quiet == 1 && !MSC_INST(dev)->ever_disk) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - MSC_INST(dev)->born, &ns);
+			lp_say("usbmsc: device %d went before it was used (%llu ms after enumeration, %u commands)\n", dev->address,
+			    (unsigned long long)(ns / NSEC_PER_MSEC), MSC_INST(dev)->commands);
+		}
 		disk_detach(dev);
 		free(dev->data);
 	}
@@ -730,6 +813,8 @@ usb_msc_poll(usbdev_t *dev)
 	if (m == NULL) {
 		return;
 	}
+	/* (usbmsc_quiet=1: an attached disk every 10 s, one not yet attached every 2 s) */
+	nanoseconds_to_absolutetime(msc_quiet == 1 ? (m->disk ? 10 : 2) * MSC_POLL_NS : MSC_POLL_NS, &interval);
 	if (m->dead) {
 		disk_detach(dev);
 		return;
@@ -774,6 +859,10 @@ usb_msc_init(usbdev_t *dev)
 		msc_looked = 1;
 		PE_parse_boot_argn("usbmsc", &msc_on, sizeof(msc_on));
 		PE_parse_boot_argn("usbmsc_write", &msc_write, sizeof(msc_write));
+		if (PE_parse_boot_argn("usbmsc_quiet", &msc_quiet, sizeof(msc_quiet)) && msc_quiet == 1) {
+			lp_say("usbmsc: usbmsc_quiet=1: 2 s before the first command, no START STOP UNIT, a disk's check every 10 s, "
+			    "the GPT in one read\n");
+		}
 	}
 	if (msc_on != 1) {
 		lp_say("usbmsc: device %d is a mass-storage device; not used (usbmsc=1 uses it)\n", dev->address);
@@ -839,7 +928,8 @@ usb_msc_init(usbdev_t *dev)
 	lp_say("usbmsc: device %d (%s): SCSI over Bulk-Only, %u LUN(s), %s speed\n", dev->address, m->product, m->num_luns,
 	    dev->speed == SUPER_SPEED || dev->speed == SUPER_SPEED_PLUS ? "super" : dev->speed == HIGH_SPEED ? "high" : "full");
 	m->polled_at = mach_absolute_time();
-	if (disk.dev != NULL) {
+	m->born = m->polled_at;
+	if (msc_quiet == 1 || disk.dev != NULL) {
 		return;
 	}
 	if (check_ready(dev, true) == MSC_OK) {
@@ -886,7 +976,7 @@ part_info(dev_t dev, bool write, msc_part_t *part)
 	if (!part_ok(dev)) {
 		error = ENXIO;
 	} else if (write && !disk.writable) {
-		error = EROFS;
+		error = disk.live ? EACCES : EROFS;
 	} else {
 		*part = (msc_part_t){
 			.unit = disk.unit,

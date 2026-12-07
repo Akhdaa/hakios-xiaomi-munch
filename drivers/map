@@ -99,3 +99,4 @@ storage  bsd/dev/hakios.fs.c
 storage  bsd/dev/hakios.exfat.c
 storage  bsd/dev/hakios.exfat.h
 storage  bsd/dev/hakios.exfat_core.c
+usb      iokit/Kernel/hakios.media.cpp

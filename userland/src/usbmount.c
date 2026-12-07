@@ -10,6 +10,9 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <spawn.h>
+#include <stdbool.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -256,6 +259,101 @@ disk_generation(unsigned *generation)
 	       len == sizeof(*generation);
 }
 
+#define LIVE_PARENT     "/private/var/mobile/Library/LiveFiles"
+#define LIVE_ROOT       LIVE_PARENT "/hakios"
+
+/*
+ * (12-04) and each partition into the Files app as a Location of its own -- iOS's LiveFS chain, which on an iPhone
+ * diskarbitrationd drives: src/livefs_auto.m attach DISK TYPE at an attach (after our own mounts, so the stand-in
+ * livefileproviderd finds the one to link), detach DISK before they go. DISK is the kernel's second name of the
+ * partition, disk9 / disk9sN (hakios.usbmsc.c MSC_LIVE_DISK, usb_live=1). TYPE is the UserFS plug-in's name.
+ */
+extern char **environ;
+
+#define LIVE_AUTO       "/redwood/bin/livefs_auto"
+#define LIVE_DISK       9
+
+static char live_disk[MAX_PARTS][16], live_type[MAX_PARTS][8];
+
+static bool
+live_run(const char *verb, const char *disk, const char *type)
+{
+	char *argv[] = { (char *)LIVE_AUTO, (char *)verb, (char *)disk, (char *)type, NULL };
+	pid_t pid;
+	int status = 0, error;
+
+	if (type == NULL) {
+		argv[3] = NULL;
+	}
+	if ((error = posix_spawn(&pid, LIVE_AUTO, NULL, NULL, argv, environ)) != 0) {
+		say("%s %s %s: %s\n", LIVE_AUTO, verb, disk, strerror(error));
+		return false;
+	}
+	pid_t child;
+	do {
+		child = waitpid(pid, &status, 0);
+	} while (child < 0 && errno == EINTR);
+	if (child < 0) {
+		return false;
+	}
+	say("livefs_auto %s %s%s%s: %s (status %d)\n", verb, disk, type ? " " : "", type ? type : "",
+	    WIFEXITED(status) && WEXITSTATUS(status) == 0 ? "done" : "NOT done", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void
+live_attach_all(void)
+{
+	for (int p = 0; p < MAX_PARTS; p++) {
+		if (live_disk[p][0] != 0) {
+			live_run("attach", live_disk[p], live_type[p]);
+		}
+	}
+}
+
+static void
+live_detach_all(void)
+{
+	for (int p = 0; p < MAX_PARTS; p++) {
+		if (live_disk[p][0] != 0) {
+			live_run("detach", live_disk[p], NULL);
+			live_disk[p][0] = 0;
+		}
+	}
+}
+
+static int
+live_root(char *path, size_t capacity)
+{
+	int library = ram_directory("/private/var/mobile/Library");
+	int parent, root;
+
+	if (library < 0) {
+		return -1;
+	}
+	(void)mkdirat(library, "LiveFiles", 0755);
+	parent = openat(library, "LiveFiles", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	close(library);
+	if (parent < 0 || !ram_fd(parent)) {
+		if (parent >= 0) {
+			close(parent);
+		}
+		return -1;
+	}
+	(void)fchown(parent, MOBILE, MOBILE);
+	(void)mkdirat(parent, "hakios", 0755);
+	root = openat(parent, "hakios", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	close(parent);
+	if (root >= 0) {
+		if (!ram_fd(root) || fchown(root, MOBILE, MOBILE) != 0) {
+			close(root);
+			return -1;
+		}
+		strlcpy(path, LIVE_ROOT, capacity);
+	}
+	return root;
+}
+
 static void
 disk_path(char *path, size_t capacity, int partition)
 {
@@ -267,12 +365,12 @@ disk_path(char *path, size_t capacity, int partition)
 }
 
 static void
-mount_all(unsigned expected, int ntfs_write)
+mount_all(unsigned expected, int ntfs_write, bool live)
 {
 	char root[1024];
 	int found = 0;
 
-	storage_fd = storage_root(root, sizeof(root));
+	storage_fd = live ? live_root(root, sizeof(root)) : storage_root(root, sizeof(root));
 	if (storage_fd < 0) {
 		say("cannot open Files storage on RAM: %s\n", strerror(errno));
 		return;
@@ -306,6 +404,14 @@ mount_all(unsigned expected, int ntfs_write)
 		if (fs == NULL) {
 			say("%s cannot be read\n", raw);
 			continue;
+		}
+		if (live && fs[0] != 0) {
+			if (p == 0) {
+				snprintf(live_disk[p], sizeof(live_disk[p]), "disk%d", LIVE_DISK);
+			} else {
+				snprintf(live_disk[p], sizeof(live_disk[p]), "disk%ds%d", LIVE_DISK, p);
+			}
+			strlcpy(live_type[p], fs, sizeof(live_type[p]));
 		}
 		if (fs[0] == 0 || getvfsbyname(fs, &vfc) != 0) {
 			say("%s: %s unavailable\n", dev, fs[0] ? fs : "unknown file system");
@@ -422,12 +528,17 @@ mount_all(unsigned expected, int ntfs_write)
 	if (found == 0) {
 		say("a disk is there but no /dev/usbdisk0 yet\n");
 	}
+	if (live) {
+		live_attach_all();
+	}
 }
 
 static int
 unmount_all(void)
 {
 	int clean = 1;
+
+	live_detach_all();
 
 	for (int p = 0; p < MAX_PARTS; p++) {
 		if (mounted[p][0] == 0) {
@@ -463,7 +574,6 @@ main(void)
 	char args[4096] = "";
 	size_t len = sizeof(args) - 1;
 	unsigned seen = 0;
-
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0 ||
 	    !is_value(boot_value(args, "usbmsc"), '1')) {
 		return 0;
@@ -478,8 +588,12 @@ main(void)
 	}
 	close(var);
 	int ntfs_write = is_value(boot_value(args, "ntfs_write"), '1');
+	bool live = is_value(boot_value(args, "usb_live"), '1') && access(LIVE_AUTO, X_OK) == 0;
 
 	open_log();
+	if (live) {
+		live_run("reconcile", NULL, NULL);
+	}
 	say("watching kern.hakios.usbdisk for USB disks\n");
 	for (;;) {
 		unsigned now;
@@ -488,7 +602,7 @@ main(void)
 			seen = now;
 			if (now & 1) {
 				sleep(1);
-				mount_all(now, ntfs_write);
+				mount_all(now, ntfs_write, live);
 			}
 		}
 		sleep(1);
