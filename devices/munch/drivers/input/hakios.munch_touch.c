@@ -1,3 +1,4 @@
+/* Based on xiongnemo/hakios-alioth a26de6c devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.goodix.c. */
 /*
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.goodix.c), APSL 2.0.
  *
@@ -982,12 +983,16 @@ static struct {
 	uint32_t x, y;
 } contact[FOCALTECH_MAX_TOUCHES];
 
+static uint32_t touch_lift_us;
+static uint64_t believed_at;
+
 static void
 contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y)
 {
 	static unsigned shown;
 
-	if (event == FOCALTECH_EVENT_UP) {
+	if (event == FOCALTECH_EVENT_UP ||
+	    (touch_lift_us != 0 && event != FOCALTECH_EVENT_DOWN && event != FOCALTECH_EVENT_CONTACT)) {
 		contact[id].seen = true;
 		if (contact[id].down) {
 			contact[id].down = false;
@@ -1051,6 +1056,28 @@ contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y)
 }
 
 static void
+touch_lift_check(void)
+{
+	unsigned lifted = 0;
+
+	if (touch_lift_us == 0 || micros_now() - believed_at < touch_lift_us) {
+		return;
+	}
+	for (uint32_t id = 0; id < FOCALTECH_MAX_TOUCHES; id++) {
+		if (contact[id].down) {
+			contact[id].down = false;
+			count_up();
+			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
+			lifted++;
+		}
+	}
+	static unsigned said;
+	if (lifted != 0 && said++ < 8) {
+		printf("munch-touch: released %u contacts after %u ms without a valid report\n", lifted, touch_lift_us / 1000);
+	}
+}
+
+static void
 focaltech_report(const uint8_t *report)
 {
 	uint32_t count = report[1] & 0x0f;
@@ -1059,6 +1086,19 @@ focaltech_report(const uint8_t *report)
 	if (count == 0x0f && report[1] == 0xff && report[2] == 0xff && report[3] == 0xff) {
 		return;
 	}
+	for (uint32_t i = 0; touch_lift_us != 0 && count == 0 && i < FOCALTECH_MAX_TOUCHES; i++) {
+		const uint8_t *slot = report + 2 + 6 * i;
+		uint32_t event = slot[0] >> 6;
+
+		if (slot[2] >> 4 >= FOCALTECH_MAX_TOUCHES) {
+			break;
+		}
+		if (event == FOCALTECH_EVENT_DOWN || event == FOCALTECH_EVENT_CONTACT) {
+			seen.bad++;
+			return;
+		}
+	}
+	believed_at = micros_now();
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
 		contact[i].seen = false;
 	}
@@ -1228,6 +1268,11 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
+	uint32_t lift = 0, lift_ms = 250;
+	if (PE_parse_boot_argn("touch_lift", &lift, sizeof(lift)) && lift != 0) {
+		PE_parse_boot_argn("touch_lift_ms", &lift_ms, sizeof(lift_ms));
+		touch_lift_us = (lift_ms >= 50 && lift_ms <= 5000 ? lift_ms : 250) * 1000;
+	}
 	PE_parse_boot_argn("touch_edge", &edge, sizeof(edge));
 	PE_parse_boot_argn("touch_dark_stop", &dark_stop, sizeof(dark_stop));
 	PE_parse_boot_argn("touch_dark", &dark, sizeof(dark));
@@ -1296,6 +1341,7 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 			reads++;
 			reading += micros_now() - looked;
 		}
+		touch_lift_check();
 		before = looked;
 		if (looked - last_stat >= (uint64_t)stat_seconds * 1000000) {
 			last_stat = looked;
