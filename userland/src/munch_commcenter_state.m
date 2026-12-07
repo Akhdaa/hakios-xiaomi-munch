@@ -588,6 +588,12 @@ static void report_operator(id self, SEL name, id context, Result result)
 static void (*original_bundle_value)(id, SEL, id, id, id, Result);
 static void report_bundle_value(id self, SEL name, id context, id keys, id type, Result result)
 {
+    static unsigned keys_traced;
+    if (__atomic_fetch_add(&keys_traced, 1, __ATOMIC_RELAXED) < 40) {
+        char who[64];
+        NSString *joined = [keys isKindOfClass:NSArray.class] ? [keys componentsJoinedByString:@"/"] : @"?";
+        cc_log("Munch CC state: bundle key %.80s from %s\n", joined.UTF8String, current_peer(who));
+    }
     if (!result || ![keys isKindOfClass:NSArray.class] || ![keys isEqualToArray:@[@"CarrierName"]]) {
         original_bundle_value(self, name, context, keys, type, result);
         return;
@@ -611,6 +617,25 @@ static void report_bundle_value(id self, SEL name, id context, id keys, id type,
         if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8) {
             cc_log("Munch CC state: CarrierName slot %u stock %s, reported \"%.40s\"\n", slot,
                 empty ? "empty" : "set", [value isKindOfClass:NSString.class] ? [value UTF8String] : "-");
+        }
+        result(value, error);
+    });
+}
+
+/* Trace only: what stock CommCenter answers for the dual SIM capability. */
+static void (*original_dual_capability)(id, SEL, Result);
+static void report_dual_capability(id self, SEL name, Result result)
+{
+    if (!result) { original_dual_capability(self, name, result); return; }
+    char who[64];
+    current_peer(who);
+    NSString *caller = [NSString stringWithUTF8String:who];
+    original_dual_capability(self, name, ^(id value, NSError *error) {
+        static unsigned traced;
+        if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8) {
+            NSString *text = [value description] ?: @"nil";
+            cc_log("Munch CC state: dual SIM capability for %s: %.40s %.80s error %ld\n", caller.UTF8String,
+                value ? object_getClassName(value) : "-", text.UTF8String, (long)error.code);
         }
         result(value, error);
     });
@@ -838,6 +863,12 @@ void munch_commcenter_install_state_bridge(void)
     } else {
         cc_log("Munch CC state: carrier bundle method unavailable %s\n",
             bundle ? method_getTypeEncoding(bundle) : "(none)");
+    }
+    Method dual = class_getInstanceMethod(client, sel_registerName("getDualSimCapability:"));
+    if (dual && !strcmp(method_getTypeEncoding(dual), "v24@0:8@?16")) {
+        original_dual_capability = (void (*)(id, SEL, Result))method_setImplementation(dual, (IMP)report_dual_capability);
+    } else {
+        cc_log("Munch CC state: dual SIM capability method %s\n", dual ? method_getTypeEncoding(dual) : "(none)");
     }
     const char *signal_names[] = {"getSignalStrengthInfo:completion:", "getPublicSignalStrength:completion:"};
     ContextMethod *signal_originals[] = {&original_signal, &original_public_signal};
