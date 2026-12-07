@@ -1,4 +1,6 @@
 /*
+ * Based on xiongnemo/hakios-alioth 2b565af devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.wifi.c.
+ * Based on xiongnemo/hakios-alioth 2b565af devices/redmi-k40/overlays/xnu/files/bsd/dev/umi_wifi.c.
  * Munch PCIe Wi-Fi defaults from xiongnemo/hakios-alioth (6ea1b80, 8f4b0b0, b0b440c).
  * Wi-Fi setup follows xiongnemo/hakios-alioth 86b5b99.
  *
@@ -161,6 +163,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -222,6 +225,24 @@ static char told[64 * 1024];
 static uint32_t told_at;
 static bool told_wrapped;
 
+/* Eligible startup lines contain only fixed text and driver status values. */
+#define WIFI_START_MODE "lx: the firmware is asked for mode "
+#define WIFI_START_ERROR "lx: the driver's start fails: "
+#define WIFI_START_QMI_ERROR "lx: the driver does not get as far as its exchange with the firmware: "
+static struct {
+	char line[200];
+	uint64_t at_ns;
+} wifi_start_tell;
+
+static struct {
+	thread_call_t call;
+	char line[sizeof(wifi_start_tell.line)];
+	uint64_t line_at_ns, failed_at_ns;
+	int error;
+	unsigned count;
+	bool stopping;
+} wifi_down;   /* say_lock protects startup diagnostics and timer scheduling. */
+
 static void
 told_put(const char *s)
 {
@@ -252,6 +273,12 @@ say_line(const char *line, bool aloud, bool remember)
 		snprintf(when, sizeof(when), "[%5llu.%01llu] ", ns / NSEC_PER_SEC, ns % NSEC_PER_SEC / (NSEC_PER_SEC / 10));
 		told_put(when);
 		told_put(line);
+		if (strncmp(line, WIFI_START_MODE, sizeof(WIFI_START_MODE) - 1) == 0 ||
+		    strncmp(line, WIFI_START_ERROR, sizeof(WIFI_START_ERROR) - 1) == 0 ||
+		    strncmp(line, WIFI_START_QMI_ERROR, sizeof(WIFI_START_QMI_ERROR) - 1) == 0) {
+			strlcpy(wifi_start_tell.line, line, sizeof(wifi_start_tell.line));
+			wifi_start_tell.at_ns = ns;
+		}
 	}
 	if (quiet && !aloud) {
 		for (const char *c = line; *c != 0; c++) {
@@ -312,6 +339,65 @@ hakios_wifi_tell(const char *format, ...)
 	return 0;
 }
 #define tell hakios_wifi_tell
+
+static void
+wifi_down_schedule(void)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(60, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(wifi_down.call, deadline);
+}
+
+static void
+wifi_down_report(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	lck_mtx_lock(&say_lock);
+	if (wifi_down.stopping) {
+		lck_mtx_unlock(&say_lock);
+		return;
+	}
+	unsigned count = ++wifi_down.count;
+	lck_mtx_unlock(&say_lock);
+
+	char line[400];
+	snprintf(line, sizeof(line),
+	    "wifi: down reminder %u: driver returned %d at %llu s; last startup milestone at %llu s: %s\n",
+	    count, wifi_down.error, wifi_down.failed_at_ns / NSEC_PER_SEC, wifi_down.line_at_ns / NSEC_PER_SEC,
+	    wifi_down.line[0] ? wifi_down.line : "(none)");
+	say_line(line, true, false);
+
+	lck_mtx_lock(&say_lock);
+	if (!wifi_down.stopping && count < 120) {
+		wifi_down_schedule();
+	}
+	lck_mtx_unlock(&say_lock);
+}
+
+static void
+wifi_down_start(int error)
+{
+	thread_call_t call = thread_call_allocate(wifi_down_report, NULL);
+	if (call == NULL) {
+		return;
+	}
+	lck_mtx_lock(&say_lock);
+	if (wifi_down.stopping || wifi_down.call != NULL) {
+		lck_mtx_unlock(&say_lock);
+		thread_call_free(call);
+		return;
+	}
+	wifi_down.call = call;
+	wifi_down.error = error;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &wifi_down.failed_at_ns);
+	wifi_down.line_at_ns = wifi_start_tell.at_ns;
+	size_t n = strlcpy(wifi_down.line, wifi_start_tell.line, sizeof(wifi_down.line));
+	if (n > 0 && wifi_down.line[n - 1] == '\n') {
+		wifi_down.line[n - 1] = 0;
+	}
+	wifi_down_schedule();
+	lck_mtx_unlock(&say_lock);
+}
 
 /* The last of what was kept, into the log after all: the radio has not come up. */
 static void
@@ -4413,6 +4499,15 @@ hakios_wifi_stop(void)
 	}
 	hakios_apple80211_summary();
 	if (hakios_soc_is("sm8250")) {
+		lck_mtx_lock(&say_lock);
+		wifi_down.stopping = true;
+		thread_call_t down_call = wifi_down.call;
+		wifi_down.call = NULL;
+		lck_mtx_unlock(&say_lock);
+		if (down_call != NULL) {
+			thread_call_cancel_wait(down_call);
+			thread_call_free(down_call);
+		}
 		if (whole) {
 			if (!lx_stopped_in_time()) {
 				hakios_munch_wifi_quiesce();
@@ -4636,6 +4731,7 @@ munch_whole_thread(__unused void *parameter, __unused wait_result_t result)
 		    (now_us() - began) / 100000 % 10);
 		join_given(began);
 	} else {
+		wifi_down_start(error);
 		tell("wifi: THE RADIO DID NOT COME UP (%d), %llu s in. The last of what was said on the way:\n", error,
 		    (now_us() - began) / 1000000);
 		say_kept();

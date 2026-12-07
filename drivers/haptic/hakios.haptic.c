@@ -1,5 +1,6 @@
 /* Ported from xiongnemo/hakios-alioth dfcd597 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.haptic.c), APSL 2.0. */
 /* Ported from xiongnemo/hakios-alioth 88ec9e6 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.haptic.c), APSL 2.0. */
+/* Based on xiongnemo/hakios-alioth 2de2be2 devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.haptic.c (resonance trim). */
 /* AW86927 fault handling adapted from xiongnemo/hakios-alioth fdca1b4 and e420646. */
 /* AW86927 fault and reset values checked against xxruu/xiaomi_sm8250_kernel_e404_fork ddf23eb06d03. */
 /*
@@ -50,6 +51,7 @@
  *   haptic_tap_wave=N   Selects a short RAM waveform (1..10, default 1).
  *   haptic_tap_floor=P   Sets the minimum service gain to P percent of the stock cap (1..100, 0: five eighths).
  *   haptic_warm=1   Plays waveform 11 once at low gain before serving requests (default off).
+ *   haptic_trim=N     Override the Munch AW86927 resonance trim (0..0x3f).
  *   haptic_recover=1  Reinitialize the Munch AW86927 after an isolated boost short in service, with a lower gain cap
  *                    and battery diagnostics (default on for Munch haptic=5, off for other modes and boards).
  *   Tap and warm-up options from xiongnemo/hakios-alioth (88ec9e6, dfcd597).
@@ -1228,6 +1230,11 @@ hakios_haptic_init(void)
 		say("haptic: haptic_tap_wave=%u: taps play Android's waveform %u\n", wave, wave);
 	}
 	(void)PE_parse_boot_argn("haptic_warm", &haptic_warm, sizeof(haptic_warm));
+	uint32_t trim = 0;
+	if (board == &board_munch && PE_parse_boot_argn("haptic_trim", &trim, sizeof(trim)) && trim <= 0x3f) {
+		android_regs[AW_TRIM_LRA] = (uint8_t)((android_regs[AW_TRIM_LRA] & 0xc0) | trim);
+		say("haptic: AW86927 resonance trim set to %#x\n", trim);
+	}
 	service_gain_cap = android_regs[AW_PLAYCFG2];
 	if (board == &board_munch && level == 5) {
 		haptic_recover = 1;

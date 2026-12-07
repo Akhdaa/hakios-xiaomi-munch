@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 /*
+ * Based on xiongnemo/hakios-alioth 07e8e60
+ * devices/redmi-k40/overlays/xnu/files/iokit/Kernel/hakios.alioth_baseband.cpp (libTelephonyBasebandDynamic state).
  * Ported from printlndarling/hakios-thyme f5561db8bb58df6254cf0570761bdfd64f24319e.
  * munch_alt_modem=2: iOS's own CommCenter drives the Mi 10's X55 (devices/xiaomi-mi-10/COMMCENTER-umi.md).
  *
@@ -136,6 +138,8 @@ static bool bb_link_ok;
 // BBUpdater pushes SBL with sendImage on pbl, then opens sahara and waits 40 s for the loaded SBL's HELLO. Here the HELLO
 // also waits for the X55's QRTR services: a booted baseband is one whose QMI answers.
 static bool bb_boot_image_sent, bb_hello_wanted, bb_modem_ready;
+static bool bb_state_on;
+static bool bb_state_replay;     // bb_lock held; the modem thread publishes IOKit notifications.
 // The X55's transport died (munch_alt_bb_modem_lost) and has not come back (munch_alt_bb_modem_ready): ABM's QMUX
 // requests are dropped without a reply so its own ATCS timer fires and CommCenter resets the baseband
 // (v29t: 25 s to "Reset requested"; with a synthetic error answer it never does). Never derived from
@@ -1649,7 +1653,15 @@ IOReturn AppleBaseband::openNative(task_t t, void *s, UInt32 type, OSDictionary 
   {
     static uint32_t seen;
     if (!__atomic_exchange_n(&seen, 1, __ATOMIC_RELAXED)) BB_LOG("first user client on AppleBaseband\n");
-    return bb_open<AppleBasebandUserClient>(this, t, s, type, p, out);
+    IOReturn result = bb_open<AppleBasebandUserClient>(this, t, s, type, p, out);
+    if (bb_state_on && result == kIOReturnSuccess) {
+      IOLockLock(bb_lock);
+      const bool ready = bb_modem_ready;
+      if (ready) bb_state_replay = true;
+      IOLockUnlock(bb_lock);
+      if (ready) munch_alt_modem_wake();
+    }
+    return result;
   }
 IOReturn AppleBaseband::newUserClient(task_t t, void *s, UInt32 type, IOUserClient **out)
 {
@@ -1942,11 +1954,41 @@ class AppleBasebandPCIMAVPDPManager : public AppleBasebandPCIPDPManager {
 };
 OSDefineMetaClassAndStructors(AppleBasebandPCIMAVPDPManager, AppleBasebandPCIPDPManager)
 
+// The registered services live for this boot. Their state and notifications are updated by the modem thread.
+static AppleBasebandPCIControl *bb_ctl_service;
+static AppleBaseband *bb_nub_service;
+
+static void bb_set_bootstage(uint32_t stage)
+{
+  struct {
+    uint32_t error_type;
+    uint32_t reserved;
+    uint64_t arg1;
+    uint64_t arg2;
+  } event = {};
+  event.arg1 = stage;
+  bb_ctl_service->setProperty("bootstage", stage, 32);
+  (void)bb_ctl_service->messageClients(0xE3FF8100u, &event, sizeof event);
+}
+
+static void bb_announce_ready(void)
+{
+  bb_set_bootstage(2);  // AMSS; libTelephonyBasebandDynamic treats PBL and SBL as down.
+  uint32_t state = 3;
+  bb_nub_service->setProperty("BasebandState", state, 64);
+  (void)bb_nub_service->messageClients(0xE3FF8001u, &state, sizeof state);
+  state = 4;
+  bb_nub_service->setProperty("BasebandState", state, 64);
+  (void)bb_nub_service->messageClients(0xE3FF8004u, &state, sizeof state);
+  BB_LOG("bootstage AMSS; BasebandState Booted then IsReady\n");
+}
+
 // ------------------------------------------------------------------ publication and the modem thread's entry points
 // `node`: a device-tree node whose name and properties the service takes, as a DT-backed nub would. libTelephonyBaseband
 // finds the board by IOServiceNameMatching("baseband") and reads its "config" (_TelephonyBasebandControllerLoadConfigOnce).
 template <class Service>
-static Service *bb_publish(IOService *provider, uint32_t channel = ~0u, const char *node = nullptr)
+static Service *bb_publish(IOService *provider, uint32_t channel = ~0u, const char *node = nullptr,
+                           const char *state_key = nullptr, uint32_t state_bits = 0)
 {
   Service *service = OSTypeAlloc(Service);
   bool ok = service && service->init();
@@ -1966,6 +2008,7 @@ static Service *bb_publish(IOService *provider, uint32_t channel = ~0u, const ch
     AppleBasebandPCIInterface *interface = OSDynamicCast(AppleBasebandPCIInterface, service);
     ok = interface && interface->setup(channel);
   }
+  if (ok && state_key) ok = service->setProperty(state_key, uint64_t{0}, state_bits);
   ok = ok && service->attach(provider);
   if (ok && !service->start(provider)) {
     service->detach(provider);
@@ -2015,8 +2058,15 @@ extern "C" void munch_alt_bb_publish(void)
   imsrtp_dev_init();
   IOService *provider = IOService::getResourceService();
   int made = 0;
-  made += provider && bb_publish<AppleBaseband>(provider, ~0u, "/baseband");
-  made += provider && bb_publish<AppleBasebandPCIControl>(provider);
+  int bb_state = 0;
+  bb_state_on = PE_parse_boot_argn("bb_state", &bb_state, sizeof bb_state) && bb_state == 1;
+  if (provider) {
+    bb_nub_service = bb_publish<AppleBaseband>(provider, ~0u, "/baseband",
+                                               bb_state_on ? "BasebandState" : nullptr, 64);
+    bb_ctl_service = bb_publish<AppleBasebandPCIControl>(provider, ~0u, nullptr,
+                                                         bb_state_on ? "bootstage" : nullptr, 32);
+    made += (bb_nub_service != nullptr) + (bb_ctl_service != nullptr);
+  }
   for (uint32_t c = 0; c < CBH_PUBLISHED; c++) made += provider && bb_publish<AppleBasebandPCIInterface>(provider, c);
   made += provider && bb_publish<AppleBasebandPCIMAVPDPManager>(provider);
   made += provider && bb_publish<AppleIPAppender>(provider);
@@ -2038,6 +2088,7 @@ extern "C" void munch_alt_bb_modem_ready(void)
   bb_hello_wanted = false;
   if (hello) bb_sahara_restart();
   IOLockUnlock(bb_lock);
+  if (bb_state_on) bb_announce_ready();
   BB_LOG("X55 QMI is up (%u services known)%s\n", servers, hello ? ": the held sahara hello is sent" : "");
 }
 
@@ -2054,6 +2105,7 @@ extern "C" void munch_alt_bb_modem_lost(void)
   if (!bb_published) return;
   IOLockLock(bb_lock);
   bb_modem_ready = false;
+  bb_state_replay = false;
   bb_transport_lost = true;    // from here on ABM's QMUX requests are dropped, not answered
   bb_link_ok = false;
   bb_act_known = 0;
@@ -2089,6 +2141,11 @@ extern "C" void munch_alt_bb_modem_lost(void)
   cellinfo_finish(3); cellinfo.pending = false; cellinfo.port = 0; cellinfo.sampled = false; cellinfo.release = false;
   voice.node = voice.port = 0; voice.pending = 0;
   IOLockUnlock(bb_lock);
+  if (bb_state_on) {
+    bb_nub_service->setProperty("BasebandState", uint64_t{0}, 64);
+    bb_set_bootstage(0);
+    BB_LOG("bootstage PBL; BasebandState Not Booted\n");
+  }
   BB_LOG("X55 transport lost: %u QMI services and %u clients dropped, %u requests answered here, %u queued frames dropped\n",
          servers, freed, answered, queued);
   // The modem thread may end right after this (munch_alt_mdm_restart=0): take pdp_ip0..3's IFF_RUNNING down now
@@ -2342,6 +2399,8 @@ extern "C" unsigned munch_alt_bb_poll(munch_alt_bb_send_t send, munch_alt_bb_rel
   // before bb_lock because the ifnet walk takes ifnet locks and may sleep (Z_WAITOK).
   if (ims_dad_ifaddr_wanted()) ims_dad_ifaddr_refresh(false);
   IOLockLock(bb_lock);
+  const bool replay_state = bb_state_replay && bb_modem_ready;
+  bb_state_replay = false;
   ims_apply_switch();
   /* D3 (v30 diag): IMSA stops answering 6-20 s into a VoLTE attempt, 60-95 s before the whole PCIe
    * function leaves the bus (v29t/u/v). munch_alt_ims.inc times a request out inside ims_poll; sampling the
@@ -2396,6 +2455,7 @@ extern "C" unsigned munch_alt_bb_poll(munch_alt_bb_send_t send, munch_alt_bb_rel
     }
   }
   IOLockUnlock(bb_lock);
+  if (replay_state) bb_announce_ready();
   for (uint32_t i = 0; i < n; i++) {
     send(batch[i].local_port, batch[i].node, batch[i].port, batch[i].data, batch[i].len);
     IOFreeData(batch[i].data, batch[i].len);
