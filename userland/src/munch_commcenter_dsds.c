@@ -55,10 +55,14 @@ dsds_enabled(void)
 	return cached;
 }
 
+__attribute__((visibility("hidden"))) void munch_commcenter_console(const char *message);
+
+/* CommCenter's stderr goes nowhere: lines go to the console, or to the
+ * kernel log through munch_commcenter_boot.c's trace. */
 static void
 say_raw(const char *msg)
 {
-	(void)write(STDERR_FILENO, msg, strlen(msg));
+	munch_commcenter_console(msg);
 }
 
 static void

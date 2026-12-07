@@ -6815,7 +6815,10 @@ static struct x55_sim_nas {
 	uint8_t lte_domain, nr_domain;
 	uint8_t roaming, lte_roaming, nr_roaming;
 	bool lte_full, nr_full, auto_registration;
-	char serving_plmn[7], lte_plmn[7], nr_plmn[7], named_plmn[7];
+	/* GSM/WCDMA from NAS 0x4d: the secondary line's only subscription-scoped source */
+	bool gw_full;
+	uint8_t gw_radio, gw_roaming;
+	char serving_plmn[7], lte_plmn[7], nr_plmn[7], named_plmn[7], gw_plmn[7];
 	char serving_name[64], plmn_name[64];
 } x55_sim_nas[X55_SIM_LINES];
 
@@ -6936,12 +6939,12 @@ x55_sim_publish(bool active)
 		    strcmp(line->operator_name, previous->operator_name) != 0)) {
 			const char *mnc = serving_code[0] ? serving_code + 3 : "";
 			x55_say("munch-x55: NAS line %u slot %u registration %u CS %u PS %u RAT %u bars %u (%s) "
-			    "PLMN %.3s%s%.3s operator %s source %s roam %u; "
+			    "PLMN %.3s%s%.3s operator \"%.40s\" source %s roam %u; "
 			    "LTE mask %#x RSRP %d RSRQ %d SINR (0.1 dB) %d; NR mask %#x RSRP %d RSRQ %d SINR (0.1 dB) %d\n",
 			    i + 1, line->slot, line->registration, line->cs_attach, line->ps_attach, line->radio, line->bars,
 			    coarse ? "coarse NAS 0x20 RSSI" : line->bars ? "RSRP" : "unavailable",
 			    serving_code[0] ? serving_code : "---", *mnc ? "-" : "", mnc,
-			    line->operator_name[0] ? "present" : "unavailable", name_source, status.roaming[i],
+			    line->operator_name[0] ? line->operator_name : "unavailable", name_source, status.roaming[i],
 			    line->lte.valid, line->lte.rsrp, line->lte.rsrq, line->lte.sinr_tenth,
 			    line->nr.valid, line->nr.rsrp, line->nr.rsrq, line->nr.sinr_tenth);
 			if (show_sample && mapped) {
@@ -7015,6 +7018,57 @@ x55_uim_reply(const uint8_t *body, size_t length)
 	return true;
 }
 
+/* Diagnostics for the two lines: the home network of each SIM (NAS 0x25) and the
+ * serving-system TLVs (0x24), every 60 s a line. MCC and MNC name a carrier only. */
+static uint64_t x55_sim_dump_at[X55_SIM_LINES][3];
+
+static void
+x55_sim_nas_dump(struct x55_sim_nas *nas, uint16_t message, const uint8_t *body, size_t length)
+{
+	unsigned line = (unsigned)(nas - x55_sim_nas);
+	bool home = message == SDX55_NAS_GET_HOME_NETWORK;
+	unsigned kind = home ? 1 : message == SDX55_NAS_GET_SYSTEM_INFO ? 2 : 0;
+	uint64_t now = x55_op_nanoseconds(NULL);
+	if (line >= X55_SIM_LINES || now < x55_sim_dump_at[line][kind]) return;
+	x55_sim_dump_at[line][kind] = now + (home ? 600 : 60) * NSEC_PER_SEC;
+
+	char text[200] = "";
+	size_t used = 0;
+	for (size_t at = 0; length - at >= 3 && used < sizeof(text) - 1;) {
+		unsigned tag = body[at], n = sdx55_cell_le16(body + at + 1);
+		const uint8_t *p = body + at + 3;
+		if (n > length - at - 3) break;
+		int count;
+		if (kind == 2 && (tag == 0x17 || tag == 0x18 || tag == 0x19 || tag == 0x4b) && n >= 26 && p[19] == 1) {
+			count = snprintf(text + used, sizeof(text) - used, " %02x:dom%u,roam%u,%.3s-%.*s", tag,
+			    p[0] == 1 ? p[1] : 9, p[4] == 1 ? p[5] : 9, (const char *)p + 20,
+			    p[25] >= '0' && p[25] <= '9' ? 3 : 2, (const char *)p + 23);
+		} else if ((home && tag == 0x01 && n >= 5) || (kind == 0 && tag == 0x12 && n >= 5)) {
+			count = snprintf(text + used, sizeof(text) - used, " %02x:%03u-%02u", tag,
+			    sdx55_cell_le16(p), sdx55_cell_le16(p + 2));
+		} else if (kind == 0 && tag == 0x01 && n >= 4) {
+			count = snprintf(text + used, sizeof(text) - used, " 01:reg%u,cs%u,ps%u,net%u,rats",
+			    p[0], p[1], p[2], p[3]);
+			for (unsigned i = 5; i < n && count > 0; i++) {
+				int more = snprintf(text + used + count, sizeof(text) - used - count, "%s%u",
+				    i == 5 ? "" : "/", p[i]);
+				if (more < 0) break;
+				count += more;
+			}
+		} else if (n <= 2) {
+			count = snprintf(text + used, sizeof(text) - used, " %02x:%u", tag, n == 0 ? 0u :
+			    n == 1 ? p[0] : sdx55_cell_le16(p));
+		} else {
+			count = snprintf(text + used, sizeof(text) - used, " %02x/%u", tag, n);
+		}
+		if (count < 0 || (size_t)count >= sizeof(text) - used) break;
+		used += count;
+		at += n + 3;
+	}
+	x55_say("munch-x55: NAS line %u %s:%s\n", line + 1,
+	    home ? "home network" : kind == 2 ? "system info TLVs" : "serving TLVs", text);
+}
+
 static bool
 x55_sim_nas_reply(struct x55_sim_nas *nas, uint16_t message, const uint8_t *body, size_t length)
 {
@@ -7023,6 +7077,11 @@ x55_sim_nas_reply(struct x55_sim_nas *nas, uint16_t message, const uint8_t *body
 	}
 	if (message == SDX55_NAS_GET_SIGNAL_STRENGTH) {
 		return x55_sim_decode_strength(body, length, &nas->state.lte, &nas->rssi) == 0;
+	}
+	if (message == SDX55_NAS_GET_HOME_NETWORK || message == SDX55_NAS_GET_SERVING_SYSTEM ||
+	    message == SDX55_NAS_GET_SYSTEM_INFO) {
+		x55_sim_nas_dump(nas, message, body, length);
+		if (message == SDX55_NAS_GET_HOME_NETWORK) return true;
 	}
 	if (message == SDX55_NAS_GET_PLMN_NAME) {
 		for (size_t at = 0; at < length;) {
@@ -7036,8 +7095,17 @@ x55_sim_nas_reply(struct x55_sim_nas *nas, uint16_t message, const uint8_t *body
 		return false;
 	}
 
+	unsigned line_index = (unsigned)(nas - x55_sim_nas);
+	/* run122b: NAS 0x24 answered the secondary subscription's client with the
+	 * primary's serving system, cell for cell. The secondary line takes its
+	 * registration from 0x4d's per-RAT service status instead. */
+	if (message == SDX55_NAS_GET_SERVING_SYSTEM && line_index > 0) return true;
+
 	struct x55_sim_nas next = *nas;
 	bool serving = message == SDX55_NAS_GET_SERVING_SYSTEM;
+	char gsm_plmn[7] = "", wcdma_plmn[7] = "";
+	bool gsm_full = false, wcdma_full = false;
+	uint8_t gsm_roaming = X55_SIM_ROAM_UNKNOWN, wcdma_roaming = X55_SIM_ROAM_UNKNOWN;
 	bool status_seen = false;
 	unsigned mcc = 0, mnc = 0, pcs_mcc = 0, pcs_mnc = 0, pcs_digits = 0;
 	if (serving) {
@@ -7076,6 +7144,19 @@ x55_sim_nas_reply(struct x55_sim_nas *nas, uint16_t message, const uint8_t *body
 				pcs_mnc = sdx55_cell_le16(p + 2);
 				pcs_digits = 2 + p[4];
 			}
+		} else if ((tag == 0x12 || tag == 0x13) && n == 3) {
+			if (tag == 0x12) gsm_full = p[0] == 2;
+			else wcdma_full = p[0] == 2;
+		} else if ((tag == 0x17 || tag == 0x18) && n >= 26) {
+			uint8_t roaming = p[4] == 1 && p[5] <= 1 ?
+			    (p[5] ? X55_SIM_ROAM_AWAY : X55_SIM_ROAM_HOME) : X55_SIM_ROAM_UNKNOWN;
+			if (tag == 0x17) {
+				gsm_roaming = roaming;
+				sdx55_cell_system_plmn(gsm_plmn, p);
+			} else {
+				wcdma_roaming = roaming;
+				sdx55_cell_system_plmn(wcdma_plmn, p);
+			}
 		} else if ((tag == 0x14 || tag == 0x4a) && n == 3) {
 			if (tag == 0x14) next.lte_full = p[0] == 2;
 			else next.nr_full = p[0] == 2;
@@ -7093,6 +7174,25 @@ x55_sim_nas_reply(struct x55_sim_nas *nas, uint16_t message, const uint8_t *body
 				sdx55_cell_system_plmn(next.nr_plmn, p);
 			}
 		}
+	}
+	if (!serving) {
+		next.gw_full = (wcdma_full && wcdma_plmn[0]) || (gsm_full && gsm_plmn[0]);
+		next.gw_radio = wcdma_full && wcdma_plmn[0] ? 5 : next.gw_full ? 4 : 0;
+		next.gw_roaming = next.gw_radio == 5 ? wcdma_roaming : gsm_roaming;
+		strlcpy(next.gw_plmn, next.gw_radio == 5 ? wcdma_plmn : next.gw_radio == 4 ? gsm_plmn : "",
+		    sizeof(next.gw_plmn));
+	}
+	if (!serving && line_index > 0) {
+		bool nr = next.nr_full && next.nr_plmn[0], lte = next.lte_full && next.lte_plmn[0];
+		bool full = nr || lte || next.gw_full;
+		next.state.registration = full ? 1 : 2;
+		next.state.cs_attach = next.state.ps_attach = full ? 1 : 2;
+		next.radios = nr ? 1u << 12 : lte ? 1u << 8 : next.gw_full ? 1u << next.gw_radio : 0;
+		strlcpy(next.serving_plmn, nr ? next.nr_plmn : lte ? next.lte_plmn : next.gw_plmn,
+		    sizeof(next.serving_plmn));
+		next.roaming = nr ? next.nr_roaming : lte ? next.lte_roaming :
+		    next.gw_full ? next.gw_roaming : X55_SIM_ROAM_UNKNOWN;
+		next.serving_name[0] = 0;
 	}
 	if (serving && !status_seen) return false;
 	if (mcc != 0) {
@@ -7120,8 +7220,14 @@ x55_sim_after(struct x55_sim_endpoint *q, struct x55_sim_nas *nas, uint16_t mess
 		break;
 	case SDX55_NAS_BIND_SUBSCRIPTION:
 		nas->state.nas_bound = ok;
-		nas->query = SDX55_NAS_GET_SERVING_SYSTEM;
+		/* Once per bind: the SIM's home network, to tell the two lines apart. */
+		nas->query = SDX55_NAS_GET_HOME_NETWORK;
 		if (!ok) q->next = now + 5 * NSEC_PER_SEC;
+		break;
+	case SDX55_NAS_GET_HOME_NETWORK:
+		if (!ok) x55_say("munch-x55: NAS line %u home network query refused\n",
+		    (unsigned)(nas - x55_sim_nas) + 1);
+		nas->query = SDX55_NAS_GET_SERVING_SYSTEM;
 		break;
 	case SDX55_NAS_GET_SERVING_SYSTEM:
 		if (!ok) {
@@ -7456,6 +7562,10 @@ x55_sim_tick(uint64_t now)
 			unsigned mnc = (plmn[3] - '0') * 10 + (plmn[4] - '0');
 			if (plmn[5]) mnc = mnc * 10 + (plmn[5] - '0');
 			argument = mcc | (mnc << 10) | ((plmn[5] != 0) << 20);
+			/* run123: line 2 on 510-10 was named after SIM 1's operator. The
+			 * EONS lookup reads SIM 1's PNN/OPL whatever the subscription, so the
+			 * secondary line takes the modem's static PLMN table. */
+			if (i > 0) argument |= 1u << 21;
 			strlcpy(nas->named_plmn, plmn, sizeof(nas->named_plmn));
 			nas->plmn_name[0] = 0;
 		}

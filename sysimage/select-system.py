@@ -42,9 +42,11 @@ WHOLE = ('usr/libexec/', 'usr/sbin/', 'usr/bin/', 'usr/lib/', 'usr/share/', 'sbi
 # application and its daemon are made of: both stop with a fatal error when the directory is not there.
 # Of Health only the pictures and films of the activity awards are left out, see SKIP_PREFIX and HEALTH)
 # xiongnemo/hakios-alioth (bea7a2a) keeps ProductDocuments for Settings' Legal & Regulatory pane.
+# Carrier Bundles (26 MB) stay: without them CommCenter matches no SIM to a carrier and Settings'
+# About shows the carrier as not available.
 SKIP_SYSTEM_LIBRARY = ('LinguisticData', 'PreinstalledAssetsV2', 'NanoTimeKit', 'Audio',
                        'Assistant', 'AccessibilityBundles',
-                       'VideoProcessors', 'ScreenReader', 'Photos', 'Carrier Bundles', 'NanoPreferenceBundles',
+                       'VideoProcessors', 'ScreenReader', 'Photos', 'NanoPreferenceBundles',
                        'ImagingNetworks', 'AppPlaceholders', 'UserNotifications',
                        'Caches')
 FRAMEWORKS = ('System/Library/Frameworks/', 'System/Library/PrivateFrameworks/')

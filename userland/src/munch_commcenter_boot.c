@@ -55,10 +55,37 @@ static io_service_t copy_sdx55_service(void)
     return MACH_PORT_NULL;
 }
 
+/* CommCenter's sandbox has no /dev/console: lines then go to the kernel log
+ * through the AppleBaseband trace selector (0x484b, HakiOS only). */
+static void kernel_trace(const char *message)
+{
+    static io_connect_t trace = MACH_PORT_NULL;
+    static int unavailable;
+    if (unavailable) return;
+    if (trace == MACH_PORT_NULL) {
+        io_service_t service = copy_sdx55_service();
+        if (!service || IOServiceOpen(service, mach_task_self(), 0, &trace) != KERN_SUCCESS) {
+            trace = MACH_PORT_NULL;
+            unavailable = 1;
+        }
+        if (service) IOObjectRelease(service);
+        if (unavailable) return;
+    }
+    char line[200];
+    size_t n = strnlen(message, sizeof(line) - 1);
+    memcpy(line, message, n);
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
+    line[n] = '\0';
+    (void)IOConnectCallStructMethod(trace, 0x484b, line, n + 1, NULL, NULL);
+}
+
 __attribute__((visibility("hidden"))) void munch_commcenter_console(const char *message)
 {
     int fd = open("/dev/console", O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return;
+    if (fd < 0) {
+        kernel_trace(message);
+        return;
+    }
     (void)write(fd, message, strlen(message));
     close(fd);
 }

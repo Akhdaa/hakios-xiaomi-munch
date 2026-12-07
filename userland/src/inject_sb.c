@@ -63,6 +63,7 @@
 
 #include "gnss_bootargs.h"
 #include "munch_sim_status.h"
+#include "munch_commcenter_slots.h"
 
 /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
 static int say_fd = 2;
@@ -434,6 +435,31 @@ struct block_layout {
 };
 #define BLOCK_CALL(block, type, ...) ((type)((struct block_layout *)(block))->invoke)((block), __VA_ARGS__)
 
+/*
+ * With two ready SIMs the aggregator asks for each line's item: the lower item number of a
+ * kind is the primary line (logical slot 1), the higher the secondary (slot 2). run123 showed
+ * service items 6 and 7 both named after the selected SIM. One ready SIM keeps the selected line.
+ */
+static const struct x55_sim_line *
+munch_sb_line(const struct x55_sim_status *status, long item, long pair[2])
+{
+	struct munch_cc_slots slots = munch_cc_slots(status, true);
+
+	if (!slots.physical[0] || !slots.physical[1]) return munch_sim_selected(status);
+	if (pair[0] < 0 || item < pair[0]) {
+		if (pair[0] >= 0 && pair[0] != item) pair[1] = pair[0];
+		pair[0] = item;
+	} else if (item != pair[0] && (pair[1] < 0 || item < pair[1])) {
+		pair[1] = item;
+	}
+	unsigned logical = item == pair[1] ? 2 : 1;
+	int index = munch_cc_nas_index(status, slots.physical[logical - 1]);
+	const struct x55_sim_line *line = index < 0 ? NULL : &status->line[index];
+	return line != NULL && line->registered ? line : NULL;
+}
+
+static long munch_sb_signal_items[2] = {-1, -1}, munch_sb_service_items[2] = {-1, -1};
+
 static void
 update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter)
 {
@@ -447,13 +473,15 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	}
 	if (munch_sim_ui) {
 		struct x55_sim_status status;
-		const struct x55_sim_line *line = read_munch_sim_status(&status) ? munch_sim_selected(&status) : NULL;
+		const struct x55_sim_line *line = read_munch_sim_status(&status) ?
+		    munch_sb_line(&status, item, munch_sb_signal_items) : NULL;
 
 		if (line != NULL && setter != NULL && data != NULL) {
 			BLOCK_CALL(setter, void (*)(void *, int), (int)line->bars);
 			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
-			if (line->bars != cellular_last_bars) {
-				say("hakios: SIM profile: %u measured signal bars shown\n", line->bars);
+			static unsigned bars_said;
+			if (line->bars != cellular_last_bars && bars_said++ < 24) {
+				say("hakios: SIM profile: %u measured signal bars shown (item %ld)\n", line->bars, item);
 			}
 		}
 		cellular_last_bars = line != NULL ? line->bars : -1;
@@ -521,7 +549,7 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
     void *g4, void *s4)
 {
 	static int said;
-	static char shown[64];
+	static char shown[2][64];
 	char name[64] = "";
 	size_t size = sizeof(name) - 1;
 	int registered = sysctl_int("kern.hakios.cellular_registered");
@@ -531,7 +559,8 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 	}
 	if (munch_sim_ui) {
 		struct x55_sim_status status;
-		const struct x55_sim_line *line = read_munch_sim_status(&status) ? munch_sim_selected(&status) : NULL;
+		const struct x55_sim_line *line = read_munch_sim_status(&status) ?
+		    munch_sb_line(&status, item, munch_sb_service_items) : NULL;
 
 		registered = line != NULL;
 		if (line != NULL) strlcpy(name, line->operator_name, sizeof(name));
@@ -547,9 +576,10 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 		if (string != NULL) {
 			BLOCK_CALL(s1, void (*)(void *, CFStringRef), string);
 			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
-			if (strcmp(shown, name) != 0) {
-				snprintf(shown, sizeof(shown), "%s", name);
-				say("hakios: cellular: operator present, shown (item %ld)\n", item);
+			char *last = shown[item & 1];
+			if (strcmp(last, name) != 0) {
+				snprintf(last, sizeof(shown[0]), "%s", name);
+				say("hakios: cellular: operator \"%.40s\" shown (item %ld)\n", name, item);
 			}
 			CFRelease(string);
 		}
@@ -679,17 +709,23 @@ cellular_hook(void)
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
 	dispatch_source_set_event_handler(timer, ^{
 		static int last_registered = -2, last_bars = -2;
-		static char last_operator[64];
+		static char last_operator[2 * 64 + 2];
 		int registered, bars;
 		char name[sizeof(last_operator)] = "";
 
 		if (munch_sim_ui) {
+			/* Both lines: a change on the secondary SIM refreshes the status bar too. */
 			struct x55_sim_status status;
-			const struct x55_sim_line *line = read_munch_sim_status(&status) ? munch_sim_selected(&status) : NULL;
-
-			registered = line != NULL;
-			bars = line != NULL ? line->bars : 0;
-			if (line != NULL) strlcpy(name, line->operator_name, sizeof(name));
+			bool have = read_munch_sim_status(&status);
+			registered = bars = 0;
+			for (unsigned i = 0; have && i < X55_SIM_LINES; i++) {
+				const struct x55_sim_line *line = &status.line[i];
+				if (!line->registered) continue;
+				registered |= 1 << i;
+				bars |= (int)line->bars << (4 * i);
+				strlcat(name, line->operator_name, sizeof(name));
+				strlcat(name, "|", sizeof(name));
+			}
 		} else {
 			registered = sysctl_int("kern.hakios.cellular_registered");
 			bars = sysctl_int("kern.hakios.cellular_bars");

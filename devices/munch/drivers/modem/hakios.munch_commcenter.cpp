@@ -43,6 +43,9 @@ enum : uint32_t {
 	kBasebandSetManagerState = 22,
 	kBasebandGetManagerState = 23,
 	kBasebandClearFrequencyList = 32,
+	/* HakiOS only: a trace line from the munch CommCenter library, whose
+	 * sandbox has no /dev/console. Not an Apple selector. */
+	kBasebandHakiosTrace = 0x484b,
 	/* pdp_ip0 maps to the SDX55 Internet bearer on en1. */
 	kInternetPDP = 0,
 };
@@ -306,6 +309,34 @@ AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			hakios_tl("Munch CommCenter: AppleBaseband status selector=%u value=%llu\n",
 			    selector, args->scalarOutput[0]);
 		}
+		return kIOReturnSuccess;
+	}
+	if (selector == kBasebandHakiosTrace) {
+		/* Printable text only; runs of six or more digits are masked so an
+		 * identity can never reach the log. */
+		if (!args || args->asyncWakePort != MACH_PORT_NULL || args->scalarInputCount ||
+		    args->scalarOutputCount || args->structureOutputSize || args->structureOutputDescriptor ||
+		    !args->structureInput || args->structureInputDescriptor ||
+		    args->structureInputSize == 0 || args->structureInputSize > 200) {
+			return kIOReturnBadArgument;
+		}
+		static unsigned traceLines;
+		if (__atomic_fetch_add(&traceLines, 1, __ATOMIC_RELAXED) >= 400) return kIOReturnSuccess;
+		const char *in = static_cast<const char *>(args->structureInput);
+		char line[204];
+		size_t n = 0;
+		for (size_t i = 0; i < args->structureInputSize && in[i]; i++) {
+			char c = in[i];
+			line[n++] = (c >= 0x20 && c < 0x7f) ? c : ' ';
+		}
+		line[n] = '\0';
+		for (size_t i = 0; i < n;) {
+			size_t j = i;
+			while (j < n && line[j] >= '0' && line[j] <= '9') j++;
+			if (j - i >= 6) memset(line + i, '#', j - i);
+			i = j > i ? j : i + 1;
+		}
+		hakios_tl("Munch CC lib: %s\n", line);
 		return kIOReturnSuccess;
 	}
 	if (selector != kBasebandIdentifyClient) {

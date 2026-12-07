@@ -42,6 +42,7 @@
 #define SDX55_NAS_GET_SIGNAL_STRENGTH 0x0020u
 #define SDX55_NAS_REGISTER_AUTO       0x0022u
 #define SDX55_NAS_GET_SERVING_SYSTEM  0x0024u
+#define SDX55_NAS_GET_HOME_NETWORK    0x0025u
 #define SDX55_NAS_GET_PLMN_NAME       0x0044u
 #define SDX55_NAS_BIND_SUBSCRIPTION   0x0045u
 #define SDX55_NAS_GET_SYSTEM_INFO     0x004du
@@ -309,12 +310,15 @@ sdx55_cell_system_plmn(char out[7], const uint8_t *p)
 static inline size_t
 sdx55_cell_plmn_request(uint16_t txn, uint32_t plmn, uint8_t *out, size_t capacity)
 {
-	if (capacity < 22 || !sdx55_cell_empty_request(SDX55_NAS_GET_PLMN_NAME, txn, out, capacity)) return 0;
+	/* Bits 0-9 MCC, 10-19 MNC, 20 PCS digit, 21 static table. TLV 0x13 makes
+	 * the modem name the PLMN from its own table instead of SIM EONS files. */
+	if (capacity < 26 || !sdx55_cell_empty_request(SDX55_NAS_GET_PLMN_NAME, txn, out, capacity)) return 0;
 	uint8_t tlvs[] = {1,4,0,plmn, (plmn>>8)&3, plmn>>10, (plmn>>18)&3,
-	    0x11,1,0,(plmn>>20)&1, 0x12,1,0,1};
-	out[5] = sizeof(tlvs);
-	for (unsigned i = 0; i < sizeof(tlvs); i++) out[7+i] = tlvs[i];
-	return 7 + sizeof(tlvs);
+	    0x11,1,0,(plmn>>20)&1, 0x12,1,0,1, 0x13,1,0,1};
+	size_t length = (plmn >> 21) & 1 ? sizeof(tlvs) : sizeof(tlvs) - 4;
+	out[5] = (uint8_t)length;
+	for (unsigned i = 0; i < length; i++) out[7+i] = tlvs[i];
+	return 7 + length;
 }
 
 static inline bool

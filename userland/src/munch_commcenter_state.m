@@ -38,6 +38,26 @@
 
 __attribute__((visibility("hidden"))) void munch_commcenter_console(const char *message);
 
+/* stderr goes nowhere in CommCenter: format into the console helper instead. */
+#define cc_log(...) do { char cc_line_[200]; snprintf(cc_line_, sizeof(cc_line_), __VA_ARGS__); \
+    munch_commcenter_console(cc_line_); } while (0)
+
+extern int proc_name(int pid, void *buffer, uint32_t size);
+
+/* Name the client process behind a query, for the bounded traces below. */
+static const char *peer_name(int pid, char name[64])
+{
+    name[0] = 0;
+    if (pid <= 0 || proc_name(pid, name, 64) <= 0) strlcpy(name, "?", 64);
+    return name;
+}
+
+static const char *current_peer(char name[64])
+{
+    NSXPCConnection *peer = [NSXPCConnection currentConnection];
+    return peer_name(peer ? [peer processIdentifier] : 0, name);
+}
+
 @interface CTXPCServiceSubscriptionContext : NSObject <NSCopying>
 + (instancetype)contextWithSlot:(NSInteger)slot;
 - (NSInteger)slotID;
@@ -146,6 +166,8 @@ extern void xpc_dictionary_set_value(MunchXPC, const char *, MunchXPC);
 extern void xpc_dictionary_set_bool(MunchXPC, const char *, bool);
 extern void xpc_dictionary_set_string(MunchXPC, const char *, const char *);
 extern void xpc_connection_send_message(MunchXPC, MunchXPC);
+extern MunchXPC xpc_dictionary_get_remote_connection(MunchXPC);
+extern int xpc_connection_get_pid(MunchXPC);
 
 extern void xpc_dictionary_handoff_reply(MunchXPC, dispatch_queue_t, dispatch_block_t);
 
@@ -158,6 +180,15 @@ static MunchXPC track_firmware_reply(MunchXPC request)
     MunchXPC reply = xpc_dictionary_create_reply(request);
     if (reply && xpc_dictionary_get_value(request, firmware_key)) {
         const char *name = xpc_dictionary_get_string(request, "kRequest");
+        static unsigned seen;
+        if (__atomic_fetch_add(&seen, 1, __ATOMIC_RELAXED) < 6) {
+            char line[160];
+            MunchXPC remote = xpc_dictionary_get_remote_connection(request);
+            char who[64];
+            snprintf(line, sizeof(line), "Munch CC state: firmware request %.80s from %.40s\n",
+                name ? name : "(no kRequest)", peer_name(remote ? xpc_connection_get_pid(remote) : 0, who));
+            munch_commcenter_console(line);
+        }
         if (name && !strcmp(name, "kRadioModuleGetProperty")) {
             xpc_dictionary_set_bool(reply, firmware_reply_key, true);
         }
@@ -177,13 +208,26 @@ static void supply_firmware_version(MunchXPC reply)
 {
     /* Wait for the stock handler to populate the radio reply. Leave error
      * replies from the dispatcher and all other requests on their stock paths. */
+    static unsigned failures;
     MunchXPC valid = xpc_dictionary_get_value(reply, valid_key);
-    if (!valid || xpc_get_type(valid) != &_xpc_type_bool) return;
+    if (!valid || xpc_get_type(valid) != &_xpc_type_bool) {
+        if (__atomic_fetch_add(&failures, 1, __ATOMIC_RELAXED) < 4)
+            munch_commcenter_console(valid ? "Munch CC state: firmware reply valid key not a bool\n" :
+                "Munch CC state: firmware reply without kRadioModuleValid\n");
+        return;
+    }
     char revision[MUNCH_MODEM_REVISION_MAX + 1];
     size_t length = sizeof(revision);
     if (sysctlbyname(MUNCH_MODEM_REVISION, revision, &length, NULL, 0) ||
         length < 2 || length > sizeof(revision) || revision[length - 1] ||
-        strnlen(revision, length) != length - 1) return;
+        strnlen(revision, length) != length - 1) {
+        if (__atomic_fetch_add(&failures, 1, __ATOMIC_RELAXED) < 4) {
+            char line[120];
+            snprintf(line, sizeof(line), "Munch CC state: firmware sysctl failed errno %d length %zu\n", errno, length);
+            munch_commcenter_console(line);
+        }
+        return;
+    }
 
     xpc_dictionary_set_string(reply, firmware_key, revision);
     xpc_dictionary_set_bool(reply, valid_key, true);
@@ -243,6 +287,11 @@ static void report_equipment(id self, SEL name, Result result)
     id get = [peer valueForEntitlement:@"com.apple.coretelephony.Identity.get"];
     BOOL allowed = ([fine isKindOfClass:NSArray.class] && [fine containsObject:@"identity"]) ||
         ([get isKindOfClass:NSNumber.class] && [get boolValue]);
+    static unsigned traced;
+    if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 12) {
+        char who[64];
+        cc_log("Munch CC state: equipment identity query from %s, entitled %d\n", current_peer(who), allowed);
+    }
     if (!allowed) {
         original_equipment(self, name, result);
         return;
@@ -354,7 +403,7 @@ static struct munch_cc_slots mapped_slots(const struct x55_sim_status *cell)
         static unsigned reported;
         unsigned bit = dual ? 1u : 2u;
         if (!(__atomic_fetch_or(&reported, bit, __ATOMIC_RELAXED) & bit)) {
-            fprintf(stderr, "Munch CC state: two ready SIMs, %s\n",
+            cc_log("Munch CC state: two ready SIMs, %s\n",
                 dual ? "two distinct 20F66 contexts" : "single line because the 20F66 contexts did not validate");
         }
     }
@@ -506,10 +555,14 @@ static void report_operator(id self, SEL name, id context, Result result)
     if (name == @selector(copyLocalizedOperatorName:completion:)) original = original_localized_operator;
     if (name == @selector(copyAbbreviatedOperatorName:completion:)) original = original_short_operator;
     if (!result) { original(self, name, context, result); return; }
+    char who[64];
+    current_peer(who);
+    NSString *caller = [NSString stringWithUTF8String:who];
     original(self, name, context, ^(id value, NSError *error) {
         struct x55_sim_status cell;
         struct munch_cc_slots slots;
         unsigned slot = read_line(context, &cell, &slots);
+        id stock = value;
         if (!error && slot) {
             int index = munch_cc_nas_index(&cell, slots.physical[slot - 1]);
             const struct x55_sim_line *line = index < 0 ? NULL : &cell.line[index];
@@ -517,6 +570,47 @@ static void report_operator(id self, SEL name, id context, Result result)
                 [[NSString alloc] initWithBytes:line->operator_name
                     length:strnlen(line->operator_name, sizeof(line->operator_name))
                     encoding:NSUTF8StringEncoding] : nil;
+        }
+        static unsigned traced;
+        if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 24) {
+            cc_log("Munch CC state: %s slot %u from %s: stock \"%.40s\" reported \"%.40s\"\n",
+                sel_getName(name), slot, caller.UTF8String,
+                [stock isKindOfClass:NSString.class] ? [stock UTF8String] : "-",
+                [value isKindOfClass:NSString.class] ? [value UTF8String] : "-");
+        }
+        result(value, error);
+    });
+}
+
+/* About's Carrier row reads CarrierName from the SIM's carrier bundle. Stock
+ * CommCenter has no SIM home network here, so the lookup comes back empty.
+ * Name the home operator only when the line is registered at home. */
+static void (*original_bundle_value)(id, SEL, id, id, id, Result);
+static void report_bundle_value(id self, SEL name, id context, id keys, id type, Result result)
+{
+    if (!result || ![keys isKindOfClass:NSArray.class] || ![keys isEqualToArray:@[@"CarrierName"]]) {
+        original_bundle_value(self, name, context, keys, type, result);
+        return;
+    }
+    original_bundle_value(self, name, context, keys, type, ^(id value, NSError *error) {
+        struct x55_sim_status cell;
+        struct munch_cc_slots slots;
+        unsigned slot = read_line(context, &cell, &slots);
+        BOOL empty = !value || value == NSNull.null || ([value isKindOfClass:NSString.class] && ![value length]);
+        if (empty && slot) {
+            int index = munch_cc_nas_index(&cell, slots.physical[slot - 1]);
+            const struct x55_sim_line *line = index < 0 ? NULL : &cell.line[index];
+            if (line && line->registered && line->operator_name[0] && cell.roaming[index] == X55_SIM_ROAM_HOME) {
+                value = [[NSString alloc] initWithBytes:line->operator_name
+                    length:strnlen(line->operator_name, sizeof(line->operator_name))
+                    encoding:NSUTF8StringEncoding];
+                error = nil;
+            }
+        }
+        static unsigned traced;
+        if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8) {
+            cc_log("Munch CC state: CarrierName slot %u stock %s, reported \"%.40s\"\n", slot,
+                empty ? "empty" : "set", [value isKindOfClass:NSString.class] ? [value UTF8String] : "-");
         }
         result(value, error);
     });
@@ -678,7 +772,7 @@ static void start_signal_notifications(id self, SEL name)
                     [proxy signalStrengthChanged:context info:info];
                     if (bars) {
                         BOOL coarse = (cell.coarse_mask & (1u << index)) != 0;
-                        fprintf(stderr, "Munch CC state: slot %u signal %u/4 (%s)\n",
+                        cc_log("Munch CC state: slot %u signal %u/4 (%s)\n",
                             i + 1, bars, coarse ? "coarse NAS 0x20 RSSI" : "RSRP");
                     }
                 }
@@ -719,7 +813,7 @@ void munch_commcenter_install_state_bridge(void)
     for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
         methods[i] = class_getInstanceMethod(hooks[i].cls, sel_registerName(hooks[i].name));
         if (!methods[i] || strcmp(method_getTypeEncoding(methods[i]), hooks[i].encoding)) {
-            fprintf(stderr, "Munch CC state: 20F66 method mismatch %s\n", hooks[i].name);
+            cc_log("Munch CC state: 20F66 method mismatch %s\n", hooks[i].name);
             return;
         }
     }
@@ -733,8 +827,17 @@ void munch_commcenter_install_state_bridge(void)
         if (method && !strcmp(method_getTypeEncoding(method), "v32@0:8@16@?24")) {
             *nas_originals[i] = (ContextMethod)method_setImplementation(method, (IMP)report_registration);
         } else {
-            fprintf(stderr, "Munch CC state: NAS method unavailable %s\n", nas_names[i]);
+            cc_log("Munch CC state: NAS method unavailable %s\n", nas_names[i]);
         }
+    }
+    Method bundle = class_getInstanceMethod(client,
+        sel_registerName("copyCarrierBundleValueWithDefault:keyHierarchy:bundleType:completion:"));
+    if (bundle && !strcmp(method_getTypeEncoding(bundle), "v48@0:8@16@24@32@?40")) {
+        original_bundle_value = (void (*)(id, SEL, id, id, id, Result))
+            method_setImplementation(bundle, (IMP)report_bundle_value);
+    } else {
+        cc_log("Munch CC state: carrier bundle method unavailable %s\n",
+            bundle ? method_getTypeEncoding(bundle) : "(none)");
     }
     const char *signal_names[] = {"getSignalStrengthInfo:completion:", "getPublicSignalStrength:completion:"};
     ContextMethod *signal_originals[] = {&original_signal, &original_public_signal};
@@ -743,7 +846,7 @@ void munch_commcenter_install_state_bridge(void)
         if (method && !strcmp(method_getTypeEncoding(method), "v32@0:8@16@?24")) {
             *signal_originals[i] = (ContextMethod)method_setImplementation(method, (IMP)report_signal);
         } else {
-            fprintf(stderr, "Munch CC state: signal method unavailable %s\n", signal_names[i]);
+            cc_log("Munch CC state: signal method unavailable %s\n", signal_names[i]);
         }
     }
     Method start = class_getInstanceMethod(server, @selector(start));
@@ -752,7 +855,7 @@ void munch_commcenter_install_state_bridge(void)
         proxy && !strcmp(method_getTypeEncoding(proxy), "@16@0:8")) {
         original_server_start = (void (*)(id, SEL))method_setImplementation(start, (IMP)start_signal_notifications);
     } else {
-        fprintf(stderr, "Munch CC state: signal notification methods unavailable\n");
+        cc_log("Munch CC state: signal notification methods unavailable\n");
     }
-    fprintf(stderr, "Munch CC state: SDX55 subscription and Internet PDP queries installed\n");
+    cc_log("Munch CC state: SDX55 subscription and Internet PDP queries installed\n");
 }
