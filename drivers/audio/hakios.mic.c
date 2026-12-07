@@ -1237,8 +1237,9 @@ adc1_on(void)
 	       codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB1_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_MICB3_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB4_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_ANA_MICB1, 0xc0, (test_bits & 1) ? 0x00 : 0x40) &&
-	       /* "ADC1 Volume" 6 (Xiaomi's mixer paths); 20 with decimator 0 (kona's "main-mic", hakios-alioth's) */
-	       codec_bits(WCD_ANA_TX_CH1, 0x1f, dec == 0 ? 20 : 6) &&
+	       /* "ADC1 Volume" 12 (~12 dB analog PGA, up from Xiaomi's 6 for SNR before iOS AGC, as
+	        * printlndarling/hakios-thyme 62a251f); 20 with decimator 0 (kona's "main-mic", hakios-alioth's) */
+	       codec_bits(WCD_ANA_TX_CH1, 0x1f, dec == 0 ? 20 : 12) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
 	       /* ADC1 low power (5); NORMAL (3, mainline's default) with decimator 0, as hakios-alioth */
@@ -1255,7 +1256,7 @@ adc4_on(void)
 	       codec_bits(WCD_MICB4_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_TX_NEW_AMIC_MUX_CFG, 0x20, 0x00) &&
 	       codec_bits(WCD_ANA_MICB4, 0xc0, (test_bits & 1) ? 0x00 : 0x40) &&
-	       codec_bits(WCD_ANA_TX_CH4, 0x1f, 6) &&
+	       codec_bits(WCD_ANA_TX_CH4, 0x1f, 12) &&      /* 12 as ADC1 (hakios-thyme 62a251f) */
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) &&
