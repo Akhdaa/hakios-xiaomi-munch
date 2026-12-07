@@ -476,6 +476,11 @@ int air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char
 bool air_pointer_slots_enabled(void);
 bool air_out_once_enabled(void);
 
+/* Boot-arg metal_fc_locations=1 (HAKIOS_AIR_FC_LOCATIONS=1 in a host build): a resource index computed
+ * from function constants is worked out (air_to_nir.c fc_location); off, such a resource is refused by
+ * name. Read once a process. Based on xiongnemo/hakios-alioth f4b9b90. */
+bool air_fc_locations_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif

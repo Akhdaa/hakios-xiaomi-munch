@@ -137,6 +137,8 @@ air_translate_disk(struct air_disk_cache *cache, void *mem_ctx, const void *bitc
       _mesa_sha1_update(&sha, "ptr-slots", 9);
    if (air_out_once_enabled())
       _mesa_sha1_update(&sha, "out-once", 8);
+   if (air_fc_locations_enabled())    /* (metal_fc_locations=1: the same) */
+      _mesa_sha1_update(&sha, "fc-locations", 12);
    if (!opts->module_constants && opts->num_constants)
       _mesa_sha1_update(&sha, opts->constants, opts->num_constants * sizeof(*opts->constants));
    _mesa_sha1_final(&sha, digest);
