@@ -1,3 +1,4 @@
+/* Based on xiongnemo/hakios-alioth 97e0f56 and 90a291f devices/redmi-k40/overlays/xnu/files/iokit/Kernel/hakios.battery.cpp. */
 /*
  * HakiosBattery: the phone's battery as Darwin looks for it, an IOPMPowerSource.
  *
@@ -27,6 +28,8 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
 
 /* The same as struct hakios_battery_state in bsd/sys/hakios.input.h, which is not seen from here. */
 struct hakios_battery_state {
@@ -112,6 +115,100 @@ family_code(int usb_type)
 	}
 }
 
+/*
+ * (from oosexgang/hakios-xnu-kernel common 5b1f065b "the battery says how long", which follows
+ * the idea of the OnePlus Nord 2 port's piece 0701) Boot-arg battery_time=1: how long, as Darwin's power source says
+ * it -- TimeRemaining, AvgTimeToEmpty and AvgTimeToFull in minutes -- from the gauge's charge and the current averaged
+ * over about a minute. The average begins again when a charger goes in or out; nothing is said in its first half minute,
+ * under 20 mA, or with no charge known (the keys are then taken away). Which way it goes is decided by charging or
+ * not, never by the current's sign (gauges disagree on it). battery_time=0 (the default for now): as before.
+ */
+static int battery_time = -1;
+static uint64_t time_began_ns, time_last_ns;
+/*
+ * |current|, averaged, in uA (12-07: it was whole mA, and an integer step of (new - avg) * dt / 60 s then rounds to 0
+ * within 60000 / dt_ms mA of the truth -- 6 mA at the 10 s readings: 25 then 15 mA stuck at 20 and showed 9000 minutes
+ * under 20 mA; found by devices/munch/hosttests/battery_time_test.cpp's companion check). In uA the dead band is 6 uA.
+ */
+static long long time_avg_ua;
+static bool time_external;
+
+static bool
+battery_times(IOService * s, const struct hakios_battery_state * b)
+{
+	const char * keys[] = { "TimeRemaining", "AvgTimeToEmpty", "AvgTimeToFull" };
+	uint64_t now_ns;
+	long long ua = b->current_ua, time_avg_ma;
+
+	if (battery_time < 0) {
+		uint32_t on = 0;
+
+		PE_parse_boot_argn("battery_time", &on, sizeof(on));
+		battery_time = on != 0;
+		if (battery_time) {
+			IOLog("HakiosBattery: battery_time=1: minutes to empty / to full from a minute's average current\n");
+		}
+	}
+	if (!battery_time) {
+		return false;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	ua = ua < 0 ? -ua : ua;
+	if (time_began_ns == 0 || (b->external != 0) != time_external || now_ns < time_last_ns) {
+		/* a new average: the first reading, a charger in or out, or a clock that stepped back */
+		time_began_ns = time_last_ns = now_ns;
+		time_avg_ua = ua;
+		time_external = b->external != 0;
+	} else {
+		uint64_t dt = now_ns - time_last_ns;
+
+		if (dt > 60ull * NSEC_PER_SEC) {
+			dt = 60ull * NSEC_PER_SEC;
+		}
+		/* an average over about a minute: each reading weighs by the time it stood for */
+		time_avg_ua += (ua - time_avg_ua) * (long long) (dt / NSEC_PER_MSEC) / 60000;
+		time_last_ns = now_ns;
+	}
+	time_avg_ma = time_avg_ua / 1000;
+	bool charging = b->external && b->status == 1;
+	long long minutes = -1;
+
+	if (now_ns - time_began_ns >= 30ull * NSEC_PER_SEC && time_avg_ma >= 20 && b->charge_uah > 0) {
+		if (charging && b->full_uah > b->charge_uah) {
+			minutes = (long long) ((b->full_uah - b->charge_uah) / 1000) * 60 / time_avg_ma;
+		} else if (!b->external) {
+			minutes = (long long) (b->charge_uah / 1000) * 60 / time_avg_ma;
+		}
+	}
+	bool changed = false;
+	if (minutes < 0 || minutes > 65534) {
+		for (unsigned i = 0; i < 3; i++) {
+			if (s->getProperty(keys[i]) != NULL) {
+				s->removeProperty(keys[i]);
+				changed = true;
+			}
+		}
+		return changed;
+	}
+	OSNumber * n = OSNumber::withNumber((unsigned long long) minutes, 32);
+	OSNumber * none = OSNumber::withNumber(65535ull, 32);  /* Darwin's "not known" for the other direction */
+
+	if (n != NULL && none != NULL) {
+		OSNumber *values[] = { n, charging ? none : n, charging ? n : none };
+
+		for (unsigned i = 0; i < 3; i++) {
+			const OSNumber *old = OSDynamicCast(OSNumber, s->getProperty(keys[i]));
+
+			if (old == NULL || old->unsigned32BitValue() != values[i]->unsigned32BitValue()) {
+				changed |= s->setProperty(keys[i], values[i]);
+			}
+		}
+	}
+	OSSafeReleaseNULL(n);
+	OSSafeReleaseNULL(none);
+	return changed;
+}
+
 void
 HakiosBattery::report(const struct hakios_battery_state * b)
 {
@@ -184,6 +281,7 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 		OSSafeReleaseNULL(n);
 		OSSafeReleaseNULL(none);
 	}
+	settingsChangedSinceUpdate |= battery_times(this, b);
 	updateStatus();
 }
 
