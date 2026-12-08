@@ -54,6 +54,7 @@ static struct {
 	uint32_t polls, reports, bad, rolled, touches, last_x, last_y;
 	uint32_t latched;       /* reads prompted only by a latched edge */
 	uint32_t ups, late_ups;  /* releases, including those seen at the idle look */
+	uint32_t rejected, candidates;
 } seen;
 static bool reading_idle;
 
@@ -930,6 +931,23 @@ focaltech_read(uint8_t address, uint8_t *data, uint32_t length)
 }
 
 static void
+focaltech_charger_mode(void)
+{
+	const uint8_t tx[8] = { 0x8b, FOCALTECH_WRITE_CTRL, 0, 1, 0, 0, 0, 1 };
+	uint8_t rx[8];
+
+	for (unsigned attempt = 0; attempt < 3; attempt++) {
+		bool ok = spi_transfer(tx, rx, sizeof(tx)) && !(rx[3] & 0xa0);
+		sleep_us(150);
+		if (ok) {
+			printf("munch-touch: FT3658U charger noise suppression enabled\n");
+			return;
+		}
+	}
+	printf("munch-touch: could not enable FT3658U charger noise suppression\n");
+}
+
+static void
 touch_reset(void)
 {
 	gpio_set(PIN_RESET, false);
@@ -978,13 +996,42 @@ focaltech_probe(bool verbose)
 
 static const uint32_t focaltech_max_x = 10800, focaltech_max_y = 24000;
 
+/* Based on thyids/hakios-xiaomi-munch 908d271. Allow time for a new controller
+ * frame because polling can return the same frame several times. */
+/* touch_ghost=1  Enable FT3658U ghost filtering, IRQ-driven idle reads, and charger noise suppression. Default 0. */
+/* touch_confirm=N  Require 2 to 5 agreeing reports with touch_ghost=1. Default 2. */
+/* touch_min_area=N  Require contact area of at least 0 to 15 with touch_ghost=1. Default 0. */
+static uint32_t touch_ghost;
+static uint32_t touch_confirm = 2, touch_min_area;
+
 static struct {
 	bool down, seen;
 	uint32_t x, y;
+	uint32_t candidate_x, candidate_y, hits;
+	uint64_t candidate_since;
 } contact[FOCALTECH_MAX_TOUCHES];
 
 static uint32_t touch_lift_us;
 static uint64_t believed_at;
+
+static uint32_t
+touch_gap(uint32_t a, uint32_t b)
+{
+	return a > b ? a - b : b - a;
+}
+
+static bool
+contact_release(uint32_t id)
+{
+	contact[id].hits = 0;
+	if (!contact[id].down) {
+		return false;
+	}
+	contact[id].down = false;
+	count_up();
+	hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
+	return true;
+}
 
 static void
 contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y)
@@ -994,11 +1041,7 @@ contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y)
 	if (event == FOCALTECH_EVENT_UP ||
 	    (touch_lift_us != 0 && event != FOCALTECH_EVENT_DOWN && event != FOCALTECH_EVENT_CONTACT)) {
 		contact[id].seen = true;
-		if (contact[id].down) {
-			contact[id].down = false;
-			count_up();
-			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
-		}
+		(void)contact_release(id);
 		return;
 	}
 	if (x >= focaltech_max_x) {
@@ -1025,8 +1068,8 @@ contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y)
 	 * eighth of the screen's width and height between two looks is no finger.)
 	 */
 	if (contact[id].down) {
-		uint32_t far_x = x > contact[id].x ? x - contact[id].x : contact[id].x - x;
-		uint32_t far_y = y > contact[id].y ? y - contact[id].y : contact[id].y - y;
+		uint32_t far_x = touch_gap(x, contact[id].x);
+		uint32_t far_y = touch_gap(y, contact[id].y);
 
 		/*
 		 * "Down" again where the finger already is, is the same report read again: with a finger down every look
@@ -1036,13 +1079,29 @@ contact_update(uint32_t id, uint32_t event, uint32_t x, uint32_t y)
 		 */
 		if ((event == FOCALTECH_EVENT_DOWN && (far_x > 65535 / 64 || far_y > 65535 / 64)) || far_x > 65535 / 8 ||
 		    far_y > 65535 / 8) {
-			count_up();
-			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
-			contact[id].down = false;
+			(void)contact_release(id);
 			seen.rolled++;
 		}
 	}
 	if (!contact[id].down) {
+		if (touch_ghost) {
+			if (contact[id].hits == 0 || touch_gap(x, contact[id].candidate_x) > 65535 / 32 ||
+			    touch_gap(y, contact[id].candidate_y) > 65535 / 32) {
+				contact[id].candidate_x = x;
+				contact[id].candidate_y = y;
+				contact[id].candidate_since = believed_at;
+				contact[id].hits = 1;
+				seen.candidates++;
+				return;
+			}
+			if (contact[id].hits < touch_confirm) {
+				contact[id].hits++;
+			}
+			if (contact[id].hits < touch_confirm || believed_at - contact[id].candidate_since < 12000) {
+				return;
+			}
+			contact[id].hits = 0;
+		}
 		contact[id].down = true;
 		hakios_touch_post(HAKIOS_TOUCH_DOWN, id, x, y);
 	} else if (contact[id].x != x || contact[id].y != y) {
@@ -1064,12 +1123,7 @@ touch_lift_check(void)
 		return;
 	}
 	for (uint32_t id = 0; id < FOCALTECH_MAX_TOUCHES; id++) {
-		if (contact[id].down) {
-			contact[id].down = false;
-			count_up();
-			hakios_touch_post(HAKIOS_TOUCH_UP, id, contact[id].x, contact[id].y);
-			lifted++;
-		}
+		lifted += contact_release(id);
 	}
 	static unsigned said;
 	if (lifted != 0 && said++ < 8) {
@@ -1078,15 +1132,25 @@ touch_lift_check(void)
 }
 
 static void
+discard_candidates(void)
+{
+	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
+		contact[i].hits = 0;
+	}
+}
+
+static void
 focaltech_report(const uint8_t *report)
 {
-	uint32_t count = report[1] & 0x0f;
+	uint32_t count = report[1] & 0x0f, active = 0;
 
-	/* all 0xff: the chip has lost its state (the vendor driver resets it) */
-	if (count == 0x0f && report[1] == 0xff && report[2] == 0xff && report[3] == 0xff) {
+	/* A count larger than the report's slot array cannot describe this frame. */
+	if (count > FOCALTECH_MAX_TOUCHES) {
+		seen.bad++;
+		discard_candidates();
 		return;
 	}
-	for (uint32_t i = 0; touch_lift_us != 0 && count == 0 && i < FOCALTECH_MAX_TOUCHES; i++) {
+	for (uint32_t i = 0; !touch_ghost && touch_lift_us != 0 && count == 0 && i < FOCALTECH_MAX_TOUCHES; i++) {
 		const uint8_t *slot = report + 2 + 6 * i;
 		uint32_t event = slot[0] >> 6;
 
@@ -1102,7 +1166,7 @@ focaltech_report(const uint8_t *report)
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
 		contact[i].seen = false;
 	}
-	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
+	for (uint32_t i = 0; (!touch_ghost || count != 0) && i < FOCALTECH_MAX_TOUCHES; i++) {
 		const uint8_t *touch = report + 2 + 6 * i;
 		uint32_t id = touch[2] >> 4, event, x, y;
 
@@ -1112,14 +1176,29 @@ focaltech_report(const uint8_t *report)
 		event = touch[0] >> 6;
 		x = ((uint32_t)(touch[0] & 0x0f) << 12 | (uint32_t)touch[1] << 4 | touch[4] >> 4) * 10 / 16;
 		y = ((uint32_t)(touch[2] & 0x0f) << 12 | (uint32_t)touch[3] << 4 | (touch[4] & 0x0f)) * 10 / 16;
+		if (touch_ghost) {
+			if (event == 3 || contact[id].seen) {
+				continue;
+			}
+			if (event != FOCALTECH_EVENT_UP) {
+				uint32_t area = touch[5] >> 4;
+
+				/* An empty slot, an out-of-range point or the observed stuck row. */
+				if (touch[5] == 0 || area < touch_min_area || (x == 0 && y == 0) ||
+				    x >= focaltech_max_x || y >= focaltech_max_y || (y >= 3009 && y <= 3011 && area >= 5) ||
+				    active == count) {
+					seen.rejected++;
+					continue;
+				}
+				active++;
+			}
+		}
 		contact_update(id, event, x, y);
 	}
 	/* fingers not in this report are up */
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
-		if (!contact[i].seen && contact[i].down) {
-			contact[i].down = false;
-			count_up();
-			hakios_touch_post(HAKIOS_TOUCH_UP, i, contact[i].x, contact[i].y);
+		if (!contact[i].seen) {
+			(void)contact_release(i);
 		}
 	}
 }
@@ -1129,7 +1208,7 @@ static bool
 touching(void)
 {
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
-		if (contact[i].down) {
+		if (contact[i].down || contact[i].hits != 0) {
 			return true;
 		}
 	}
@@ -1145,6 +1224,7 @@ touch_poll(void)
 	seen.polls++;
 	if (!focaltech_read(FOCALTECH_TOUCH_DATA, report, sizeof(report))) {
 		seen.bad++;
+		discard_candidates();
 		if (bad++ < 8) {
 			printf("munch-touch: the touch report could not be read\n");
 		}
@@ -1300,9 +1380,13 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 		return;
 	}
-	latching = edge != 0 && gpio_latch_falling(PIN_INT);
+	if (touch_ghost) {
+		focaltech_charger_mode();
+	}
+	latching = (edge != 0 || touch_ghost) && gpio_latch_falling(PIN_INT);
 	printf("munch-touch: touch screen ready; the interrupt line is looked at every %u us%s\n", poll_us,
-	    edge == 0 ? "" : latching ? ", its falling edges latched in between" : "; edges could not be latched");
+	    latching ? ", its falling edges latched in between" :
+	    edge != 0 || touch_ghost ? "; edges could not be latched" : "");
 	last_stat = micros_now();
 	for (;;) {
 		if (dark_stop == 1 && touch_poll_suspended() && !touching()) {
@@ -1318,7 +1402,7 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 		bool edge_seen = latching && gpio_latched(PIN_INT), low = !gpio_get(PIN_INT);
 		bool active = !low && touching();
 
-		/* Keep reading every look with a finger down, and every 16 ms when idle. */
+		/* Read while a contact is active or pending. Normally also poll every 16 ms when idle. */
 		if (low || edge_seen || active) {
 			uint64_t read_at;
 
@@ -1332,7 +1416,7 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 			if (latency && (low || edge_seen)) {
 				hakios_tl("tl: c before %llu seen %llu read %llu%s\n", before, looked, read_at, low ? "" : " latched");
 			}
-		} else if (++idle >= idle_looks) {
+		} else if (!touch_ghost && ++idle >= idle_looks) {
 			idle = 0;
 			read_trigger = "periodic poll";
 			reading_idle = true;
@@ -1350,6 +1434,10 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 			    "%u reads for an edge alone; %u lifts, %u of them seen at the idle look\n",
 			    seen.reports, seen.polls, seen.bad, seen.rolled, seen.touches, seen.last_x, seen.last_y,
 			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0, seen.latched, seen.ups, seen.late_ups);
+			if (touch_ghost) {
+				printf("munch-touch: ghost filter rejected %u points, started %u candidates\n",
+				    seen.rejected, seen.candidates);
+			}
 		}
 		/* A screen-off poll can sleep longer when an edge stays latched. */
 		if (dark && latching && &hakios_screen_off != NULL && hakios_screen_off) {
@@ -1370,6 +1458,12 @@ hakios_munch_touch_init(void)
 		return;
 	}
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
+	if (PE_parse_boot_argn("touch_ghost", &touch_ghost, sizeof(touch_ghost)) && touch_ghost != 0) {
+		PE_parse_boot_argn("touch_confirm", &touch_confirm, sizeof(touch_confirm));
+		touch_confirm = MAX(2, MIN(5, touch_confirm));
+		PE_parse_boot_argn("touch_min_area", &touch_min_area, sizeof(touch_min_area));
+		touch_min_area = MIN(15, touch_min_area);
+	}
 	if (kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
