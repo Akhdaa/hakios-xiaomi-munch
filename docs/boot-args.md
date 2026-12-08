@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **833 arguments**: 641 read by the kernel, 36 by the loader, 221 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **834 arguments**: 641 read by the kernel, 36 by the loader, 222 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -32,6 +32,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `logsave` | Capture the console into RAM-backed /private/var/log/hakios on Munch. Set 0 to disable. |
 | `logsave_dark_ms` | Poll the console every 200–2000 ms while blanked. Omit for the normal 100 ms interval. |
 | `logsave_rotate` | Rotate logs at the requested size in MiB and compress closed segments. Default 0. |
+| `lsd_hrn` | 0 leaves +[LSHRNSupport deviceConfiguredForHRN] as it is (lsd waits for mobileactivationd, the clipboard and identifierForVendor hang); default 1 answers NO at once (alioth b651072). |
 | `mad_eap` | 1 makes the 802.1X client's MobileActivation query return an unavailable result immediately. Default 0. |
 | `mad_fast` | 0 disables the immediate unactivated identity reply to apsd. Default 1. |
 | `metal_memoryless` | 0 disables the Metal memoryless render-target capability. Default 1. |
@@ -712,7 +713,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs` | LU | `init.c`, `loader.c` | `CONFIG_UFS` |  |
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 
-## User space (256)
+## User space (257)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -783,6 +784,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `logsave` | U | `logsave.c` | `CONFIG_LOGSAVE` |  |
 | `logsave_dark_ms` | U | `logsave.c` | `CONFIG_LOGSAVE_DARK_MS` |  |
 | `logsave_rotate` | U | `logsave.c` | `CONFIG_LOGSAVE_ROTATE` |  |
+| `lsd_hrn` | U | `inject_lsd.m` | `CONFIG_LSD_HRN` |  |
 | `m2v_utrace` | U | `HakiosMetalCA.m` | `CONFIG_M2V_UTRACE` |  |
 | `mad_eap` | U | `inject_mad.m` | `CONFIG_MAD_EAP` |  |
 | `mad_fast` | U | `inject_mad.m` | `CONFIG_MAD_FAST` |  |

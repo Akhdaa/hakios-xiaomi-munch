@@ -335,6 +335,7 @@ loc_poll	u
 logsave	u
 logsave_dark_ms	u
 logsave_rotate	u
+lsd_hrn	u
 m2v_utrace	u
 machine_name	k
 mad_eap	u
