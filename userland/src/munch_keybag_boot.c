@@ -85,7 +85,13 @@ main(void)
 		return 1;
 	}
 
-	io_service_t service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleKeyStore"));
+	/* The kernel registers AppleKeyStore asynchronously (registerService()): in run132 this ran
+	 * first and found nothing. Look again for up to 10 s before giving up. */
+	io_service_t service = IO_OBJECT_NULL;
+	for (unsigned attempt = 0; attempt < 40 && service == IO_OBJECT_NULL; ++attempt) {
+		service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleKeyStore"));
+		if (service == IO_OBJECT_NULL) usleep(250000);
+	}
 	io_connect_t connection = IO_OBJECT_NULL;
 	if (service == IO_OBJECT_NULL) {
 		fputs("passcode: AppleKeyStore is unavailable\n", stderr);
