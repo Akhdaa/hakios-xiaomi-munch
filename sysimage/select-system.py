@@ -47,10 +47,29 @@ WHOLE = ('usr/libexec/', 'usr/sbin/', 'usr/bin/', 'usr/lib/', 'usr/share/', 'sbi
 # Carrier Bundles (26 MB) stay: without them CommCenter matches no SIM to a carrier and Settings'
 # About shows the carrier as not available.
 SKIP_SYSTEM_LIBRARY = ('LinguisticData', 'PreinstalledAssetsV2', 'NanoTimeKit', 'Audio',
-                       'Assistant', 'AccessibilityBundles',
+                       'Assistant',
                        'VideoProcessors', 'ScreenReader', 'Photos', 'NanoPreferenceBundles',
                        'ImagingNetworks', 'AppPlaceholders', 'UserNotifications',
                        'Caches')
+# the accessibility bundles (62 MB, 415 of them): what iOS loads into a process once an accessibility feature is on.
+# Their servers are in them -- backboardd's job names com.apple.accessibility.AXBackBoardServer, which only
+# BackBoard.axbundle answers -- so without them Smart Invert, Classic Invert and AssistiveTouch did nothing.
+# The ones of the system as a whole (12 MB): UIKit's, SpringBoard's, backboardd's, Control Center's, Settings',
+# Safari's and WebKit's, every UI service (AssistiveTouch, Zoom, the display filters) and the plain bundles
+# (InvertColorsManager, Guided Access); not those of single applications (xiongnemo/hakios-alioth 37104be).
+ACCESSIBILITY = 'System/Library/AccessibilityBundles/'
+ACCESSIBILITY_WANTED = re.compile(
+    r'[^/]+\.(axuiservice|bundle|axbundlemap)$|(UIKit|SpringBoard\w*|BackBoard\w*|ControlCenter\w*|UserNotificationsUIKit|'
+    r'Preferences\w*|AccessibilitySettings\w*|QuartzCore|FrontBoard\w*|WebKit\w*|MobileSafari\w*)\.axbundle$')
+
+
+def accessibility_unwanted(path):
+    """a path in an accessibility bundle left out (see ACCESSIBILITY_WANTED)"""
+    if not path.startswith(ACCESSIBILITY) or path == ACCESSIBILITY.rstrip('/'):
+        return False
+    return not ACCESSIBILITY_WANTED.match(path[len(ACCESSIBILITY):].split('/')[0])
+
+
 FRAMEWORKS = ('System/Library/Frameworks/', 'System/Library/PrivateFrameworks/')
 SMALL = 4 << 20
 # never from frameworks: machine-learning models, sound and video, big tables.
@@ -173,7 +192,7 @@ def wanted_file(path, size):
         return False
     if path.startswith(AUDIO):
         return not path.startswith(SKIP_AUDIO) and '.espresso.' not in path
-    if path.startswith(SKIP_PREFIX):
+    if path.startswith(SKIP_PREFIX) or accessibility_unwanted(path):
         return False
     if path.startswith('System/Library/Fonts/'):
         return size <= MAX_FONT or path in TRIMMED_FONTS
@@ -194,6 +213,12 @@ def wanted_file(path, size):
             return size <= MAX_STRING_TABLE
         if path.startswith(DATA_FRAMEWORKS) and path.lower().endswith(('.dat', '.bin')):
             return size <= SMALL
+        # the program of an app extension, right inside NAME.appex, as big as the helpers above may be: an
+        # extension whose program is not there is no extension at all. Five are over SMALL, 31 MB, all of the
+        # Files machinery -- among them the document picker's and "On My iPhone" (LocalStorageFileProvider)
+        # (xiongnemo/hakios-alioth select-system.py)
+        if re.search(r'/PlugIns/[^/]+\.appex/[^/]+$', path) and not path.lower().endswith(SKIP_EXT):
+            return size <= 32 << 20
         return size <= SMALL and not path.lower().endswith(SKIP_EXT) and '.mlmodelc/' not in path
     return path.startswith(WHOLE)
 
@@ -222,14 +247,14 @@ def main():
         elif stat.S_ISLNK(mode):
             # a symlink costs nothing: keep every one that lives where we take anything at all
             keep = '/' not in path or kept_linguistic_data(path) or \
-                (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX))
+                (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX) and not accessibility_unwanted(path))
         else:
             # (the sound plug-ins' too: Library/Audio is skipped but for AUDIO, and without its en.lproj the
             # virtual audio device's port names came out NULL -- mediaserverd died naming the microphone)
             lproj = re.search(r'/([^/]+)\.lproj$', path)
             keep = '/' not in path or path in ('private/var', 'private/tmp', 'private/etc', 'private/preboot',
                                                'private/xarts', 'private') or \
-                bool(lproj) and lproj.group(1) in KEEP_LANG and \
+                bool(lproj) and lproj.group(1) in KEEP_LANG and not accessibility_unwanted(path) and \
                 (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX) or
                  path.startswith(AUDIO) and not path.startswith(SKIP_AUDIO))
         if keep:
