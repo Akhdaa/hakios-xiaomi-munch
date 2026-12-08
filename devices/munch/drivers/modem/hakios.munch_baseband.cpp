@@ -888,6 +888,27 @@ static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
   BB_LOG("WDS request msg 0x%x len %u\n", msg, n);
 }
 
+// wds_apn_local=1 (off by default; xiongnemo/hakios-alioth d5ff107, issue #6 by @quanliew28): iOS's attach-APN push
+// after a hand edit in Settings > Cellular > Cellular Data Network -- WDS Modify Profile (0x28) naming profile index 255
+// (TLV 0x01 = type / 255) with Apple's extension TLVs (0xa1..0xf0) -- is refused by the X55 (error 0x51), and CommCenter
+// then resets the baseband every ~12 s ("settings push failed!", "Failure to Push"). With the switch on it is answered
+// "success" here and not sent: the loop ends; the modem's own attach profile stays as it was (a hand-edited APN does not
+// reach it).
+static bool bb_wds_apn_local;
+
+static bool bb_wds_attach_push(uint32_t service, const uint8_t *sdu, uint32_t n)
+{
+  if (service != CBD_SVC_WDS || !cbd_sdu_ok(sdu, n) || sdu[0] != 0u || cbd_rd16(sdu + 3) != 0x0028u) return false;
+  const uint32_t end = 7u + cbd_rd16(sdu + 5);
+  for (uint32_t at = 7u; at + 3u <= end;) {
+    const uint32_t type = sdu[at], len = cbd_rd16(sdu + at + 1);
+    if (at + 3u + len > end) break;
+    if (type == 0x01u && len == 2u) return sdu[at + 4] == 0xffu;
+    at += 3u + len;
+  }
+  return false;
+}
+
 // One write from ABM on a channel, after its bytes were copied in.
 static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 {
@@ -980,6 +1001,14 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (bb_req_lines++ < BB_REQ_LINES)
         BB_LOG("req svc 0x%x msg 0x%x txn %u cid %u answered here: success (vendor reporting)\n", r.service, cbd_rd16(sdu + 3),
                cbd_rd16(sdu + 1), r.cid);
+      break;
+    }
+    if (bb_wds_apn_local && bb_wds_attach_push(r.service, sdu, n)) {
+      const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (m) bb_push(channel, bb_out, m);
+      static uint32_t apn_local_said;
+      if (apn_local_said++ < 8)
+        BB_LOG("WDS attach-APN push (Modify Profile 0x28, profile 255) answered here: success, not sent (wds_apn_local)\n");
       break;
     }
     // Multiplex all CommCenter NAS (0x03) clients onto 2 X55 QRTR ports (sub 0 / sub 1)
@@ -2060,6 +2089,10 @@ extern "C" void munch_alt_bb_publish(void)
   int made = 0;
   int bb_state = 0;
   bb_state_on = PE_parse_boot_argn("bb_state", &bb_state, sizeof bb_state) && bb_state == 1;
+  /* wds_apn_local=0  1 answers iOS's attach-APN push (WDS Modify Profile, profile 255) in the bridge instead of the X55 (alioth d5ff107). */
+  int apnlocal = 0;
+  bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
+  if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
   if (provider) {
     bb_nub_service = bb_publish<AppleBaseband>(provider, ~0u, "/baseband",
                                                bb_state_on ? "BasebandState" : nullptr, 64);

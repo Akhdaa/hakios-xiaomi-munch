@@ -1462,6 +1462,17 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 		cp -R "$mav17_source/." "sysroot/$bb_path/"
 		linkcopy "sysroot/$bb_path/." "$bb_preboot/"
 	fi
+	# CommCenter finds a SIM's carrier bundle by an MCC-MNC link beside the bundles (as alioth's 46015 -> CMCC_cn).
+	# The 20F66 image has none for Indonesia, so the APN came up empty or from the modem: link Telkomsel (510-10) to its
+	# own bundle, and XL (510-11), which has no bundle, to the same one for its "internet" APN.
+	if [ "${MUNCH_COMMCENTER:-0}" = 1 ] && is_munch; then
+		cb="sysroot/System/Library/Carrier Bundles/iPhone"
+		for link in 51010:Telkomsel_id.bundle 51011:Telkomsel_id.bundle; do
+			if [ -d "$cb/${link#*:}" ] && [ ! -e "$cb/${link%%:*}" ]; then
+				ln -s "${link#*:}" "$cb/${link%%:*}"
+			fi
+		done
+	fi
 	if [ "${#STAGED_JOBS[@]}" -ne 0 ]; then
 		mkdir -p "sysroot/${callservicesd%/*}"
 		rm -f "sysroot/$callservicesd"
