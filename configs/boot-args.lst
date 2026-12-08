@@ -772,6 +772,7 @@ virtio_net	k
 virtio_sound	k
 wallpaper_cache	u
 wallpaper_freeze	u
+wds_apn_local	k
 weather_standin	u
 wifi	ku
 wifi_again	k

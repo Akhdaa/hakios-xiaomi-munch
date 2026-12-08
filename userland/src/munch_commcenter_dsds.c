@@ -3,7 +3,7 @@
  * libhakios.munch-commcenter.dylib.
  * SPDX-License-Identifier: MIT
  * Ported from printlndarling/hakios-thyme a9a4b98, userland/src/inject_commcenter.c.
- * munch: boot-arg munch_dsds=0 leaves CommCenter untouched (default on); the GOT is only patched when it holds
+ * munch: boot-arg munch_dsds=1 turns the shim on (default off: iOS gets one SIM); the GOT is only patched when it holds
  * the expected 20F66 address, so another build is left alone.
  *
  * Leave MobileGestalt's ProductType/HWModelStr untouched (iPhone10,3/D22AP) so
@@ -50,19 +50,20 @@ static const char *(*real_get_hw_config)(void *self);
 static uintptr_t dsc_slide;
 static uintptr_t cc_base;
 
-/* munch_dsds=0 in the boot-args turns the shim off. */
-static int
-dsds_enabled(void)
+/* munch_dsds=1 in the boot-args turns the shim on (default off: single SIM, as on alioth). Shared with
+ * munch_commcenter_state.m's dual SIM capability answer. */
+__attribute__((visibility("hidden"))) int
+munch_dsds_enabled(void)
 {
 	static int cached = -1;
 	if (cached >= 0) return cached;
 	char args[1024] = "";
 	size_t len = sizeof(args) - 1;
-	cached = 1;
+	cached = 0;
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
 		args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
 		for (char *p = strstr(args, "munch_dsds="); p; p = strstr(p + 1, "munch_dsds="))
-			if (p == args || p[-1] == ' ') cached = p[11] != '0';
+			if (p == args || p[-1] == ' ') cached = p[11] == '1';
 	}
 	return cached;
 }
@@ -139,7 +140,7 @@ my_MGCopyAnswer(CFStringRef key)
 {
 	static int logged_ri;
 
-	if (key != NULL && dsds_enabled() && CFEqual(key, CFSTR("RegionInfo"))) {
+	if (key != NULL && munch_dsds_enabled() && CFEqual(key, CFSTR("RegionInfo"))) {
 		log_once(&logged_ri, "hakios.commcenter: RegionInfo -> CH/A\n");
 		return CFRetain(CFSTR("CH/A"));
 	}
@@ -305,8 +306,8 @@ hook_personality_create(void)
 {
 	const struct mach_header_64 *header = NULL;
 
-	if (!dsds_enabled()) {
-		say_raw("hakios.commcenter: munch_dsds=0, CommCenter left as it is\n");
+	if (!munch_dsds_enabled()) {
+		say_raw("hakios.commcenter: single SIM (munch_dsds=1 for dual), CommCenter left as it is\n");
 		return;
 	}
 

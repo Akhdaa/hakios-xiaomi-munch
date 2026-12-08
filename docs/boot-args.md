@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **832 arguments**: 640 read by the kernel, 36 by the loader, 221 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **833 arguments**: 641 read by the kernel, 36 by the loader, 221 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -35,6 +35,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `mad_eap` | 1 makes the 802.1X client's MobileActivation query return an unavailable result immediately. Default 0. |
 | `mad_fast` | 0 disables the immediate unactivated identity reply to apsd. Default 1. |
 | `metal_memoryless` | 0 disables the Metal memoryless render-target capability. Default 1. |
+| `munch_dsds` | 1 turns on the dual SIM (DSDS) CommCenter shim and reports dual SIM capability; default 0, one SIM as on alioth. Pair with munch_modem_secondary_gw=1. |
 | `nfc` | 0 disables NFC, 1 runs the NCI handshake, and 2 starts the reader. Default 0 on Munch. |
 | `nfc_poll_v` | 1 adds diagnostic NFC-V polling with nfc=2. Default 0. |
 | `otg_fast_ms` | Sample USB host faults every 2–100 ms. Omit for the normal 250 ms interval. |
@@ -711,7 +712,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs` | LU | `init.c`, `loader.c` | `CONFIG_UFS` |  |
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 
-## User space (255)
+## User space (256)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -969,4 +970,5 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `usb_trust_retry` | U | `usbmux.c` | `CONFIG_USB_TRUST_RETRY` |  |
 | `wallpaper_cache` | U | `inject_sb.c` | `CONFIG_WALLPAPER_CACHE` |  |
 | `wallpaper_freeze` | U | `inject_sb.c` | `CONFIG_WALLPAPER_FREEZE` |  |
+| `wds_apn_local` | K | `hakios.munch_baseband.cpp` | `CONFIG_WDS_APN_LOCAL` |  |
 | `weather_standin` | U | `weather_standin.m` | `CONFIG_WEATHER_STANDIN` |  |

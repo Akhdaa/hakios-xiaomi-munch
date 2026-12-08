@@ -39,6 +39,7 @@
 #include "munch_commcenter_slots.h"
 
 __attribute__((visibility("hidden"))) void munch_commcenter_console(const char *message);
+__attribute__((visibility("hidden"))) int munch_dsds_enabled(void);
 
 /* stderr goes nowhere in CommCenter: format into the console helper instead. */
 #define cc_log(...) do { char cc_line_[200]; snprintf(cc_line_, sizeof(cc_line_), __VA_ARGS__); \
@@ -282,10 +283,11 @@ static bool take_dual_marker(MunchXPC reply)
 static BOOL read_cell(struct x55_sim_status *cell);
 
 /* 20F66 kCTServerConnectionDualSimCapability: 1 single SIM, 2 dual SIM (the legacy provider's
- * hk_telephony.m answer). Report dual only while both X55 cards are ready. */
+ * hk_telephony.m answer). Report dual only with munch_dsds=1 and while both X55 cards are ready. */
 static void supply_dual_capability(MunchXPC reply)
 {
     struct x55_sim_status cell;
+    if (!munch_dsds_enabled()) return;
     MunchXPC stock = xpc_dictionary_get_value(reply, "kSubscriberDualSimCapabilityKey");
     uint64_t stock_value = stock && xpc_get_type(stock) == &_xpc_type_uint64 ? xpc_uint64_get_value(stock) : 99;
     BOOL dual = read_cell(&cell) && munch_cc_slots(&cell, true).physical[1] == 2;

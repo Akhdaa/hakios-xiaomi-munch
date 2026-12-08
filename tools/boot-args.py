@@ -228,6 +228,7 @@ MUNCH_FEATURE_ARGS = {
     "blk_wfe": "1 enables an event-stream wait in the loader's block mailbox loop. Default 0.",
     "ca_metal": "1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0.",
     "cc_d22": "0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1.",
+    "munch_dsds": "1 turns on the dual SIM (DSDS) CommCenter shim and reports dual SIM capability; default 0, one SIM as on alioth. Pair with munch_modem_secondary_gw=1.",
     "corenfc": "Core NFC service is enabled when nfc=2. Set 0 to disable the service.",
     "corenfc_ndef": "1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0.",
     "disp_census": "1 logs frame delivery while the panel sleeps and measures panel wake time. Default 0.",

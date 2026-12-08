@@ -7476,8 +7476,9 @@ x55_sim_send(struct x55_sim_endpoint *q, uint16_t message, unsigned argument, ui
 static void
 x55_sim_open(void)
 {
-	x55_secondary_gw = x55_dsd_probe = 1;
-	/* munch_modem_secondary_gw=0  Skip activation of an unmapped secondary GW session. */
+	x55_secondary_gw = 0;
+	x55_dsd_probe = 1;
+	/* munch_modem_secondary_gw=0  1 activates the second SIM's GW session (dual SIM, with munch_dsds=1); default one SIM. */
 	PE_parse_boot_argn("munch_modem_secondary_gw", &x55_secondary_gw, sizeof(x55_secondary_gw));
 	/* munch_modem_dsd_probe=0  Skip DSD client bind and status probes for the two GW subscriptions. */
 	PE_parse_boot_argn("munch_modem_dsd_probe", &x55_dsd_probe, sizeof(x55_dsd_probe));
