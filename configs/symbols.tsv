@@ -129,7 +129,7 @@ CAM_STATS	arg	cam_stats	User space	u	camera_device.c
 CAM_TONE	arg	cam_tone	User space	u	camera_device.c	Blend a contrast curve into sRGB gamma (0–100, default 0)
 CAM_VBLANK	arg	cam_vblank	Cameras	k	hakios.camera.c	
 CBLOG	arg	cblog	User space	u	inject.c	CoreBrightness's own words on the console
-CC_D22	arg	cc_d22	User space	u	munch_commcenter_dsds.c	1 hooks CommCenter's hardware configuration getter to answer D22/D53g (thyme). Default 0: it crashed CommCenter on munch.
+CC_D22	arg	cc_d22	User space	u	munch_commcenter_dsds.c	0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1.
 CC_FADE	arg	cc_fade	User space	u	inject_sb.c	
 CELL_IPV4_GUARD	arg	cell_ipv4_guard	Cellular	k	hakios.cell.c	route only IPv4 unicast, validate local DHCP, and refresh changed leases (upstream 41e9deb0 and 95e2d6d2)
 CLOCK_FLOOR	arg	clock_floor	CPU, memory and boot	k	GenericARMPE.cpp	

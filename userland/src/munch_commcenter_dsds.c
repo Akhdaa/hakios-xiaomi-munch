@@ -68,9 +68,9 @@ dsds_enabled(void)
 }
 
 /*
- * cc_d22=1: also hook GsmRadioPersonality::getDeviceHardwareConfiguration() (thyme 741c659). Off by default:
- * on munch run129 CommCenter died with SIGBUS (address 0x4) right after the getter answered D22, five times
- * in a row, which left Settings > Cellular blank and let *#06# be dialled.
+ * cc_d22=0 leaves GsmRadioPersonality::getDeviceHardwareConfiguration() alone (thyme 741c659 hooks it to
+ * answer D22/D53g). Default 1. (run129's CommCenter crash loop was munch_commcenter_state.m's dual SIM
+ * capability trace, not this hook.)
  */
 static bool
 d22_hook_enabled(void)
@@ -79,15 +79,15 @@ d22_hook_enabled(void)
 	size_t len = sizeof(args) - 1;
 
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
-		return false;
+		return true;
 	}
 	args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
 	for (char *p = strstr(args, "cc_d22="); p; p = strstr(p + 1, "cc_d22=")) {
-		if ((p == args || p[-1] == ' ') && p[7] == '1') {
-			return true;
+		if ((p == args || p[-1] == ' ') && p[7] == '0') {
+			return false;
 		}
 	}
-	return false;
+	return true;
 }
 
 __attribute__((visibility("hidden"))) void munch_commcenter_console(const char *message);
@@ -384,5 +384,5 @@ hook_personality_create(void)
 	(void)vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
 	say_raw(hw_hooked
 	    ? "hakios.commcenter: hooked GsmRadioPersonality::create -> hwConfig=28, getDeviceHardwareConfiguration -> D22\n"
-	    : "hakios.commcenter: hooked GsmRadioPersonality::create -> hwConfig=28 (hwConfig getter left alone, cc_d22=1 hooks it)\n");
+	    : "hakios.commcenter: hooked GsmRadioPersonality::create -> hwConfig=28 (hwConfig getter left alone: cc_d22=0)\n");
 }

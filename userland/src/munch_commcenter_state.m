@@ -707,21 +707,20 @@ static void report_bundle_value(id self, SEL name, id context, id keys, id type,
 
 /* Trace only: what stock CommCenter answers for the dual SIM capability. */
 static void (*original_dual_capability)(id, SEL, Result);
+/* getDualSimCapability: answers its completion with a plain integer (the capability enum), not an
+ * object: wrapping the block and touching that value as an id (retain, -description) faulted at
+ * address 0x4 and crashed CommCenter in a loop from run127 on. Only note the caller and pass the
+ * completion through untouched; Settings' legacy kSubscriberGetDualSimCapability answer is
+ * supply_dual_capability()'s job. */
 static void report_dual_capability(id self, SEL name, Result result)
 {
-    if (!result) { original_dual_capability(self, name, result); return; }
-    char who[64];
-    current_peer(who);
-    NSString *caller = [NSString stringWithUTF8String:who];
-    original_dual_capability(self, name, ^(id value, NSError *error) {
-        static unsigned traced;
-        if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8) {
-            NSString *text = [value description] ?: @"nil";
-            cc_log("Munch CC state: dual SIM capability for %s: %.40s %.80s error %ld\n", caller.UTF8String,
-                value ? object_getClassName(value) : "-", text.UTF8String, (long)error.code);
-        }
-        result(value, error);
-    });
+    static unsigned traced;
+    if (result && __atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 8) {
+        char who[64];
+        current_peer(who);
+        cc_log("Munch CC state: dual SIM capability asked by %s\n", who);
+    }
+    original_dual_capability(self, name, result);
 }
 
 /* The dialer sends *#06# to CommCenter as a CallKit MMI action, and 20F66 CommCenter
