@@ -1467,7 +1467,7 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# own bundle, and XL (510-11), which has no bundle, to the same one for its "internet" APN.
 	if [ "${MUNCH_COMMCENTER:-0}" = 1 ] && is_munch; then
 		cb="sysroot/System/Library/Carrier Bundles/iPhone"
-		for link in 51010:Telkomsel_id.bundle 51011:Telkomsel_id.bundle; do
+		for link in 51010:Telkomsel_id.bundle; do
 			if [ -d "$cb/${link#*:}" ] && [ ! -e "$cb/${link%%:*}" ]; then
 				ln -s "${link#*:}" "$cb/${link%%:*}"
 			fi
