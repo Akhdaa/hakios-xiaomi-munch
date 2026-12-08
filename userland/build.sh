@@ -27,6 +27,8 @@
 #                      MUNCH_SMS=1   stage the imagent SMS bridge (requires a telephony profile)
 #                      MUNCH_TEL_OLD=1 register the legacy service for tel_old=1 on RAM boots
 #                      MUNCH_PASSCODE=1 stage stock keybagd for munch_passcode=1 RAM boots
+#                      ZH_IME=1     Chinese IME data (LinguisticData, ~255 MiB, on re-extraction) and English fallback
+#                                   resources in zh_CN/zh-Hans.lproj (thyids 908d271); off by default for the RAM budget
 #                      MUNCH_COMMCENTER=1 stage the stock 20F66 CommCenter for the Munch RAM SIM profile
 #                      TELEPHONY=1   build the X55 CoreTelephony replacement and stage its launch job
 #                      JOBS="..."   labels of the stock Darwin launchd jobs to load (default: DARWIN_JOBS)
@@ -1617,6 +1619,38 @@ PYTHON
 		awk -F '\t' '$4 !~ /^Applications\/(Sidecar|Feedback Assistant iOS)\.app(\/|$)/' \
 			"$system_manifest" > obj/system.manifest
 		system_manifest=obj/system.manifest
+		# Based on thyids/hakios-xiaomi-munch 908d271. Fill in English non-string
+		# resources missing from the Simplified Chinese localizations (ZH_IME=1 only:
+		# each linked file is written again into the RAM system image).
+		[ "${ZH_IME:-0}" = 1 ] && python3 - sysroot <<'PYTHON'
+import os
+import sys
+
+linked = 0
+for root, dirs, files in os.walk(sys.argv[1]):
+    english = os.path.join(root, 'en.lproj')
+    has_english = 'en.lproj' in dirs and not os.path.islink(english)
+    if not has_english and not any(name.endswith('.loctable') for name in files):
+        continue
+    fallback = []
+    if has_english:
+        with os.scandir(english) as resources:
+            fallback = [entry for entry in resources
+                        if entry.is_file(follow_symlinks=False)
+                        and not entry.name.endswith(('.strings', '.stringsdict'))]
+    for locale in ('zh_CN.lproj', 'zh-Hans.lproj'):
+        localized = os.path.join(root, locale)
+        if os.path.islink(localized):
+            continue
+        os.makedirs(localized, exist_ok=True)
+        for entry in fallback:
+            try:
+                os.link(entry.path, os.path.join(localized, entry.name))
+            except FileExistsError:
+                continue
+            linked += 1
+print(f'zh_CN: linked {linked} fallback resources')
+PYTHON
 	fi
 	# zlib where it saves room, as Apple keeps the root (a small file whole in its attribute): 5.4 GB of
 	# files in 2.5 GB, what fits into the phone's RAM beside Darwin

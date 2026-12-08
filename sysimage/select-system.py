@@ -31,6 +31,7 @@ The whole root is 7.9 GB and the kernel on the phone has about 4 GB of RAM for e
     for all languages: they are how CoreFoundation knows which languages a bundle has, and
     without them every string comes out as its key.
 """
+import os
 import re
 import stat
 import sys
@@ -111,6 +112,22 @@ SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
 KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB',
              'zh_CN', 'zh-Hans', 'zh_Hans', 'zh_TW', 'zh-Hant', 'zh_Hant', 'zh_HK', 'zh-HK')
 
+# Based on thyids/hakios-xiaomi-munch 908d271. Keep the English and Chinese IME
+# data and its common script assets while leaving other keyboard data trimmed.
+LINGUISTIC_DATA = 'System/Library/LinguisticData/'
+LINGUISTIC_LANG = {'en', 'zh', 'zh-Hans', 'zh-Hant', 'Hans', 'Hant', 'Latn', 'root'}
+
+
+def kept_linguistic_data(path):
+    # ZH_IME=1 only: about 255 MiB more in the RAM system image
+    if os.environ.get('ZH_IME') != '1' or not path.startswith(LINGUISTIC_DATA):
+        return False
+    top = path[len(LINGUISTIC_DATA):].split('/', 1)[0]
+    if top.startswith('RequiredAssets_') and top.endswith('.bundle'):
+        top = top[len('RequiredAssets_'):-len('.bundle')]
+        return top in LINGUISTIC_LANG
+    return top in LINGUISTIC_LANG or top == 'Info.plist'
+
 
 def entries(listing):
     """Yield one dict per entry of a 7z technical listing."""
@@ -149,6 +166,8 @@ def mode_bits(text):
 
 
 def wanted_file(path, size):
+    if kept_linguistic_data(path):
+        return True
     lproj = re.search(r'/([^/]+)\.lproj/', path)
     if lproj and lproj.group(1) not in KEEP_LANG:
         return False
@@ -202,7 +221,8 @@ def main():
             keep = wanted_file(path, size)
         elif stat.S_ISLNK(mode):
             # a symlink costs nothing: keep every one that lives where we take anything at all
-            keep = '/' not in path or path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX)
+            keep = '/' not in path or kept_linguistic_data(path) or \
+                (path.startswith(WHOLE) and not path.startswith(SKIP_PREFIX))
         else:
             # (the sound plug-ins' too: Library/Audio is skipped but for AUDIO, and without its en.lproj the
             # virtual audio device's port names came out NULL -- mediaserverd died naming the microphone)

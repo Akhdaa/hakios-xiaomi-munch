@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **824 arguments**: 633 read by the kernel, 36 by the loader, 220 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **828 arguments**: 637 read by the kernel, 36 by the loader, 220 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -437,7 +437,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `speaker_probe` | K | `hakios.munch_speaker.c`, `hakios.speaker.c` | `CONFIG_SPEAKER_PROBE` |  |
 | `virtio_sound` | K | `hakios.virtio_sound.c` | `CONFIG_VIRTIO_SOUND` |  |
 
-## Cameras (13)
+## Cameras (14)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -447,6 +447,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cam_fake_fps` | K | `hakios.camera.c` | `CONFIG_CAM_FAKE_FPS` |  |
 | `cam_frames` | K | `hakios.camera.c` | `CONFIG_CAM_FRAMES` |  |
 | `cam_gain` | K | `hakios.camera.c` | `CONFIG_CAM_GAIN` |  |
+| `cam_imx582` | K | `hakios.camera.c` | `CONFIG_CAM_IMX582` |  |
 | `cam_keep_mb` | K | `hakios.camera.c` | `CONFIG_CAM_KEEP_MB` |  |
 | `cam_mode` | K | `hakios.camera.c` | `CONFIG_CAM_MODE` |  |
 | `cam_pattern` | K | `hakios.camera.c` | `CONFIG_CAM_PATTERN` |  |
@@ -455,7 +456,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cam_shutter` | K | `hakios.camera.c` | `CONFIG_CAM_SHUTTER` |  |
 | `cam_vblank` | K | `hakios.camera.c` | `CONFIG_CAM_VBLANK` |  |
 
-## Touch and buttons (29)
+## Touch and buttons (32)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -469,6 +470,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `press_power_n` | K | `hakios.buttons.c` | `CONFIG_PRESS_POWER_N` |  |
 | `screen_capture` | KL | `hakios.input.c`, `hakios.munch_flip.c`, `loader.c` | `CONFIG_SCREEN_CAPTURE` |  |
 | `syssleep` | K | `(patch)`, `GenericARMPE.cpp`, `hakios.buttons.c`, `hakios.cpufreq.c` | `CONFIG_SYSSLEEP` |  |
+| `touch_confirm` | K | `hakios.munch_touch.c` | `CONFIG_TOUCH_CONFIRM` |  |
 | `touch_crc0` | K | `hakios.munch_touch.c` | `CONFIG_TOUCH_CRC0` |  |
 | `touch_dark` | K | `hakios.munch_touch.c` | `CONFIG_TOUCH_DARK` |  |
 | `touch_dark_stop` | K | `hakios.munch_touch.c` | `CONFIG_TOUCH_DARK_STOP` |  |
@@ -476,9 +478,11 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `touch_edge` | K | `hakios.munch_touch.c` | `CONFIG_TOUCH_EDGE` |  |
 | `touch_exit` | K | `hakios.input.c` | `CONFIG_TOUCH_EXIT` |  |
 | `touch_flip` | K | `hakios.goodix.c`, `hakios.munch_touch.c` | `CONFIG_TOUCH_FLIP` |  |
+| `touch_ghost` | K | `hakios.munch_touch.c` | `CONFIG_TOUCH_GHOST` |  |
 | `touch_guard` | K | `hakios.input.c` | `CONFIG_TOUCH_GUARD` |  |
 | `touch_lift` | K | `hakios.goodix.c`, `hakios.munch_touch.c` | `CONFIG_TOUCH_LIFT` |  |
 | `touch_lift_ms` | K | `hakios.goodix.c`, `hakios.munch_touch.c` | `CONFIG_TOUCH_LIFT_MS` |  |
+| `touch_min_area` | K | `hakios.munch_touch.c` | `CONFIG_TOUCH_MIN_AREA` |  |
 | `touch_poll_us` | K | `hakios.goodix.c`, `hakios.munch_touch.c` | `CONFIG_TOUCH_POLL_US` |  |
 | `touch_rate` | K | `hakios.goodix.c` | `CONFIG_TOUCH_RATE` |  |
 | `touch_read_ctrl` | K | `hakios.munch_touch.c` | `CONFIG_TOUCH_READ_CTRL` |  |

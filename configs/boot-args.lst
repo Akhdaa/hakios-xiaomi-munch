@@ -118,6 +118,7 @@ cam_fake_fps	k
 cam_frames	k
 cam_gain	k
 cam_gather	u
+cam_imx582	k
 cam_keep_mb	k
 cam_mode	k
 cam_pattern	k
@@ -700,6 +701,7 @@ torch	kl
 torch_idle	k
 torch_max_s	k
 torch_secs	k
+touch_confirm	k
 touch_crc0	k
 touch_dark	k
 touch_dark_stop	k
@@ -707,10 +709,12 @@ touch_dummy	k
 touch_edge	k
 touch_exit	k
 touch_flip	k
+touch_ghost	k
 touch_guard	k
 touch_lat	ku
 touch_lift	k
 touch_lift_ms	k
+touch_min_area	k
 touch_poll_us	k
 touch_rate	k
 touch_read_ctrl	k

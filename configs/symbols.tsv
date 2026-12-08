@@ -112,6 +112,7 @@ CAM_FAKE_FPS	arg	cam_fake_fps	Cameras	k	hakios.camera.c
 CAM_FRAMES	arg	cam_frames	Cameras	k	hakios.camera.c	
 CAM_GAIN	arg	cam_gain	Cameras	k	hakios.camera.c	
 CAM_GATHER	arg	cam_gather	User space	u	camera_device.c	
+CAM_IMX582	arg	cam_imx582	Cameras	k	hakios.camera.c	Select the Munch IMX582 rear sensor at 4000x3000 with cam=5
 CAM_KEEP_MB	arg	cam_keep_mb	Cameras	k	hakios.camera.c	
 CAM_MODE	arg	cam_mode	Cameras	k	hakios.camera.c	
 CAM_PATTERN	arg	cam_pattern	Cameras	k	hakios.camera.c	
@@ -673,6 +674,7 @@ TORCH	arg	torch	Haptics and torch	kl	hakios.torch.c,loader.c	a look, reading onl
 TORCH_IDLE	arg	torch_idle	User space	k	hakios.munch_torch.c	
 TORCH_MAX_S	arg	torch_max_s	Haptics and torch	k	hakios.munch_torch.c,hakios.torch.c	
 TORCH_SECS	arg	torch_secs	Haptics and torch	k	hakios.munch_torch.c,hakios.torch.c	
+TOUCH_CONFIRM	arg	touch_confirm	Touch and buttons	k	hakios.munch_touch.c	Require 2 to 5 agreeing reports with touch_ghost=1
 TOUCH_CRC0	arg	touch_crc0	Touch and buttons	k	hakios.munch_touch.c	1 accepts complete zero-CRC FT3658U frames. 2 also tries shifted or idle-tail frames. Default 0.
 TOUCH_DARK	arg	touch_dark	Touch and buttons	k	hakios.munch_touch.c	Use at least 50 ms between screen-off polls when the latch is enabled
 TOUCH_DARK_STOP	arg	touch_dark_stop	Touch and buttons	k	hakios.munch_touch.c	1 pauses FT3658U reports while blanked and touch detection is disabled. Default 0.
@@ -680,10 +682,12 @@ TOUCH_DUMMY	arg	touch_dummy	Touch and buttons	k	hakios.munch_touch.c	Override th
 TOUCH_EDGE	arg	touch_edge	Touch and buttons	k	hakios.munch_touch.c	Latch falling edges in TLMM between polls
 TOUCH_EXIT	arg	touch_exit	Touch and buttons	k	hakios.input.c	
 TOUCH_FLIP	arg	touch_flip	Touch and buttons	k	hakios.goodix.c,hakios.munch_touch.c	
+TOUCH_GHOST	arg	touch_ghost	Touch and buttons	k	hakios.munch_touch.c	Enable FT3658U ghost filtering, IRQ-driven idle reads, and charger noise suppression
 TOUCH_GUARD	arg	touch_guard	Touch and buttons	k	hakios.input.c	
 TOUCH_LAT	arg	touch_lat	GPU and display	ku	HakiosMetalCA.m,MiniIOMobileFramebuffer.cpp,eagl.c,eagl_app.c,hakios.goodix.c,hakios.gpu.cpp,hakios.input.c,hakios.munch_touch.c,inject.c,inject_sb.c	a line for every wait of a program's for the GPU that took a millisecond or more ("tl: f KIND US at US"), for telling apart what holds a frame up
 TOUCH_LIFT	arg	touch_lift	Touch and buttons	k	hakios.goodix.c,hakios.munch_touch.c	
 TOUCH_LIFT_MS	arg	touch_lift_ms	Touch and buttons	k	hakios.goodix.c,hakios.munch_touch.c	
+TOUCH_MIN_AREA	arg	touch_min_area	Touch and buttons	k	hakios.munch_touch.c	Require contact area of at least 0 to 15 with touch_ghost=1
 TOUCH_POLL_US	arg	touch_poll_us	Touch and buttons	k	hakios.goodix.c,hakios.munch_touch.c	
 TOUCH_RATE	arg	touch_rate	Touch and buttons	k	hakios.goodix.c	the chip reports twice as often (Xiaomi's game mode; 240 otherwise)
 TOUCH_READ_CTRL	arg	touch_read_ctrl	Touch and buttons	k	hakios.munch_touch.c	Override the FT3658U report read control byte. Default 0xA0. 0x80 reads without CRC.
