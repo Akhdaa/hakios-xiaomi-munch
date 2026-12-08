@@ -480,7 +480,7 @@ MUNCH_MODEM_M3_RETRY_MS	arg	munch_modem_m3_retry_ms	User space	k	hakios.munch_x5
 MUNCH_MODEM_M3_STRICT	arg	munch_modem_m3_strict	User space	k	hakios.munch_pcie2.c,hakios.munch_x55.c	Require M3 before PCIe suspend (default 0 with wake held)
 MUNCH_MODEM_M3_WAIT_MS	arg	munch_modem_m3_wait_ms	User space	k	hakios.munch_pcie2.c,hakios.munch_x55.c	Wait for the M3 transition.
 MUNCH_MODEM_MANIFEST	arg	munch_modem_manifest	User space	k	hakios.munch_modem.c	
-MUNCH_MODEM_MISSION_CYCLE	arg	munch_modem_mission_cycle	User space	k	hakios.munch_pcie2.c,hakios.munch_x55.c	Cycle PCIe after AMSS at level 7 (default 1, 0 keeps the original link)
+MUNCH_MODEM_MISSION_CYCLE	arg	munch_modem_mission_cycle	User space	k	hakios.munch_pcie2.c,hakios.munch_x55.c	
 MUNCH_MODEM_MSI	arg	munch_modem_msi	User space	k	hakios.munch_modem.c	
 MUNCH_MODEM_ONLINE	arg	munch_modem_online	User space	k	hakios.munch_x55.c	
 MUNCH_MODEM_ONLINE_PREP	arg	munch_modem_online_prep	User space	k	hakios.munch_x55.c	

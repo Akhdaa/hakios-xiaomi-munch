@@ -4486,7 +4486,7 @@ hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsi
 	const char *failure = NULL;
 	uint32_t restart_seconds = 10;
 	uint32_t dump = 0;
-	uint32_t live_handoff = 0, mission_cycle = 1, early_cycle = 0;
+	uint32_t live_handoff = 0, mission_cycle = 0, early_cycle = 0;
 	bool restartable;
 
 	/* munch_modem_restart_secs=10  Accept a post-Sahara restart within this many seconds. Zero disables detection. */
@@ -4497,7 +4497,7 @@ hakios_munch_x55_sahara(vm_offset_t bar, const uint8_t *sbl, uint64_t size, unsi
 	/* munch_modem_done_cycle=1  Opt in to the immediate Sahara DONE cycle (default 0). */
 	PE_parse_boot_argn("munch_modem_done_cycle", &early_cycle, sizeof(early_cycle));
 	x55_done_cycle_enabled = level == 7 && early_cycle == 1 && done_cycle != NULL;
-	/* munch_modem_mission_cycle=1  Cycle PCIe after AMSS at level 7 (default 1, 0 keeps the original link). */
+	/* munch_modem_mission_cycle=0  1 cycles PCIe (M3, D3hot, PME_Turn_Off/L23, PERST) after AMSS at level 7; default 0 keeps the AMSS link in L0 (run135: the X55 often never answers PME_Turn_Off, then never relinks). */
 	x55_mission_l0 = false;
 	if (!PE_parse_boot_argn("munch_modem_mission_cycle", &mission_cycle, sizeof(mission_cycle))) {
 		/* munch_modem_live_handoff=1  Keep the live AMSS link with the legacy SIM profile L0 vote. */

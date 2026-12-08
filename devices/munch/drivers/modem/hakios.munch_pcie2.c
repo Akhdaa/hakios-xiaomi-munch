@@ -77,7 +77,7 @@ extern uint64_t kvtophys(vm_offset_t va);
 /* pcie2_mhi=2 (or pcie2_cc=1): native AppleBaseband / CommCenter bridge mode */
 static uint32_t pcie2_mhi_mode = 2;
 static uint32_t pcie2_done_cycle_on;
-static uint32_t pcie2_mission_cycle_on = 1;
+static uint32_t pcie2_mission_cycle_on;
 static uint32_t pcie2_sahara_echo_mode;
 static bool mhi_amss_event, mhi_mission_wake_held;
 static uint64_t mhi_done_at;
@@ -17628,7 +17628,7 @@ hakios_munch_pcie2_start(void)
 	PE_parse_boot_argn("munch_modem_impl2_dump", &munch_modem_impl2_dump, sizeof(munch_modem_impl2_dump));
 	/* munch_modem_done_cycle=1  Opt in to the immediate Sahara DONE cycle (default 0). */
 	PE_parse_boot_argn("munch_modem_done_cycle", &pcie2_done_cycle_on, sizeof(pcie2_done_cycle_on));
-	/* munch_modem_mission_cycle=1  Cycle PCIe after AMSS at level 7 (default 1, 0 keeps the original link). */
+	/* munch_modem_mission_cycle=0  1 cycles PCIe (M3, D3hot, PME_Turn_Off/L23, PERST) after AMSS at level 7; default 0 keeps the AMSS link in L0 (run135: the X55 often never answers PME_Turn_Off, then never relinks). */
 	PE_parse_boot_argn("munch_modem_mission_cycle", &pcie2_mission_cycle_on, sizeof(pcie2_mission_cycle_on));
 	/* munch_modem_sahara_echo_mode=1  Echo modes 1 and 3 on continuation HELLO (default 0 selects image transfer). */
 	PE_parse_boot_argn("munch_modem_sahara_echo_mode", &pcie2_sahara_echo_mode, sizeof(pcie2_sahara_echo_mode));
