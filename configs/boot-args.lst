@@ -135,6 +135,7 @@ cam_stats	u
 cam_tone	u
 cam_vblank	k
 cblog	u
+cc_d22	u
 cc_fade	u
 cell_ipv4_guard	k
 clock_floor	k

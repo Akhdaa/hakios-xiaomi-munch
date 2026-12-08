@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **828 arguments**: 637 read by the kernel, 36 by the loader, 220 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **829 arguments**: 637 read by the kernel, 36 by the loader, 221 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -15,6 +15,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `bb_state` | 1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0. |
 | `blk_wfe` | 1 enables an event-stream wait in the loader's block mailbox loop. Default 0. |
 | `ca_metal` | 1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0. |
+| `cc_d22` | 1 hooks CommCenter's hardware configuration getter to answer D22/D53g (thyme). Default 0: it crashed CommCenter on munch. |
 | `corenfc` | Core NFC service is enabled when nfc=2. Set 0 to disable the service. |
 | `corenfc_ndef` | 1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0. |
 | `disp_census` | 1 logs frame delivery while the panel sleeps and measures panel wake time. Default 0. |
@@ -710,7 +711,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs` | LU | `init.c`, `loader.c` | `CONFIG_UFS` |  |
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 
-## User space (251)
+## User space (252)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -750,6 +751,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cam_stats` | U | `camera_device.c` | `CONFIG_CAM_STATS` |  |
 | `cam_tone` | U | `camera_device.c` | `CONFIG_CAM_TONE` |  |
 | `cblog` | U | `inject.c` | `CONFIG_CBLOG` |  |
+| `cc_d22` | U | `munch_commcenter_dsds.c` | `CONFIG_CC_D22` |  |
 | `cc_fade` | U | `inject_sb.c` | `CONFIG_CC_FADE` |  |
 | `cpu_suspend` | K | `psci_smp.c` | `CONFIG_CPU_SUSPEND` |  |
 | `cpu_suspend_min` | K | `psci_smp.c` | `CONFIG_CPU_SUSPEND_MIN` |  |

@@ -67,6 +67,29 @@ dsds_enabled(void)
 	return cached;
 }
 
+/*
+ * cc_d22=1: also hook GsmRadioPersonality::getDeviceHardwareConfiguration() (thyme 741c659). Off by default:
+ * on munch run129 CommCenter died with SIGBUS (address 0x4) right after the getter answered D22, five times
+ * in a row, which left Settings > Cellular blank and let *#06# be dialled.
+ */
+static bool
+d22_hook_enabled(void)
+{
+	char args[1024] = "";
+	size_t len = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return false;
+	}
+	args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
+	for (char *p = strstr(args, "cc_d22="); p; p = strstr(p + 1, "cc_d22=")) {
+		if ((p == args || p[-1] == ' ') && p[7] == '1') {
+			return true;
+		}
+	}
+	return false;
+}
+
 __attribute__((visibility("hidden"))) void munch_commcenter_console(const char *message);
 
 /* CommCenter's stderr goes nowhere: lines go to the console, or to the
@@ -345,7 +368,8 @@ hook_personality_create(void)
 	bool hw_separate_page = (hw_page != page);
 	bool hw_hooked = false;
 
-	if (*hw_slot >= (uintptr_t)cache_base && *hw_slot < (uintptr_t)cache_base + cache_len) {
+	if (d22_hook_enabled() &&
+	    *hw_slot >= (uintptr_t)cache_base && *hw_slot < (uintptr_t)cache_base + cache_len) {
 		if (!hw_separate_page || vm_protect(mach_task_self(), hw_page, vm_page_size, FALSE,
 		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) {
 			real_get_hw_config = (const char *(*)(void *))*hw_slot;
@@ -360,5 +384,5 @@ hook_personality_create(void)
 	(void)vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
 	say_raw(hw_hooked
 	    ? "hakios.commcenter: hooked GsmRadioPersonality::create -> hwConfig=28, getDeviceHardwareConfiguration -> D22\n"
-	    : "hakios.commcenter: hooked GsmRadioPersonality::create -> hwConfig=28 (hwConfig getter left alone)\n");
+	    : "hakios.commcenter: hooked GsmRadioPersonality::create -> hwConfig=28 (hwConfig getter left alone, cc_d22=1 hooks it)\n");
 }

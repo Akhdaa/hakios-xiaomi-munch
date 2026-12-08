@@ -227,6 +227,7 @@ MUNCH_FEATURE_ARGS = {
     "bb_state": "1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0.",
     "blk_wfe": "1 enables an event-stream wait in the loader's block mailbox loop. Default 0.",
     "ca_metal": "1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0.",
+    "cc_d22": "1 hooks CommCenter's hardware configuration getter to answer D22/D53g (thyme). Default 0: it crashed CommCenter on munch.",
     "corenfc": "Core NFC service is enabled when nfc=2. Set 0 to disable the service.",
     "corenfc_ndef": "1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0.",
     "disp_census": "1 logs frame delivery while the panel sleeps and measures panel wake time. Default 0.",
