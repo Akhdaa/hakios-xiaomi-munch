@@ -16551,6 +16551,31 @@ pcie2_pm_cycle(bool mission)
 		if (mission && !android_pm && !ready) {
 			return ETIMEDOUT;
 		}
+		/*
+		 * munch_modem_l23_abort=1 (default): without L23 ready the link never left L0, so do not cut it.
+		 * Runs 122/124/126/128/131: once the first PME_Turn_Off went unanswered no later round was
+		 * answered either (15 tried in run131), and the retrain after PERST only reached
+		 * Polling.Compliance -- the X55 was lost for the run. Abort the suspend instead: the endpoint
+		 * back to D0, its bus mastering and the L1SS timer back, and M0 on the same link.
+		 */
+		/* munch_modem_l23_abort=1  Abort mission PM, keeping the link, when PME_Turn_Off gets no L23 ready (0: old PERST cycle). */
+		uint32_t l23_abort = 1;
+
+		PE_parse_boot_argn("munch_modem_l23_abort", &l23_abort, sizeof(l23_abort));
+		if (mission && android_pm && !ready && l23_abort != 0 && mhi_link_up()) {
+			bool d0 = pcie2_endpoint_power(0, android_pm);
+
+			wr(CONF + 4, endpoint_command | 6);
+			wr(DBI + 4, root_command | 6);
+			hakios_munch_pcie2_l1ss_timer(pcie2_register(PARF), true);
+			mhi_done_trace(d0 ? "PME_Turn_Off unanswered: suspend aborted, link kept, endpoint D0" :
+			    "PME_Turn_Off unanswered: suspend aborted, D0 not confirmed", rd(DBI + 0x80));
+			if (d0 && mhi_link_up()) {
+				pcie2_link_ready = true;
+				return 0;
+			}
+			/* D0 failed: fall through to the old controller cycle. */
+		}
 	} else if (mission) {
 		return ENXIO;
 	}

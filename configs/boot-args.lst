@@ -487,6 +487,7 @@ munch_modem_impl	klu
 munch_modem_impl2_dump	k
 munch_modem_ipv6	ku
 munch_modem_keep	k
+munch_modem_l23_abort	k
 munch_modem_l23_rounds	k
 munch_modem_live_handoff	k
 munch_modem_loc	ku
