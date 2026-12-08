@@ -259,11 +259,17 @@ static const struct sensor_hw sensor_munch_wide = {
 	.name = "wide (OV64B40)", .tab = "camera-munch-ov64b40.tab", .bus_name = "CCI 0 master 0",
 	.regs = REGS_OV16, .bayer = 3, .chip = "OV64B40", .gain_unity = 0x100, .gain_max = 0x800,
 };
+/* Based on thyids/hakios-xiaomi-munch 908d271. The Ofilm on table sets both
+ * orientation bits (0x0101 = 3), turning the module's BGGR order into RGGB. */
+static const struct sensor_hw sensor_munch_imx582 = {
+	.name = "wide (IMX582)", .tab = "camera-imx582.tab", .bus_name = "CCI 0 master 0",
+	.regs = REGS_SMIA, .bayer = 0, .chip = "IMX582", .gain_unity = 0x100, .gain_max = 0x800,
+};
 static const struct sensor_hw sensor_munch_front = {
 	.name = "front (IMX596)", .tab = "camera-munch-imx596.tab", .bus_name = "CCI 1 master 1",
 	.regs = REGS_SMIA, .bayer = 0, .chip = "IMX596", .gain_unity = 0x100, .gain_max = 0x800,
 };
-extern bool hakios_munch_camera_stream_start(vm_offset_t, uint64_t, uint32_t, uint32_t, unsigned) __attribute__((weak));
+extern bool hakios_munch_camera_stream_start(vm_offset_t, uint64_t, uint32_t, uint32_t, unsigned, bool) __attribute__((weak));
 extern void hakios_munch_camera_stream_stop(void) __attribute__((weak));
 extern void hakios_munch_camera_stream_status(bool *, bool *) __attribute__((weak));
 extern void hakios_munch_camera_stream_queue(uint64_t) __attribute__((weak));
@@ -272,6 +278,8 @@ extern bool hakios_munch_camera_stream_exposure(uint32_t, uint32_t, uint32_t) __
 extern void hakios_munch_camera_stream_focus(uint32_t) __attribute__((weak));
 extern uint32_t hakios_munch_camera_focus_position(uint32_t *, uint32_t *) __attribute__((weak));
 static bool munch_live;
+/* cam_imx582=1  Select the Munch IMX582 rear sensor at 4000x3000 with cam=5. Default 0. */
+static uint32_t cam_imx582;
 
 static const struct sensor_hw *hw = &sensors[0];
 static unsigned hw_index;
@@ -1127,7 +1135,11 @@ static void
 select_sensor(unsigned i)
 {
 	hw_index = i;
-	hw = munch_live ? (i == 2 ? &sensor_munch_front : &sensor_munch_wide) : munch ? &sensor_munch_macro : &sensors[i];
+	if (munch_live) {
+		hw = i == 2 ? &sensor_munch_front : cam_imx582 ? &sensor_munch_imx582 : &sensor_munch_wide;
+	} else {
+		hw = munch ? &sensor_munch_macro : &sensors[i];
+	}
 	cci_bus.name = hw->bus_name;
 	cci_bus.sda = hw->sda;
 	cci_bus.scl = hw->scl;
@@ -1143,7 +1155,7 @@ ctab_load(void)
 
 	ctab = (const struct ctab_head *)hakios_image_file("fw", hw->tab, &ctab_size, NULL);
 	if (ctab == NULL || ctab_size < sizeof(*ctab) || memcmp(ctab->magic, "RWCTAB02", 8) != 0 || ctab->modes == 0 ||
-	    ctab->modes > 16) {
+	    ctab->modes > 16 || ctab_size - sizeof(*ctab) < ctab->modes * sizeof(*ctab_modes)) {
 		say("camera: no %s (RWCTAB02) in fw/ of the small image (made from fw-camera/ when it is built)\n", hw->tab);
 		ctab = NULL;
 		return false;
@@ -1153,14 +1165,14 @@ ctab_load(void)
 	ctab_power = (const uint8_t *)(ctab_modes + ctab->modes);
 	at = ctab_power;
 	for (int p = 0; p < 2; p++) {
-		if (at + 12 > end) {
+		if (end - at < 12 || *(const uint32_t *)(at + 8) > (size_t)(end - at - 12) / sizeof(struct ctab_entry)) {
 			ctab = NULL;
 			return false;
 		}
 		at += 12 + *(const uint32_t *)(at + 8) * sizeof(struct ctab_entry);
 	}
 	ctab_tables = at;
-	if (ctab_tables + 4 > end) {
+	if (end - ctab_tables < 4) {
 		ctab = NULL;
 		return false;
 	}
@@ -3338,7 +3350,8 @@ capture_sensor(void)
 #define PLACE_SPARE             (256u << 10)    /* room after each frame: some come longer than the mode's lines */
 #define IDLE_MS                 1000
 #define FRAME_TIMEOUT_MS        1500
-#define EXPOSURE_MARGIN         40
+/* The Ofilm IMX582 module reserves 48 frame lines and accepts at least six exposure lines. */
+#define EXPOSURE_MARGIN         (hw == &sensor_munch_imx582 ? 48u : 40u)
 #define GAIN_UNITY              (hw->gain_unity)
 #define GAIN_MAX                (hw->gain_max)
 #define FRAME_LINES_MAX         0xfff0
@@ -3391,9 +3404,10 @@ static void
 exposure_limits(uint32_t *lines, uint32_t *gain, uint32_t *frame_lines)
 {
 	uint32_t shortest = darwin_mode->frame_length;
+	uint32_t minimum = hw == &sensor_munch_imx582 ? 6u : 4u;
 
 	*gain = *gain < GAIN_UNITY ? GAIN_UNITY : *gain > GAIN_MAX ? GAIN_MAX : *gain;
-	*lines = *lines < 4 ? 4 : *lines > FRAME_LINES_MAX - EXPOSURE_MARGIN ? FRAME_LINES_MAX - EXPOSURE_MARGIN : *lines;
+	*lines = MAX(minimum, MIN(FRAME_LINES_MAX - EXPOSURE_MARGIN, *lines));
 	if (*frame_lines == 0) {
 		*frame_lines = *lines + EXPOSURE_MARGIN > shortest ? *lines + EXPOSURE_MARGIN : shortest;
 	}
@@ -3567,7 +3581,8 @@ darwin_start(void)
 		return true;
 	}
 	if (munch_live) {
-		if (!hakios_munch_camera_stream_start(ring, ring_bytes, RAW10_STRIDE(darwin_mode->width), darwin_mode->height, hw_index)) {
+		if (!hakios_munch_camera_stream_start(ring, ring_bytes, RAW10_STRIDE(darwin_mode->width), darwin_mode->height, hw_index,
+		    hw == &sensor_munch_imx582)) {
 			return false;
 		}
 	} else if (!power_up() || !healthy() || !read_chip_id() || !sensor_table("init") || !sensor_table(darwin_res()) || !healthy() ||
@@ -4205,7 +4220,7 @@ darwin_select(unsigned index, uint32_t mode_n)
 		return false;
 	}
 	if (munch_live) {
-		mode_n = index == 2 ? 1 : 2;
+		mode_n = hw == &sensor_munch_wide ? 2 : 1;
 		if (ctab->modes <= mode_n) {
 			return false;
 		}
@@ -4225,6 +4240,10 @@ darwin_select(unsigned index, uint32_t mode_n)
 	}
 	darwin_mode_n = mode_n;
 	darwin_mode = &ctab_modes[mode_n];
+	if (hw == &sensor_munch_imx582 && (darwin_mode->width != 4000 || darwin_mode->height != 3000)) {
+		say("camera: IMX582 mode %u must be 4000x3000\n", mode_n);
+		return false;
+	}
 	if (darwin_mode->lanes < 1 || darwin_mode->lanes > (darwin_mode->cphy ? 3u : 4u) || darwin_mode->data_type != RAW10_DT ||
 	    darwin_mode->width % 4 != 0 || darwin_mode->fps_milli == 0 || darwin_mode->frame_length == 0 ||
 	    /* (a frame_length not above the margin makes `frame_length - EXPOSURE_MARGIN' wrap; sides over 16384 make the
@@ -4438,6 +4457,9 @@ hakios_camera_init(void)
 	    hakios_munch_camera_stream_stop != NULL && hakios_munch_camera_stream_status != NULL &&
 	    hakios_munch_camera_stream_queue != NULL && hakios_munch_camera_stream_faulted != NULL &&
 	    hakios_munch_camera_stream_exposure != NULL;
+	if (munch_live) {
+		PE_parse_boot_argn("cam_imx582", &cam_imx582, sizeof(cam_imx582));
+	}
 	if (munch && !fake && !munch_live) {
 		/* (this driver's pins, PMICs and clocks are another phone's: on this one they would be written blind) */
 		printf("camera: cam=%u refused: on the POCO F4 this driver makes only cam=5 cam_fake=1's chart; its hardware is "
