@@ -122,6 +122,7 @@ munch_qc3_next(unsigned pulses, unsigned uv)
 }
 
 #ifndef MUNCH_CHARGE_HOST_TEST
+#include <sys/hakios.munch_cp.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
@@ -139,9 +140,10 @@ extern bool hakios_munch_spmi_write(uint16_t reg, const uint8_t *bytes, unsigned
 extern bool hakios_munch_pd_prepare(void);
 extern bool hakios_munch_pd_tracking(void);
 extern bool hakios_munch_pd_stop(bool detach);
-extern int hakios_munch_pd_poll(bool allowed, bool vbus, unsigned *mv, unsigned *ma);
+extern int hakios_munch_pd_poll(bool allowed, bool vbus, const struct munch_cp_battery *battery,
+    unsigned *mv, unsigned *ma);
 
-unsigned hakios_munch_charge_poll(bool fresh, bool hold, int battery_mv, int temp);
+unsigned hakios_munch_charge_poll(const struct munch_cp_battery *battery);
 void hakios_munch_charge_stop(void);
 void hakios_munch_charge_enable_qc(void);
 void hakios_munch_charge_enable_pd(void);
@@ -167,11 +169,11 @@ enum {
 };
 
 static struct {
-	bool ready, active, hold, resume, have_enable, configured, fault, adc, adc_cal;
+	bool ready, active, resume, have_enable, configured, fault, adc, adc_cal;
 	bool apsd_retried, apsd_timed_out, measured, petting, vbus_5v, pd_enabled, pd_ready;
 	uint8_t port;
 	unsigned rp, icl, fcc, fv, bus_mv;
-	int battery_mv, temp;
+	struct munch_cp_battery battery;
 	uint64_t attach_ms, measure_ms, pet_ms, cleanup_ms, check_5v_ms;
 } charge;
 
@@ -452,6 +454,37 @@ hakios_munch_charge_pd_vbus(unsigned mv)
 	       usb_adc(ADC_USB_VOLTAGE, &uv) && uv >= 8550000 && uv <= 9350000;
 }
 
+/* smblib_set_usb_pd_allowed_voltage(): continuous allowance while the buck is suspended. */
+bool
+hakios_munch_charge_pps_transition(unsigned mv)
+{
+	bool off = put(CHGR_ENABLE, 1, 0);
+	bool suspend = put(USB_SUSPEND, 1, 1);
+	bool freq = set_switcher(mv);
+	bool allowance = put(ADAPTER_ALLOW, 0x0f, 8);
+
+	charge.configured = false;
+	return off && suspend && freq && allowance;
+}
+
+bool
+hakios_munch_charge_pps_vbus(unsigned mv)
+{
+	unsigned uv;
+
+	return usb_adc(ADC_USB_VOLTAGE, &uv) && uv + 450000 >= mv * 1000 &&
+	       uv <= mv * 1000 + 250000;
+}
+
+bool
+hakios_munch_charge_pps_tx_ok(void)
+{
+	unsigned rp;
+	bool sink, legacy, unsafe;
+
+	return typec_rp(&rp, &sink, &legacy, &unsafe) && sink && !legacy && !unsafe && rp == 3000;
+}
+
 /* smblib_hvdcp_exit_config(): force 5 V before disabling detection and rerunning APSD. */
 static bool
 qc_stop(void)
@@ -494,8 +527,8 @@ qc_poll(uint64_t now, unsigned status, unsigned port, unsigned *icl, unsigned *b
 		return true;
 	}
 	if (qc.phase == QC_IDLE) {
-		if (charge.hold || !(status & APSD_DONE) || !(port & PORT_DCP) ||
-		    munch_charge_fcc(charge.temp, charge.battery_mv, 3200) == 0) {
+		if (charge.battery.hold || !(status & APSD_DONE) || !(port & PORT_DCP) ||
+		    munch_charge_fcc(charge.battery.temp_dc, charge.battery.mv, 3200) == 0) {
 			return true;
 		}
 		if (!bus_is_5v()) {
@@ -515,8 +548,8 @@ qc_poll(uint64_t now, unsigned status, unsigned port, unsigned *icl, unsigned *b
 		qc.deadline = now + 2000;
 		qc.next = now + 100;
 	}
-	if (qc.phase == QC_ON && !charge.hold &&
-	    munch_charge_fcc(charge.temp, charge.battery_mv, 3200) != 0) {
+	if (qc.phase == QC_ON && !charge.battery.hold &&
+	    munch_charge_fcc(charge.battery.temp_dc, charge.battery.mv, 3200) != 0) {
 		if (now >= qc.next) {
 			if (!usb_adc(ADC_USB_VOLTAGE, &uv) || uv < 8550000 || uv > 9350000) {
 				*icl = 500;
@@ -547,7 +580,7 @@ qc_poll(uint64_t now, unsigned status, unsigned port, unsigned *icl, unsigned *b
 		}
 		return true;
 	}
-	if (charge.hold || munch_charge_fcc(charge.temp, charge.battery_mv, 3200) == 0) {
+	if (charge.battery.hold || munch_charge_fcc(charge.battery.temp_dc, charge.battery.mv, 3200) == 0) {
 		return qc_fallback(now, "battery hold");
 	}
 	if (now >= qc.deadline) {
@@ -638,12 +671,13 @@ safe_output(bool detach)
 	bool off = put(CHGR_ENABLE, 1, 0);
 	bool hv = qc_stop();
 	bool pd_freq = !hakios_munch_charge_pd_connected() || set_switcher(5000);
+	bool cp_owns_input = hakios_munch_pd_holds_charger();
 	bool pd = !charge.pd_ready || hakios_munch_pd_stop(detach);
 	bool detect = put(DETECT_CFG, 0x64, 0);
 	bool allow = put(ADAPTER_ALLOW, 0x0f, 1);
 	bool icl = set_param(USB_ICL, 500, 0, 5000, 50);
 	bool mode = set_icl_override(HW_AUTO);
-	bool input = put(USB_SUSPEND, 1, !detach);
+	bool input = put(USB_SUSPEND, 1, !detach || (cp_owns_input && !pd));
 
 	return off && hv && pd_freq && pd && detect && allow && input && icl && mode;
 }
@@ -651,9 +685,25 @@ safe_output(bool detach)
 void
 hakios_munch_charge_stop(void)
 {
+	lck_mtx_lock(&hakios_munch_usb_power_lock);
 	if (charge.active && !safe_output(false)) {
 		printf("munch-charge: loader return: PMIC shutdown incomplete\n");
 	}
+	lck_mtx_unlock(&hakios_munch_usb_power_lock);
+}
+
+void
+hakios_munch_charge_cp_thermal_stop(void)
+{
+	lck_mtx_lock(&hakios_munch_usb_power_lock);
+	if (hakios_munch_pd_holds_charger()) {
+		charge.fault = true;
+		charge.cleanup_ms = charge_now() + 1000;
+		if (!safe_output(false)) {
+			printf("munch-cp: thermal shutdown incomplete\n");
+		}
+	}
+	lck_mtx_unlock(&hakios_munch_usb_power_lock);
 }
 
 static void
@@ -689,9 +739,9 @@ static bool
 charge_profile(unsigned port, unsigned rp, unsigned icl, unsigned bus_mv, uint64_t now)
 {
 	/* Keep the standalone PMIC within the board's normal 3.2 A envelope and available input power. */
-	unsigned budget = charge.battery_mv > 0 ? (uint64_t)bus_mv * icl * 9 / (10 * charge.battery_mv) : 0;
-	unsigned fcc = charge.hold ? 0 : munch_charge_fcc(charge.temp, charge.battery_mv, MIN(budget, 3200U));
-	unsigned fv = munch_charge_fv(charge.temp);
+	unsigned budget = charge.battery.mv > 0 ? (uint64_t)bus_mv * icl * 9 / (10 * charge.battery.mv) : 0;
+	unsigned fcc = charge.battery.hold ? 0 : munch_charge_fcc(charge.battery.temp_dc, charge.battery.mv, MIN(budget, 3200U));
+	unsigned fv = munch_charge_fv(charge.battery.temp_dc);
 	bool changed = !charge.configured || port != charge.port || rp != charge.rp ||
 	    icl != charge.icl || bus_mv != charge.bus_mv;
 	bool update = changed || fcc != charge.fcc || fv != charge.fv;
@@ -709,7 +759,7 @@ charge_profile(unsigned port, unsigned rp, unsigned icl, unsigned bus_mv, uint64
 		charge.measured = false;
 	}
 	printf("munch-charge: port %#x Rp %u mA ICL %u mA FCC %u mA FV %u mV%s\n",
-	    port, rp, icl, fcc, fv, charge.hold ? " held" : "");
+	    port, rp, icl, fcc, fv, charge.battery.hold ? " held" : "");
 	charge.configured = true;
 	charge.port = port;
 	charge.rp = rp;
@@ -734,7 +784,7 @@ hakios_munch_charge_sink_allowed(void)
 }
 
 static unsigned
-charge_poll_locked(bool fresh, bool hold, int battery_mv, int temp)
+charge_poll_locked(const struct munch_cp_battery *battery)
 {
 	static bool tried;
 	uint8_t usb, apsd[2];
@@ -743,10 +793,8 @@ charge_poll_locked(bool fresh, bool hold, int battery_mv, int temp)
 	bool vbus, have_typec, pd_cable;
 	uint64_t now = charge_now();
 
-	if (fresh) {
-		charge.hold = hold;
-		charge.battery_mv = battery_mv;
-		charge.temp = temp;
+	if (battery != NULL) {
+		charge.battery = *battery;
 	}
 	if (!tried) {
 		tried = true;
@@ -834,13 +882,21 @@ charge_poll_locked(bool fresh, bool hold, int battery_mv, int temp)
 		icl = 500;
 	}
 	if ((pd_cable && qc.phase == QC_IDLE) || hakios_munch_charge_pd_connected()) {
-		bool allowed = pd_cable && !charge.hold &&
-		    munch_charge_fcc(charge.temp, charge.battery_mv, 3200) != 0;
-		int result = hakios_munch_pd_poll(allowed, vbus, &bus_mv, &icl);
+		bool allowed = pd_cable && !charge.battery.hold &&
+		    munch_charge_fcc(charge.battery.temp_dc, charge.battery.mv, 3200) != 0;
+		struct munch_cp_battery cp_battery = charge.battery;
+
+		/* Respect the enable state inherited from firmware in the direct path too. */
+		cp_battery.hold |= !charge.resume;
+		int result = hakios_munch_pd_poll(allowed,
+		    vbus && (pd_cable || !hakios_munch_pd_holds_charger()), &cp_battery, &bus_mv, &icl);
 
 		if (result < 0) {
 			charge_fault(now, "PD recovery failed");
 			return 50;
+		}
+		if (hakios_munch_pd_holds_charger()) {
+			return 2;
 		}
 		if (!vbus && result == 0) {
 			return 50;
@@ -891,10 +947,10 @@ charge_poll_locked(bool fresh, bool hold, int battery_mv, int temp)
 	return hakios_munch_charge_pd_connected() ? 2 : 50;
 }
 unsigned
-hakios_munch_charge_poll(bool fresh, bool hold, int battery_mv, int temp)
+hakios_munch_charge_poll(const struct munch_cp_battery *battery)
 {
 	lck_mtx_lock(&hakios_munch_usb_power_lock);
-	unsigned interval = charge_poll_locked(fresh, hold, battery_mv, temp);
+	unsigned interval = charge_poll_locked(battery);
 	lck_mtx_unlock(&hakios_munch_usb_power_lock);
 	return interval;
 }

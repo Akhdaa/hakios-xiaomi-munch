@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **829 arguments**: 637 read by the kernel, 36 by the loader, 221 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **831 arguments**: 639 read by the kernel, 36 by the loader, 221 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -711,7 +711,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs` | LU | `init.c`, `loader.c` | `CONFIG_UFS` |  |
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 
-## User space (252)
+## User space (254)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -753,6 +753,8 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cblog` | U | `inject.c` | `CONFIG_CBLOG` |  |
 | `cc_d22` | U | `munch_commcenter_dsds.c` | `CONFIG_CC_D22` |  |
 | `cc_fade` | U | `inject_sb.c` | `CONFIG_CC_FADE` |  |
+| `charge_cp` | K | `hakios.munch_battery.c` | `CONFIG_CHARGE_CP` |  |
+| `charge_cp_mw` | K | `hakios.munch_battery.c` | `CONFIG_CHARGE_CP_MW` |  |
 | `cpu_suspend` | K | `psci_smp.c` | `CONFIG_CPU_SUSPEND` |  |
 | `cpu_suspend_min` | K | `psci_smp.c` | `CONFIG_CPU_SUSPEND_MIN` |  |
 | `dl_max` | U | `inject_sb.c` | `CONFIG_DL_MAX` |  |

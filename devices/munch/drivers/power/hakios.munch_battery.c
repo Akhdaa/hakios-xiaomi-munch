@@ -34,6 +34,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
+#include <sys/hakios.munch_cp.h>
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -74,7 +75,7 @@ extern void hakios_adsp_stop(void);
 
 extern lck_mtx_t hakios_munch_usb_power_lock;
 extern bool hakios_munch_charge_sink_allowed(void);
-extern unsigned hakios_munch_charge_poll(bool fresh, bool hold, int battery_mv, int temp);
+extern unsigned hakios_munch_charge_poll(const struct munch_cp_battery *battery);
 extern void hakios_munch_charge_stop(void);
 extern void hakios_munch_charge_enable_qc(void);
 extern void hakios_munch_charge_enable_pd(void);
@@ -243,10 +244,14 @@ extern void hakios_munch_charger_look(void);
 extern void hakios_munch_charger_keep(bool keep_current, bool limit, bool hold);
 
 static bool
-sink_power_allowed(void)
+sink_power_allowed(bool *pump_active)
 {
 	lck_mtx_lock(&hakios_munch_usb_power_lock);
 	bool allowed = hakios_munch_charge_sink_allowed();
+
+	if (pump_active != NULL) {
+		*pump_active = hakios_munch_pd_pump_active();
+	}
 	lck_mtx_unlock(&hakios_munch_usb_power_lock);
 	return allowed;
 }
@@ -381,6 +386,29 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	if (charge_typec && charge_pd) {
 		hakios_munch_charge_enable_pd();
 	}
+	/*
+	 * charge_cp=1  Enable the master pump over USB PD PPS on munch. Default 0.
+	 * charge_cp_mw=20000  Set the PPS cap in decimal mW. Clamp below 5000 and refuse above 20000.
+	 */
+	char charge_cp[4], charge_cp_mw[24];
+	unsigned cp_mw = 0;
+
+	if (PE_parse_boot_arg_str("charge_cp", charge_cp, sizeof(charge_cp)) && strcmp(charge_cp, "1") == 0) {
+		cp_mw = MUNCH_CP_MAX_MW;
+		if (PE_parse_boot_arg_str("charge_cp_mw", charge_cp_mw, sizeof(charge_cp_mw))) {
+			cp_mw = strlen(charge_cp_mw) < sizeof(charge_cp_mw) - 1 ?
+			    munch_cp_power_limit(charge_cp_mw) : 0;
+		}
+		if (cp_mw == 0) {
+			printf("munch-cp: charge_cp_mw refused (expected decimal mW up to 20000)\n");
+		}
+	}
+	if (cp_mw != 0) {
+		charge_typec = 1;
+		hakios_munch_charge_enable_pd();
+		hakios_munch_pd_cp_limit(cp_mw);
+	}
+	const unsigned gauge_ms = cp_mw != 0 ? MUNCH_CP_SAMPLE_MS : 1000;
 	if (charge_limit < 50 || charge_limit > 100) {
 		charge_limit = 0;
 	}
@@ -390,8 +418,8 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	if (stop_percent != 0) {
 		printf("battery: munch: the run ends at %u%% or less with the charge going out (battery_stop)\n", stop_percent);
 	}
-	printf("battery: munch: the fuel gauge (bq27z561 at %#x, I2C by hand on gpio%u/%u), read every %u s; nothing written to gauge\n",
-	    GAUGE, PIN_SDA, PIN_SCL, charge_typec ? 1 : 10);
+	printf("battery: munch: the fuel gauge (bq27z561 at %#x, I2C by hand on gpio%u/%u), read every %s; nothing written to gauge\n",
+	    GAUGE, PIN_SDA, PIN_SCL, cp_mw != 0 ? "500 ms" : charge_typec ? "1 s" : "10 s");
 	for (unsigned tick = 0, reports = 0;; tick++) {
 		uint16_t v[9];
 		uint8_t input = 0, port = 0, state = 0;
@@ -400,7 +428,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 		uint64_t sample_deadline = 0;
 
 		if (charge_typec) {
-			clock_interval_to_deadline(1000, NSEC_PER_MSEC, &sample_deadline);
+			clock_interval_to_deadline(gauge_ms, NSEC_PER_MSEC, &sample_deadline);
 		}
 		reads++;
 		valid = gauge_sample(v) && v[0] <= 100;
@@ -413,13 +441,17 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 				bool gauge_ok = valid && v[1] >= 2500 && v[1] <= 5000;
 
 				pmic = hakios_munch_charger(&input, &port, &state);
-				bool plugged = pmic && sink_power_allowed() && ((input & USBIN_PLUGIN) != 0 ||
+				bool plugged = pmic && sink_power_allowed(NULL) && ((input & USBIN_PLUGIN) != 0 ||
 				    (charge_typec && hakios_munch_charge_pd_connected()));
 				bool hold = battery_charge_limit(gauge_ok, v, pmic, plugged);
 
 				if (charge_typec) {
-					poll_ms = hakios_munch_charge_poll(true, hold, gauge_ok ? v[1] : 0,
-					    gauge_ok ? (int)v[3] - 2731 : 0);
+					const struct munch_cp_battery battery = {
+						.mv = gauge_ok ? v[1] : 0, .soc = gauge_ok ? v[0] : 100,
+						.temp_dc = gauge_ok ? (int)v[3] - 2731 : 0,
+						.ma = gauge_ok ? (int16_t)v[2] : 0, .hold = hold,
+					};
+					poll_ms = hakios_munch_charge_poll(&battery);
 				} else if (!pmic || plugged) {
 					charger_keep(charge_keep != 0, true, hold);
 				}
@@ -432,7 +464,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 			if (failures <= 3 || failures % 30 == 0) {
 				printf("battery: munch: the gauge did not answer (%llu of %llu reads failed)\n", failures, reads);
 			}
-		} else if (!charge_typec || tick % 10 == 0) {
+		} else if (!charge_typec || tick % (10000 / gauge_ms) == 0) {
 			struct hakios_battery_state b;
 			int16_t current = (int16_t)v[2];
 			bool discharging = v[4] & STATUS_DISCHARGING, full = v[4] & STATUS_FULL;
@@ -446,10 +478,16 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 			b.present = 1;
 			if (pmic || hakios_munch_charger(&input, &port, &state)) {
 				/* the charger's own word: plugged in, and charging while it is in trickle, pre-charge, full current or taper */
+				bool pump_active = false;
+
 				state &= 7;
-				b.external = (input & USBIN_PLUGIN) != 0 && sink_power_allowed();
-				b.status = !b.external ? 2 : state == CHARGER_TERMINATED || full ? 4 :
-				    state >= CHARGER_TRICKLE && state <= CHARGER_TAPER ? 1 : 3;
+				b.external = (input & USBIN_PLUGIN) != 0 && sink_power_allowed(&pump_active);
+				if (b.external && pump_active) {
+					b.status = full ? 4 : current > 0 ? 1 : 3;
+				} else {
+					b.status = !b.external ? 2 : state == CHARGER_TERMINATED || full ? 4 :
+					    state >= CHARGER_TRICKLE && state <= CHARGER_TAPER ? 1 : 3;
+				}
 				b.usb_type = !b.external ? 0 : port & (PORT_DCP | PORT_QC2 | PORT_QC3) ? 2 : port & PORT_CDP ? 3 :
 				    port & PORT_SDP ? 1 : 5;
 				/* (what the port is allowed to give by its kind, not a measurement: there is no ADC read here) */
@@ -484,7 +522,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 			if (!charge_typec || mach_absolute_time() >= sample_deadline) {
 				break;
 			}
-			poll_ms = hakios_munch_charge_poll(false, false, 0, 0);
+			poll_ms = hakios_munch_charge_poll(NULL);
 		} while (mach_absolute_time() < sample_deadline);
 	}
 }

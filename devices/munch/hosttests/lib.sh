@@ -8,6 +8,8 @@ HT_TESTS="psci_sleep_test gic_v3_irq_test buttons_test cpufreq_sleep_test batter
 HT_SOURCES="xnu/files/osfmk/arm64/psci_smp.c xnu/files/osfmk/arm64/psci_smp.h xnu/files/osfmk/arm64/gic_v3_irq.c
 	drivers/input/hakios.buttons.c drivers/power/hakios.cpufreq.c drivers/power/hakios.battery.cpp
 	xnu/files/bsd/sys/hakios.input.h xnu/files/bsd/sys/hakios.version.h"
+HT_CP_SOURCES="devices/munch/drivers/power/hakios.munch_cp.c devices/munch/drivers/power/hakios.munch_pd.c
+	xnu/files/bsd/sys/hakios.munch_cp.h"
 # the kernel's headers they include, each a stand-in that includes the fake kernel
 HT_STUBS="mach/mach_types.h mach/vm_types.h kern/clock.h kern/cpu_number.h kern/debug.h kern/kalloc.h kern/misc_protos.h
 	kern/processor.h kern/sched_prim.h kern/simple_lock.h kern/kern_types.h kern/thread_call.h kern/thread.h kern/timer_queue.h kern/locks.h
@@ -21,10 +23,21 @@ HT_CC=${CC:-cc}
 HT_CXX=${CXX:-c++}
 HT_NICE="nice -n 19"            # (the owner's rule: keep this computer's CPU light)
 
+ht_has_cp() {
+	if [ "$1" = worktree ]; then
+		test -f "$HT_ROOT/xnu/files/bsd/sys/hakios.munch_cp.h"
+	else
+		git -C "$HT_ROOT" cat-file -e "$1:xnu/files/bsd/sys/hakios.munch_cp.h" 2>/dev/null
+	fi
+}
+
 # ht_sources DIR WHAT: the overlay's files under DIR/src; WHAT is "worktree" or a revision (HEAD, a hash ...)
 ht_sources() {
-	local dir=$1 what=$2 f
-	for f in $HT_SOURCES; do
+	local dir=$1 what=$2 f sources=$HT_SOURCES
+	if ht_has_cp "$what"; then
+		sources="$sources $HT_CP_SOURCES"
+	fi
+	for f in $sources; do
 		mkdir -p "$dir/src/$(dirname "$f")"
 		if [ "$what" = worktree ]; then
 			cp "$HT_ROOT/$f" "$dir/src/$f" || return 1

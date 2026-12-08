@@ -132,6 +132,8 @@ CBLOG	arg	cblog	User space	u	inject.c	CoreBrightness's own words on the console
 CC_D22	arg	cc_d22	User space	u	munch_commcenter_dsds.c	0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1.
 CC_FADE	arg	cc_fade	User space	u	inject_sb.c	
 CELL_IPV4_GUARD	arg	cell_ipv4_guard	Cellular	k	hakios.cell.c	route only IPv4 unicast, validate local DHCP, and refresh changed leases (upstream 41e9deb0 and 95e2d6d2)
+CHARGE_CP	arg	charge_cp	User space	k	hakios.munch_battery.c	Enable the master pump over USB PD PPS on munch
+CHARGE_CP_MW	arg	charge_cp_mw	User space	k	hakios.munch_battery.c	Set the PPS cap in decimal mW. Clamp below 5000 and refuse above 20000
 CLOCK_FLOOR	arg	clock_floor	CPU, memory and boot	k	GenericARMPE.cpp	
 CORENFC	arg	corenfc	NFC and sensors	u	corenfc_server.m	Core NFC service is enabled when nfc=2. Set 0 to disable the service.
 CORENFC_NDEF	arg	corenfc_ndef	NFC and sensors	u	corenfc_server.m	1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0.

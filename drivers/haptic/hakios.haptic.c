@@ -86,6 +86,8 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
+extern void hakios_munch_se15_lock(void) __attribute__((weak));
+extern void hakios_munch_se15_unlock(void) __attribute__((weak));
 
 static vm_offset_t tlmm;
 static uint32_t level;
@@ -310,6 +312,9 @@ static uint32_t taken_cfg[2], taken_io[2];
 static bool
 bus_take(void)
 {
+	if (board == &board_munch && hakios_munch_se15_lock != NULL) {
+		hakios_munch_se15_lock();
+	}
 	taken_cfg[0] = rd(GPIO_CFG(PIN_SDA));
 	taken_cfg[1] = rd(GPIO_CFG(PIN_SCL));
 	taken_io[0] = rd(GPIO_IO(PIN_SDA));
@@ -322,6 +327,9 @@ bus_take(void)
 		wr(GPIO_IO(PIN_SCL), taken_io[1] & 2);
 		wr(GPIO_CFG(PIN_SDA), taken_cfg[0]);
 		wr(GPIO_CFG(PIN_SCL), taken_cfg[1]);
+		if (board == &board_munch && hakios_munch_se15_unlock != NULL) {
+			hakios_munch_se15_unlock();
+		}
 		say("haptic: the I2C bus is not at rest (gpio%u reads %u, gpio%u reads %u): not touched\n", PIN_SDA,
 		    level_of(PIN_SDA), PIN_SCL, level_of(PIN_SCL));
 		return false;
@@ -336,6 +344,9 @@ bus_give_back(void)
 	wr(GPIO_IO(PIN_SCL), taken_io[1] & 2);
 	wr(GPIO_CFG(PIN_SDA), taken_cfg[0]);
 	wr(GPIO_CFG(PIN_SCL), taken_cfg[1]);
+	if (board == &board_munch && hakios_munch_se15_unlock != NULL) {
+		hakios_munch_se15_unlock();
+	}
 }
 
 #define AW_ADDRESS              0x5a

@@ -138,6 +138,8 @@ cblog	u
 cc_d22	u
 cc_fade	u
 cell_ipv4_guard	k
+charge_cp	k
+charge_cp_mw	k
 clock_floor	k
 corenfc	u
 corenfc_ndef	u

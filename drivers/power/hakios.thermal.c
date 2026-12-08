@@ -61,6 +61,7 @@
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -71,6 +72,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
 extern void loader_return(void);
 extern void hakios_munch_torch_stop(void) __attribute__((weak));
+extern void hakios_munch_charge_cp_thermal_stop(void) __attribute__((weak));
 extern void hakios_var_save_on_return(void);
 extern void hakios_adreno_stop(void);
 extern void hakios_wifi_stop(void);
@@ -222,6 +224,16 @@ int
 hakios_thermal_max_mc(void)
 {
 	return thermal_max_mc;
+}
+
+/* The charge pump requires live pressure and stops on the emergency trip. */
+static int charge_pressure = -1;
+int hakios_thermal_charge_pressure(void);
+
+int
+hakios_thermal_charge_pressure(void)
+{
+	return os_atomic_load(&charge_pressure, relaxed);
 }
 
 static thread_call_t call;
@@ -471,12 +483,14 @@ look(void)
 		strikes = 0;
 		critical_since = 0;
 		thermal_pressure = MAX(thermal_pressure, level);
+		os_atomic_store(&charge_pressure, -1, relaxed);
 		if (battery_hot) {
 			goto check_stop;
 		}
 		return;
 	}
 	thermal_pressure = level;
+	os_atomic_store(&charge_pressure, level, relaxed);
 	strlcpy(thermal_list, list, sizeof(thermal_list));
 	strlcpy(thermal_hottest, sensors[hot].name, sizeof(thermal_hottest));
 	thermal_max_mc = hottest * 100;
@@ -521,6 +535,10 @@ check_stop:
 
 	if (!stopping && (battery_hot || rise_exit || chip_exit)) {
 		stopping = true;
+		os_atomic_store(&charge_pressure, 4, relaxed);
+		if (hakios_munch_charge_cp_thermal_stop != NULL) {
+			hakios_munch_charge_cp_thermal_stop();
+		}
 		if (thermal_control && (thermal_rise_stop != 0 || thermal_battery_stop != 0)) {
 			for (unsigned d = 0; d < THERMAL_DOMAINS; d++) {
 				bool lowered;

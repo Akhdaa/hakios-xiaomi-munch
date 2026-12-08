@@ -4,6 +4,7 @@ driver MUNCH_BATTERY
 	file    bsd/dev/hakios.munch_battery.c
 	file    bsd/dev/hakios.munch_charger.c
 	file    bsd/dev/hakios.munch_pd.c
+	file    bsd/dev/hakios.munch_cp.c
 	help    the POCO F4's TI bq27z561 fuel gauge on QUP 2's serial engine 16, read every 10 s, read only, to the battery driver
 	help    (battery=1; battery_stop=<percent> ends the run before the battery is flat, whatever is plugged in)
 	requires BATTERY BUTTONS MUNCH_TOUCH
