@@ -18,7 +18,7 @@ static struct {
 } voice;
 static thread_call_t voice_switch_call;
 static bool voice_switch_wanted;
-#include "munch_alt_voice_audio_control.inc"
+#include "../sys/hakios.munch_call.h"       /* relative: IOKit includes this file too */
 
 /* Filesystem work runs on a thread call: neither bb_lock nor the modem's
  * MHI/QRTR/data service thread may wait for the persistent /var filesystem. */
@@ -33,7 +33,6 @@ static void voice_check_switch(thread_call_param_t, thread_call_param_t)
     IOLockLock(bb_lock);
     voice_switch_wanted = enabled;
     IOLockUnlock(bb_lock);
-    uva_work();
 }
 
 static void voice_schedule_switch(void)
@@ -146,8 +145,15 @@ static void voice_note(const char *direction, const struct cbq_result &r, const 
 {
     if ((r.service != 3 && r.service != 9) || !cbd_sdu_ok(p, n)) return;
     if (r.service == 3) { voice_nas(p, n); return; }
-    if (!voice.enabled) return;
     uint32_t message = cbd_rd16(p + 3);
+    if (munch_call_stage() >= 2 && p[0] == 4 && message == 0x2e) {
+        uint32_t size = 0;
+        const uint8_t *list = cbd_find(p, n, 0x01, &size);
+        if (list && size && size == 1u + 7u * list[0]) {
+            munch_call_status(list + 1, list[0], r.channel + 1u);
+        }
+    }
+    if (!voice.enabled) return;
     VOICE_LOG("%s ch %u cid %u port 0x%x type %u msg 0x%x txn %u error 0x%x t %u\n",
         direction, r.channel, r.cid, r.local_port, p[0], message, cbd_rd16(p + 1),
         p[0] == 2 ? cbd_error(p, n) : 0u, bb_now_ms());
@@ -176,7 +182,6 @@ static void voice_note(const char *direction, const struct cbq_result &r, const 
             if (ends[1u + j * 3u] == c[0]) reason = cbd_rd16(ends + 2u + j * 3u);
         VOICE_LOG("call-id %u state %u type %u direction %u RAT %u end-reason %d (-1 absent)\n",
             c[0], c[1], c[2], c[3], c[4], reason);
-        uva_call_state(c);
     }
 }
 

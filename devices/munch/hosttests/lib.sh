@@ -49,6 +49,14 @@ ht_has_dsu() {
 	fi
 }
 
+ht_has_voice_apr() {
+	if [ "$1" = worktree ]; then
+		test -f "$HT_ROOT/xnu/files/bsd/dev/munch_call_session.inc"
+	else
+		git -C "$HT_ROOT" cat-file -e "$1:xnu/files/bsd/dev/munch_call_session.inc" 2>/dev/null
+	fi
+}
+
 # ht_sources DIR WHAT: the overlay's files under DIR/src; WHAT is "worktree" or a revision (HEAD, a hash ...)
 ht_sources() {
 	local dir=$1 what=$2 f sources=$HT_SOURCES
@@ -60,6 +68,9 @@ ht_sources() {
 	fi
 	if ht_has_dsu "$what"; then
 		sources="$sources $HT_DSU_SOURCES"
+	fi
+	if ht_has_voice_apr "$what"; then
+		sources="$sources xnu/files/bsd/sys/hakios.munch_call.h xnu/files/bsd/dev/munch_call_apr.h xnu/files/bsd/dev/munch_call_session.inc"
 	fi
 	for f in $sources; do
 		mkdir -p "$dir/src/$(dirname "$f")"

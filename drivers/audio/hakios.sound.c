@@ -1286,23 +1286,27 @@ stream_on(void)
 	       command("the session, run", APR_SVC_ASM, STREAM_PORT, ASM_SESSION_CMD_RUN_V2, run, sizeof(run), 0, NULL);
 }
 
-static void
-stream_off(void)
+static bool
+stream_off(bool strict)
 {
 	uint32_t handle = map_handle;
 
 	if (stream_open) {
-		command("the stream, closed", APR_SVC_ASM, STREAM_PORT, ASM_STREAM_CMD_CLOSE, NULL, 0, 0, NULL);
+		if (!command("the stream, closed", APR_SVC_ASM, STREAM_PORT, ASM_STREAM_CMD_CLOSE, NULL, 0, 0, NULL) &&
+		    strict) return false;
 		stream_open = false;
 	}
 	if (copp_open) {
-		command("the device path, closed", APR_SVC_ADM, (uint16_t)copp, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, 0, NULL);
+		if (!command("the device path, closed", APR_SVC_ADM, (uint16_t)copp, ADM_CMD_DEVICE_CLOSE_V5, NULL, 0, 0, NULL) &&
+		    strict) return false;
 		copp_open = false;
 	}
 	if (mapped) {
-		command("our periods, unmapped", APR_SVC_ASM, 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &handle, sizeof(handle), 0, NULL);
+		if (!command("our periods, unmapped", APR_SVC_ASM, 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &handle, sizeof(handle), 0, NULL) &&
+		    strict) return false;
 		mapped = false;
 	}
+	return true;
 }
 
 /* ---- the test tone ----------------------------------------------------------------------------------- */
@@ -1466,6 +1470,8 @@ static bool hold_allowed;                       /* the amplifiers are usable and
 static uint64_t hold_started_us;                 /* time of the first write held for an amplifier start */
 static bool feed_silence;                       /* mute or amplifier failure */
 static bool voice_hold;
+static bool call_claimed, call_feeder_parked, call_watcher_parked;
+static unsigned call_stream_epoch;
 static bool guard_on;                           /* the amplifiers are on: what the guard lets through is heard */
 static uint32_t amp_hold_ms = AMP_HOLD_DEFAULT_MS, amp_lead_ms, amp_look_ms = AMP_LOOK_DEFAULT_MS;
 
@@ -1519,6 +1525,7 @@ voice_mix(int16_t *samples)
 static uint32_t
 darwin_sink(const int16_t *frames, uint32_t count)
 {
+	if (__atomic_load_n(&call_claimed, __ATOMIC_ACQUIRE)) return count;
 	uint32_t head = ring_head, tail = __atomic_load_n(&ring_tail, __ATOMIC_ACQUIRE);
 	uint32_t room = RING_FRAMES - (head - tail), taken = count < room ? count : room;
 	uint64_t sounded = 0;
@@ -1681,7 +1688,20 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 	returned = 0;
 	uint64_t last_heartbeat = now_us();
 
+	unsigned epoch = 0;
 	while (!stopping) {
+		if (__atomic_load_n(&call_claimed, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&call_feeder_parked, true, __ATOMIC_RELEASE);
+			sleep_ms(2);
+			continue;
+		}
+		__atomic_store_n(&call_feeder_parked, false, __ATOMIC_RELEASE);
+		unsigned current = __atomic_load_n(&call_stream_epoch, __ATOMIC_ACQUIRE);
+		if (epoch != current) {
+			epoch = current;
+			returned = 0;
+			pending = (1u << PERIODS) - 1;
+		}
 		uint32_t back = returned;
 		static bool was_on;
 		bool is_on = __atomic_load_n(&guard_on, __ATOMIC_ACQUIRE);
@@ -1726,7 +1746,7 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		if (paused || (feed_wait_ms != 0 && pending == 0)) {
 			assert_wait_timeout((event_t)&returned, THREAD_UNINT, paused ? 1000 : feed_wait_ms, NSEC_PER_MSEC);
-			if (stopping || (paused ? !__atomic_load_n(&sound_paused, __ATOMIC_ACQUIRE) : returned != 0)) {
+			if (stopping || __atomic_load_n(&call_claimed, __ATOMIC_ACQUIRE) || (paused ? !__atomic_load_n(&sound_paused, __ATOMIC_ACQUIRE) : returned != 0)) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
@@ -1829,6 +1849,20 @@ watch(void)
 	guard_level(below);                     /* (from the first sample on: see guard_off()) */
 
 	while (!stopping) {
+		if (__atomic_load_n(&call_claimed, __ATOMIC_ACQUIRE)) {
+			if (!__atomic_load_n(&call_watcher_parked, __ATOMIC_RELAXED)) {
+				guard_off(false);
+				retry_powerdown = !amp_stop();
+				on = false;
+				__atomic_store_n(&call_watcher_parked, true, __ATOMIC_RELEASE);
+			}
+			sleep_ms(2);
+			continue;
+		}
+		if (__atomic_load_n(&call_watcher_parked, __ATOMIC_RELAXED)) {
+			given_up |= retry_powerdown;
+			__atomic_store_n(&call_watcher_parked, false, __ATOMIC_RELEASE);
+		}
 		uint64_t sounded = __atomic_load_n(&last_sound_us, __ATOMIC_ACQUIRE), now = now_us();
 		bool voice = __atomic_load_n(&voice_hold, __ATOMIC_ACQUIRE);
 		uint32_t extra_now, generation_now;
@@ -1959,7 +1993,8 @@ watch(void)
 			__atomic_store_n(&watcher_napping, true, __ATOMIC_RELAXED);
 			OSMemoryBarrier();
 			if (__atomic_load_n(&last_sound_us, __ATOMIC_ACQUIRE) != sounded ||
-			    voice != __atomic_load_n(&voice_hold, __ATOMIC_ACQUIRE) || stopping) {
+			    voice != __atomic_load_n(&voice_hold, __ATOMIC_ACQUIRE) ||
+			    __atomic_load_n(&call_claimed, __ATOMIC_ACQUIRE) || stopping) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
@@ -1983,6 +2018,19 @@ watch(void)
 /* ---- the whole ---------------------------------------------------------------------------------------- */
 
 static bool running, taken_down;
+
+static bool
+call_mic_enabled(void)
+{
+	/*
+	 * voice_mic=1  Claim the physical TX port for voice_audio=3. Zero tests downlink only.
+	 */
+	uint32_t mic = 1;
+	PE_parse_boot_argn("voice_mic", &mic, sizeof(mic));
+	return mic != 0;
+}
+
+#include "munch_call_sound.inc"
 
 static void
 take_down(void)
@@ -2009,8 +2057,13 @@ take_down(void)
 		if (!amp_stop()) {
 			amp_stop();
 		}
-		stream_off();
+		stream_off(false);
 		afe_off();
+		if (call_switch_taken) {
+			put(&tlmm, "receiver switch", GPIO_IO(127), call_switch_io);
+			put(&tlmm, "receiver switch", GPIO_CFG(127), call_switch_cfg);
+			call_switch_taken = false;
+		}
 		pins_off();
 		lck_mtx_lock(&hakios_smmu_lock);
 		shared_put(0);
@@ -2171,18 +2224,22 @@ sound_reserve(void)
 	if (kmem_alloc(kernel_map, &buffer, SHARED_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		buffer = 0;
 	}
-	uint32_t voice = 0, audio = 0;
+	uint32_t voice = 0, audio = 0, stage = 0;
 	PE_parse_boot_argn("munch_modem_voice", &voice, sizeof(voice));
 	PE_parse_boot_argn("munch_modem_voice_audio", &audio, sizeof(audio));
+	/*
+	 * voice_audio=0  Reserve the shared ADSP mailbox for call audio stages 1 through 3.
+	 */
+	PE_parse_boot_argn("voice_audio", &stage, sizeof(stage));
 	char flash_root[32];
-	if (voice == 1 && audio == 1 && !PE_parse_boot_arg_str("root_apfs", flash_root, sizeof(flash_root)) &&
+	if (((voice == 1 && audio == 1) || (stage >= 1 && stage <= 3)) && !PE_parse_boot_arg_str("root_apfs", flash_root, sizeof(flash_root)) &&
 	    kmem_alloc_contig(kernel_map, &voice_mailbox, HAKIOS_VOICE_MAILBOX_BYTES,
 	    PAGE_MASK, (ppnum_t)((1ull << (32 - PAGE_SHIFT)) - 1),
 	    (HAKIOS_VOICE_MAILBOX_BYTES >> PAGE_SHIFT) - 1, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		voice_mailbox = 0;
 	}
-	if (voice_mailbox != 0 && kmem_alloc_contig(kernel_map, &voice_work, VOICE_WORK_BYTES,
+	if (voice_mailbox != 0 && voice == 1 && audio == 1 && kmem_alloc_contig(kernel_map, &voice_work, VOICE_WORK_BYTES,
 	    PAGE_MASK, (ppnum_t)((1ull << (32 - PAGE_SHIFT)) - 1), 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		voice_work = 0;

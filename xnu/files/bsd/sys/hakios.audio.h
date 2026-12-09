@@ -77,6 +77,8 @@ uint32_t hakios_speaker_monitor(bool tell);
 bool hakios_munch_amp_prepare(const uint8_t *cnt, uint64_t size);    /* /fw/tfa98xx.cnt: set up, in powerdown */
 void hakios_munch_amp_slots(uint32_t bits);
 bool hakios_munch_amp_start(void);     /* operating, the samples silent: only while the MI2S clock runs */
+bool hakios_munch_amp_route(bool receiver);
+uint16_t hakios_munch_amp_call_gain(uint32_t below);
 bool hakios_munch_amp_volume(uint32_t below, uint32_t step_ms);
 bool hakios_munch_amp_healthy(void);
 void hakios_munch_amp_scale(int16_t *frames, uint32_t count);  /* stereo frames on their way to the DSP, in place */

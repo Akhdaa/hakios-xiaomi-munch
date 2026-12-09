@@ -3,6 +3,7 @@
  * The RAM system image supplies the manifest, boot images and board-local EFS.
  * The modem worker owns the link through the second Sahara pass and mission mode.
  */
+#include <sys/hakios.munch_call.h>
 #include <kern/clock.h>
 #include <kern/cpu_number.h>
 #include <kern/sched_prim.h>
@@ -855,7 +856,7 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
  * stream through it. The address the device is given is from the DT's
  * qcom,iommu-dma-addr-pool (0x20000000), as Linux's MHI gets its IOVAs.
  */
-#define SMMU_TABLE_PAGES 5u /* root, L2, two staging/pool leaves and MSI */
+#define SMMU_TABLE_PAGES 6u /* root, L2, two staging/pool leaves, MSI and voice */
 #define SMMU_BASE        0x15000000u
 #define SMMU_PTE_ADDRESS 0x0000fffffffff000ull
 #define SMMU_PTE         (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)
@@ -1278,7 +1279,14 @@ pcie2_msi_enable(void)
  * writes land in DRAM and the kernel's cacheable mapping of the same pages
  * is used once, for the clean after kmem_alloc_contig zeroed them.
  */
-#define MHI_NER         6u
+#define MHI_DEFAULT_NER 6u
+#define MHI_VOICE_NER   9u
+#define MHI_SAT_ER      4u
+#define MHI_SLPI_ER     5u
+#define MHI_VOICE_MAP_SIZE 0x200000ull
+static unsigned mhi_ner = MHI_DEFAULT_NER;
+static bool mhi_voice_sat;
+static uint64_t mhi_voice_iova, mhi_voice_used, mhi_voice_mailbox;
 #define MHI_TRES        128u
 #define MHI_PACKET      32768u
 #define MHI_POOL_SIZE   0x100000u
@@ -1304,7 +1312,7 @@ static struct {
 	vm_offset_t cached, io;
 	uint64_t iova, used;
 } mhi_pool;
-static struct mhi_event_ring mhi_events[MHI_NER];
+static struct mhi_event_ring mhi_events[MHI_VOICE_NER];
 #define MHI_CHANNELS    10u  /* 0/1 SBL Sahara; 2/3 QMI0; 4/5 IPCR; 6/7 EFS; 8/9 IP_HW0 (100/101) */
 static struct mhi_channel mhi_channels[MHI_CHANNELS];
 static volatile uint32_t *mhi_chctx, *mhi_erctx, *mhi_cmdctx, *mhi_cmdring;
@@ -1332,7 +1340,7 @@ static uint8_t mhi_sahara_stream[MHI_PACKET];
 static uint8_t mhi_sahara_packet[256];
 static uint8_t mhi_chunk[MHI_PACKET];
 static size_t mhi_sahara_pos, mhi_sahara_size;
-static const uint32_t mhi_event_counts[MHI_NER] = { 64, 128, 64, 64, 1024, 2048 };
+static const uint32_t mhi_event_counts[MHI_VOICE_NER] = { 64, 128, 64, 64, 1024, 2048, 64, 1024, 2048 };
 #define MHI_READY_MASK 0xff05u
 #define MHI_READY      0x101u
 
@@ -1518,7 +1526,8 @@ mhi_poll(void)
 	if (error) {
 		return error;
 	}
-	for (unsigned e = 0; e < MHI_NER; e++) {
+	for (unsigned e = 0; e < mhi_ner; e++) {
+		if (mhi_voice_sat && (e == MHI_SAT_ER || e == MHI_SLPI_ER)) continue;
 		struct mhi_event_ring *ring = &mhi_events[e];
 		volatile uint32_t *ctx = mhi_erctx + e * 11;
 		uint64_t producer = mhi_u64(ctx + 7);
@@ -1798,12 +1807,12 @@ mhi_contexts(void)
 	mhi_chdb = rd(MHI_BAR + 0x18);
 	mhi_erdb = rd(MHI_BAR + 0x20);
 	if ((mhi_chdb & 7) || mhi_chdb < 0xa8 || mhi_chdb > mhi_bar_size - 1024 ||
-	    (mhi_erdb & 7) || mhi_erdb < 0xa8 || mhi_erdb > mhi_bar_size - MHI_NER * 8) {
+	    (mhi_erdb & 7) || mhi_erdb < 0xa8 || mhi_erdb > mhi_bar_size - mhi_ner * 8) {
 		hakios_tl("pcie2: MHI: doorbells at %#x/%#x are not the vendor's form\n", mhi_chdb, mhi_erdb);
 		return EPROTO;
 	}
 	chctx = mhi_alloc(128 * 44, 4096);
-	erctx = mhi_alloc(MHI_NER * 44, 4096);
+	erctx = mhi_alloc(mhi_ner * 44, 4096);
 	cmdctx = mhi_alloc(44, 4096);
 	mhi_cmdring_off = mhi_alloc(MHI_TRES * 16, MHI_TRES * 16);
 	if (chctx == UINT64_MAX || erctx == UINT64_MAX || cmdctx == UINT64_MAX || mhi_cmdring_off == UINT64_MAX) {
@@ -1817,6 +1826,7 @@ mhi_contexts(void)
 	mhi_chctx_iova = mhi_pool.iova + chctx;
 	mhi_erctx_iova = mhi_pool.iova + erctx;
 	mhi_cmdctx_iova = mhi_pool.iova + cmdctx;
+	mhi_voice_iova = mhi_voice_used = mhi_voice_mailbox = 0;
 	mhi_cmdwp = 0;
 	mhi_command_wait = 0;
 	mhi_command_cc = -1;
@@ -1829,12 +1839,16 @@ mhi_contexts(void)
 
 		c[0] = (id >= 100 ? 3u : 2u) << 8;
 		c[1] = (id & 1) ? 2 : 1;
-		c[2] = id >= 100 ? id - 96 : (id < 12 ? 1 : 0);
+		c[2] = id >= 100 ? id - (mhi_voice_sat ? 93 : 96) : (id < 12 ? 1 : 0);
 	}
 
-	for (unsigned e = 0; e < MHI_NER; e++) {
+	for (unsigned e = 0; e < mhi_ner; e++) {
 		struct mhi_event_ring *ring = &mhi_events[e];
 		volatile uint32_t *c = mhi_erctx + e * 11;
+		if (mhi_voice_sat && (e == MHI_SAT_ER || e == MHI_SLPI_ER)) {
+			memset(ring, 0, sizeof(*ring));
+			continue;
+		}
 		uint64_t base = mhi_alloc(mhi_event_counts[e] * 16, mhi_event_counts[e] * 16);
 
 		if (base == UINT64_MAX) {
@@ -1848,6 +1862,11 @@ mhi_contexts(void)
 		c[0] = e == 1 ? 5u << 16 : (e >= 4 ? 1u << 16 : 0);
 		c[1] = 1;
 		c[2] = e + 1;
+		if (mhi_voice_sat && e >= 6) {
+			/* kona-mhi.dtsi: ER6 uses vector zero, IP_HW0 ER7/8 keep vectors 5/6. */
+			c[0] = e == 6 ? 0 : 5u << 16;
+			c[2] = e == 6 ? 0 : e - 2;
+		}
 		mhi_set64(c, 3, ring->base);
 		mhi_set64(c, 5, ring->count * 16);
 		mhi_set64(c, 7, ring->base);
@@ -1895,8 +1914,8 @@ mhi_contexts(void)
 		return EIO;
 	}
 	hakios_tl("pcie2: MHI: contexts: MHICFG %#x -> %#x; arming the doorbells\n", cfg,
-	    (cfg & 0xffff) | (MHI_NER << 16) | (2u << 24));
-	wr(MHI_BAR + 0x10, (cfg & 0xffff) | (MHI_NER << 16) | (2u << 24));
+	    (cfg & 0xffff) | (mhi_ner << 16) | (2u << 24));
+	wr(MHI_BAR + 0x10, (cfg & 0xffff) | (mhi_ner << 16) | (2u << 24));
 	mhi_publish();
 	for (unsigned e = 0; e < 4; e++) {
 		mhi_doorbell(mhi_erdb + e * 8, mhi_events[e].base + (uint64_t)mhi_events[e].wp * 16);
@@ -1955,8 +1974,8 @@ mhi_contexts(void)
 		}
 	}
 	mhi_stage = "channel";
-	hakios_tl("pcie2: MHI: M0, six event rings, contexts at %#llx, doorbells %#x/%#x\n",
-	    (unsigned long long)mhi_pool.iova, mhi_chdb, mhi_erdb);
+	hakios_tl("pcie2: MHI: M0, %u event rings, contexts at %#llx, doorbells %#x/%#x\n",
+	    mhi_ner, (unsigned long long)mhi_pool.iova, mhi_chdb, mhi_erdb);
 	return 0;
 }
 
@@ -1966,7 +1985,8 @@ mhi_enable_hw_events(void)
 	if (mhi_hw_events_ready) {
 		return 0;
 	}
-	for (unsigned e = 4; e < MHI_NER; e++) {
+	for (unsigned e = 4; e < mhi_ner; e++) {
+		if (mhi_voice_sat && (e == MHI_SAT_ER || e == MHI_SLPI_ER)) continue;
 		struct mhi_event_ring *ring = &mhi_events[e];
 		volatile uint32_t *ctx = mhi_erctx + e * 11;
 
@@ -1980,8 +2000,9 @@ mhi_enable_hw_events(void)
 		mhi_doorbell(mhi_erdb + e * 8, ring->base + (uint64_t)ring->wp * 16);
 	}
 	mhi_hw_events_ready = true;
-	hakios_tl("pcie2: MHI: hardware event rings ready (ER4 %u, ER5 %u)\n",
-	    mhi_events[4].count, mhi_events[5].count);
+	unsigned tx = mhi_voice_sat ? 7 : 4;
+	hakios_tl("pcie2: MHI: IP_HW0 event rings ready (ER%u %u, ER%u %u)\n",
+	    tx, mhi_events[tx].count, tx + 1, mhi_events[tx + 1].count);
 	return 0;
 }
 
@@ -2018,6 +2039,61 @@ mhi_command(uint64_t address, uint32_t length, uint32_t type, unsigned timeout_m
 		delay(1000);
 	}
 	return ETIMEDOUT;
+}
+
+/* Based on xiongnemo/hakios-alioth c370eeb, call audio by @otaviomorais (issue #7).
+ * The alternate host keeps satellite storage in a dedicated leaf of its existing modem context.
+ */
+uint64_t
+munch_call_alt_map(uint64_t physical, uint64_t size)
+{
+	if (!mhi_pool.iova || !size || ((physical | size) & 4095) ||
+	    size > MHI_VOICE_MAP_SIZE - mhi_voice_used) {
+		return 0;
+	}
+	uint64_t map_base = (mhi_pool.iova + MHI_POOL_SIZE + MHI_VOICE_MAP_SIZE - 1) & ~(MHI_VOICE_MAP_SIZE - 1);
+	if (map_base + MHI_VOICE_MAP_SIZE - 1 > mhi_win_stop) return 0;
+	uint64_t iova = map_base + mhi_voice_used;
+	if (!smmu_enter_range(iova, physical, size, SMMU_PTE)) return 0;
+	mhi_voice_iova = map_base;
+	mhi_voice_used += size;
+	return iova;
+}
+
+static uint64_t
+mhi_voice_map_mailbox(uintptr_t memory)
+{
+	if (!mhi_voice_mailbox) {
+		mhi_voice_mailbox = munch_call_alt_map(kvtophys(memory), 128u * 1024u);
+	}
+	return mhi_voice_mailbox;
+}
+
+int
+munch_call_alt_context(bool event, unsigned id, uint64_t base, uint64_t size)
+{
+	if (!mhi_voice_sat || !mhi_voice_iova || base < mhi_voice_iova || size == 0 ||
+	    base - mhi_voice_iova >= mhi_voice_used || size > mhi_voice_used - (base - mhi_voice_iova) ||
+	    (event ? id != MHI_SAT_ER : id != 50 && id != 51 && id != 70 && id != 71)) {
+		return EINVAL;
+	}
+	volatile uint32_t *ctx = event ? mhi_erctx + id * 11 : mhi_channel_context(id);
+	ctx[0] = 0;
+	ctx[1] = 0xa; /* generic offload context */
+	ctx[2] = 0;
+	mhi_set64(ctx, 3, base);
+	mhi_set64(ctx, 5, size);
+	mhi_set64(ctx, 7, 0);
+	mhi_set64(ctx, 9, 0);
+	mhi_publish();
+	return 0;
+}
+
+int
+munch_call_alt_command(unsigned id, bool start)
+{
+	if (!mhi_voice_sat || (id != 50 && id != 51 && id != 70 && id != 71)) return EINVAL;
+	return mhi_command(0, 0, id << 24 | (start ? 0x12u : 0x10u) << 16, 500);
 }
 
 static int
@@ -2675,7 +2751,7 @@ mhi_amss_dump(const char *why)
 	    rd(MHI_BAR + 0x18), rd(MHI_BAR + 0x20));
 	mhi_log_channel(14);
 	mhi_log_channel(15);
-	for (unsigned e = 0; e < MHI_NER; e++) {
+	for (unsigned e = 0; e < mhi_ner; e++) {
 		volatile uint32_t *c = mhi_erctx + e * 11;
 
 		mhi_private_trace("pcie2: AMSS: %s: ER%u rbase %#llx rlen %#llx rp %#llx wp %#llx\n",
@@ -2977,6 +3053,16 @@ mhi_servreg_answer(struct mhi_channel *out, const uint8_t *frame, size_t size,
 		mhi_private_trace("pcie2: AMSS: %s: the registry is asked message %#x (%u bytes); not answered\n",
 		    what, message_id, (unsigned)(size - header));
 		return;
+	}
+	if (munch_call_qrtr_mode()) {
+		unsigned body = mhi_qrtr_word(frame, header == 32 ? 20 : 4);
+		unsigned reply_size = body <= size - header ?
+		    munch_call_registry(message, body, answer, sizeof(answer)) : 0;
+		if (reply_size) {
+			answered = mhi_qrtr_put3_frame(reply, 1, 0x3002, node, port, answer, reply_size);
+			(void)mhi_send(out, reply, answered);
+			return;
+		}
 	}
 	value = mhi_qmi_tlv(message, size - header, 1, &value_size);
 	if (value != NULL) {
@@ -5263,6 +5349,7 @@ mhi_qrtr_note(const uint8_t *frame, size_t length, unsigned round, unsigned *mod
 {
 	unsigned header, type, service, node, port, instance;
 
+	(void)munch_call_qrtr_input(false, frame, (unsigned)length);
 	if (length >= 32 && mhi_qrtr_word(frame, 0) == 1) {
 		header = 32;
 		type = mhi_qrtr_word(frame, 4);
@@ -14518,12 +14605,12 @@ mhi_bb_data_link(struct mhi_channel *out, struct mhi_channel *in, unsigned wda_n
 		mhi_private_trace("pcie2: bridge: IP_HW0 event rings failed (%d)\n", error);
 		return error;
 	}
-	error = mhi_start_channel(8, 100, 4);
+	error = mhi_start_channel(8, 100, mhi_voice_sat ? 7 : 4);
 	if (error) {
 		mhi_private_trace("pcie2: bridge: IP_HW0 channel 100 failed (%d)\n", error);
 		return error;
 	}
-	error = mhi_start_channel(9, 101, 5);
+	error = mhi_start_channel(9, 101, mhi_voice_sat ? 8 : 5);
 	if (error) {
 		mhi_private_trace("pcie2: bridge: IP_HW0 channel 101 failed (%d)\n", error);
 		return error;
@@ -14788,6 +14875,21 @@ mhi_dsds_reply(unsigned dst, unsigned node, unsigned port, const uint8_t *body, 
 	return true;
 }
 
+static int
+mhi_voice_forward(const void *packet, unsigned bytes)
+{
+	return mhi_send(&mhi_channels[4], packet, bytes);
+}
+
+static int
+mhi_voice_codec_send(uint32_t local, uint32_t node, uint32_t port, const void *body, unsigned size)
+{
+	uint8_t packet[64];
+	unsigned type = port == 0xfffffffe ? 6 : 1;
+	size_t bytes = mhi_qrtr_put3_frame(packet, type, local, node, port, body, size);
+	return mhi_send(&mhi_channels[4], packet, bytes);
+}
+
 static void
 mhi_bb_qrtr_rx(struct mhi_channel *out, const uint8_t *frame, size_t got, unsigned *modem)
 {
@@ -14819,6 +14921,7 @@ mhi_bb_qrtr_rx(struct mhi_channel *out, const uint8_t *frame, size_t got, unsign
 		return;
 	}
 	const uint8_t *payload = frame + header;
+	if (munch_call_qrtr_input(false, frame, (unsigned)got)) return;
 	if (confirm) {
 		mhi_qrtr_resume(out, dst_port == 0xfffffffe ? 0xfffe : dst_port,
 		    src_node, src_port == 0xfffffffe ? 0xfffe : src_port);
@@ -14845,6 +14948,7 @@ mhi_bb_qrtr_rx(struct mhi_channel *out, const uint8_t *frame, size_t got, unsign
 		mhi_qrtr_announce(out, src_node, service, "bridge lookup");
 		mhi_qrtr_announce_end(out, src_node);
 	} else if (type == 1) {
+		if (munch_call_codec_input(dst_port, src_node, src_port, payload, declared)) return;
 		int hsvc = mhi_host_service(dst_port);
 
 		if (hsvc >= 0 && mhi_host_services[hsvc].service == 4096) {
@@ -15043,6 +15147,13 @@ mhi_bb_bridge_run(struct mhi_channel *out, struct mhi_channel *in, unsigned mode
 			derr = mhi_bb_data_link(out, in, wda_node, wda_port, &dl_max);
 			munch_alt_bb_link(derr == 0 ? dl_max : 0);
 		}
+		bool satellite = mhi_voice_sat && munch_call_sat_poll(true);
+		(void)munch_call_qrtr_drain(false, mhi_voice_forward);
+		unsigned codec_node, codec_port;
+		if (mhi_qrtr_service(9, &codec_node, &codec_port)) {
+			munch_call_codec_poll(codec_node, codec_port, mhi_now_us(), mhi_voice_codec_send);
+		}
+		munch_call_link(satellite, mhi_voice_map_mailbox);
 		if (munch_alt_bb_poll(mhi_bb_send, mhi_bb_release)) {
 			mhi_bb_active_at = mhi_now_us();
 		}
@@ -15088,6 +15199,10 @@ mhi_bb_bridge_run(struct mhi_channel *out, struct mhi_channel *in, unsigned mode
 	}
 	mhi_bb_data_open = false;
 	__atomic_store_n(&mhi_bb_live, 0, __ATOMIC_RELEASE);
+	munch_call_link_down();
+	munch_call_qrtr_down(false);
+	munch_call_codec_reset();
+	if (mhi_voice_sat) munch_call_sat_reset();
 	munch_alt_bb_modem_lost();
 	return error;
 }
@@ -16036,7 +16151,7 @@ mhi_amss_resume(bool mission)
 	    rd(MHI_BAR + 0x6c) != (uint32_t)(mhi_cmdctx_iova >> 32) ||
 	    rd(MHI_BAR + 0x80) != mhi_win_base || rd(MHI_BAR + 0x88) != mhi_win_stop ||
 	    rd(MHI_BAR + 0x98) != mhi_win_base || rd(MHI_BAR + 0xa0) != mhi_win_stop ||
-	    ((cfg >> 16) & 0xff) != MHI_NER;
+	    ((cfg >> 16) & 0xff) != mhi_ner;
 	int error;
 
 	if (cfg == UINT32_MAX || !mhi_amss_ready(status) || mhi_fault()) {
@@ -16057,7 +16172,7 @@ mhi_amss_resume(bool mission)
 		wr(MHI_BAR + 0x9c, 0);
 		wr(MHI_BAR + 0xa0, mhi_win_stop);
 		wr(MHI_BAR + 0xa4, 0);
-		wr(MHI_BAR + 0x10, (cfg & 0xffff) | (MHI_NER << 16) | (2u << 24));
+		wr(MHI_BAR + 0x10, (cfg & 0xffff) | (mhi_ner << 16) | (2u << 24));
 	}
 
 	/* Device wake is MHI doorbell 127, separate from PCIe WAKE#. Hold it
@@ -16084,8 +16199,9 @@ mhi_amss_resume(bool mission)
 					mhi_doorbell(wake_db, 1);
 					wake = true;
 				}
-				unsigned rings = mhi_hw_events_ready ? MHI_NER : 4;
+				unsigned rings = mhi_hw_events_ready ? mhi_ner : 4;
 				for (unsigned e = 0; e < rings; e++) {
+					if (mhi_voice_sat && (e == MHI_SAT_ER || e == MHI_SLPI_ER)) continue;
 					const struct mhi_event_ring *ring = &mhi_events[e];
 					mhi_doorbell(mhi_erdb + e * 8, ring->base + (uint64_t)ring->wp * 16);
 				}
@@ -16205,7 +16321,7 @@ mhi_amss_doorbells(void)
 	uint32_t chdb = rd(MHI_BAR + 0x18), erdb = rd(MHI_BAR + 0x20);
 
 	if (chdb < 0xa8 || chdb > mhi_bar_size - 1024 || (chdb & 7) ||
-	    erdb < 0xa8 || erdb > mhi_bar_size - MHI_NER * 8 || (erdb & 7)) {
+	    erdb < 0xa8 || erdb > mhi_bar_size - mhi_ner * 8 || (erdb & 7)) {
 		hakios_tl("pcie2: AMSS: invalid doorbell offsets %#x/%#x\n", chdb, erdb);
 		return EPROTO;
 	}
@@ -17626,6 +17742,8 @@ hakios_munch_pcie2_start(void)
 		return;
 	}
 	PE_parse_boot_argn("munch_modem_impl2_dump", &munch_modem_impl2_dump, sizeof(munch_modem_impl2_dump));
+	mhi_voice_sat = munch_call_sat_enabled();
+	mhi_ner = mhi_voice_sat ? MHI_VOICE_NER : MHI_DEFAULT_NER;
 	/* munch_modem_done_cycle=1  Opt in to the immediate Sahara DONE cycle (default 0). */
 	PE_parse_boot_argn("munch_modem_done_cycle", &pcie2_done_cycle_on, sizeof(pcie2_done_cycle_on));
 	/* munch_modem_mission_cycle=0  1 cycles PCIe (M3, D3hot, PME_Turn_Off/L23, PERST) after AMSS at level 7; default 0 keeps the AMSS link in L0 (run135: the X55 often never answers PME_Turn_Off, then never relinks). */

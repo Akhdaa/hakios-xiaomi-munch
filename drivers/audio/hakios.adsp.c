@@ -2697,6 +2697,19 @@ hakios_adsp_sat_range(uint64_t physical, uint64_t bytes)
 
 /* ---- QRTR: hello, and the services the DSP tells of (hakios.wifi.c, without ports of our own yet) ---- */
 
+#include <sys/hakios.munch_call.h>
+extern unsigned munch_call_qrtr_mode(void) __attribute__((weak));
+extern bool munch_call_qrtr_input(bool, const uint8_t *, unsigned) __attribute__((weak));
+extern bool munch_call_qrtr_drain(bool, int (*)(const void *, unsigned)) __attribute__((weak));
+extern void munch_call_qrtr_down(bool) __attribute__((weak));
+extern unsigned munch_call_registry(const uint8_t *, unsigned, uint8_t *, unsigned) __attribute__((weak));
+
+static int
+adsp_voice_forward(const void *packet, unsigned bytes)
+{
+	return glink_send(&glink.channel[CHANNEL_QRTR], packet, bytes, true);
+}
+
 #define QRTR_US                 1u
 #define QRTR_CONTROL            0xfffffffeu
 enum { QRTR_DATA = 1, QRTR_HELLO = 2, QRTR_BYE = 3, QRTR_NEW_SERVER = 4, QRTR_DEL_SERVER = 5, QRTR_DEL_CLIENT = 6, QRTR_RESUME_TX = 7,
@@ -2750,6 +2763,12 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 
 	switch (control->command) {
 	case QRTR_HELLO:
+		if (munch_call_qrtr_mode != NULL && munch_call_qrtr_mode()) {
+			struct qrtr_control registry = { .command = QRTR_NEW_SERVER,
+				.words = {64, 257, QRTR_US, 0x3002} };
+			qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, header->from_node, QRTR_CONTROL,
+			    &registry, sizeof(registry));
+		}
 		qrtr_hellos++;
 		if (qrtr_opening == qrtr_hello_answered) {
 			break;
@@ -2838,6 +2857,7 @@ qrtr_input(const uint8_t *data, uint32_t length)
 	if (qrtr_peer == 0) {
 		qrtr_peer = header.from_node;
 	}
+	if (munch_call_qrtr_input != NULL && munch_call_qrtr_input(true, data, length)) return;
 	if (header.type == QRTR_RESUME_TX) {
 		return;
 	}
@@ -2845,6 +2865,13 @@ qrtr_input(const uint8_t *data, uint32_t length)
 		struct qrtr_control resume = { .command = QRTR_RESUME_TX, .words = { header.to_node, header.to_port } };
 
 		qrtr_out_packet(QRTR_RESUME_TX, header.to_port, header.from_node, header.from_port, &resume, sizeof(resume));
+	}
+	if (header.type == QRTR_DATA && header.to_port == 0x3002 && header.to_node == QRTR_US &&
+	    munch_call_qrtr_mode != NULL && munch_call_qrtr_mode()) {
+		uint8_t reply[512];
+		unsigned bytes = munch_call_registry(data + at, header.size, reply, sizeof(reply));
+		if (bytes) qrtr_out_packet(QRTR_DATA, 0x3002, header.from_node, header.from_port, reply, bytes);
+		return;
 	}
 	if (header.to_port == QRTR_CONTROL || header.type == QRTR_HELLO || header.type == QRTR_BYE ||
 	    header.type == QRTR_NEW_SERVER || header.type == QRTR_DEL_SERVER || header.type == QRTR_NEW_LOOKUP) {
@@ -2890,7 +2917,12 @@ struct apr_header {
 	uint32_t token, opcode;
 };
 
+#include "munch_call_apr.h"
+extern bool munch_call_sat_enabled(void) __attribute__((weak));
+
 static struct hakios_apr_answer apr_answer;
+static uint8_t apr_waited_service;
+static uint16_t apr_waited_source, apr_waited_destination;
 /* oosexgang/hakios-xnu-kernel fcf45b6c, 7d0a1c85: publish only the first matching reply. */
 static LCK_MTX_DECLARE(apr_reply_lock, &adsp_lock_group);
 static uint32_t apr_waited_for, apr_waited_opcode;
@@ -2932,8 +2964,9 @@ apr_input(const uint8_t *data, uint32_t length)
 	lck_mtx_lock(&apr_reply_lock);
 	if (header.token != 0 && header.token == apr_waited_for) {
 		if (apr_answer.token == 0 &&
-		    !(satellite_enabled == 1 && header.from_service >= 9 && header.from_service <= 11 &&
-		    header.opcode == APR_BASIC_RSP_ACCEPTED) &&
+		    (apr_waited_service < 9 || apr_waited_service > 11 ||
+		    munch_call_apr_matches(&header, apr_waited_service, apr_waited_source, apr_waited_destination,
+		    apr_waited_opcode, data + header_length, payload)) &&
 		    (header.opcode != APR_BASIC_RSP_RESULT ||
 		    (payload >= 2 * sizeof(uint32_t) && memcmp(data + header_length, &apr_waited_opcode, sizeof(apr_waited_opcode)) == 0))) {
 			bzero(apr_answer.words, sizeof(apr_answer.words));
@@ -3024,6 +3057,9 @@ hakios_adsp_apr_ports(uint8_t service, uint16_t source, uint16_t destination, ui
 	lck_mtx_lock(&apr_reply_lock);
 	apr_answer.token = 0;
 	apr_waited_opcode = opcode;
+	apr_waited_service = service;
+	apr_waited_source = source;
+	apr_waited_destination = destination;
 	apr_waited_for = token;
 	lck_mtx_unlock(&apr_reply_lock);
 	error = glink_send(&glink.channel[CHANNEL_APR], packet, (uint32_t)sizeof(*header) + length, false);
@@ -3411,6 +3447,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			if (from == CHANNEL_QRTR) {
 				if (opening != qrtr_opening) {
+					if (munch_call_qrtr_down != NULL && qrtr_opening != 0) munch_call_qrtr_down(true);
 					qrtr_opening = opening;
 					qrtr_peer = 0;
 					bzero(qrtr_servers, sizeof(qrtr_servers));
@@ -3428,6 +3465,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			busy = true;
 			kfree_data(packet, sizeof(*packet) + packet->length);
 		}
+		if (munch_call_qrtr_drain != NULL) busy |= munch_call_qrtr_drain(true, adsp_voice_forward);
 		if (link_idle_ms != 0) {
 			uint32_t next_rings = doorbell.glink + doorbell.smp2p;
 			uint32_t next_kicks;
@@ -3593,6 +3631,9 @@ step_link(void)
 	if (call_control == 1 && hakios_munch_sat_input != NULL &&
 	    !PE_parse_boot_arg_str("root_apfs", flash_root, sizeof(flash_root))) {
 		PE_parse_boot_argn("munch_modem_voice_audio", &satellite_enabled, sizeof(satellite_enabled));
+	}
+	if (munch_call_sat_enabled != NULL && munch_call_sat_enabled()) {
+		satellite_enabled = 1;
 	}
 	glink.features = GLINK_INTENT_REUSE;
 	glink.agreed = glink.broken = false;

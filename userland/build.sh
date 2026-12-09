@@ -421,6 +421,13 @@ if [ "${MUNCH_VOICE:-0}" = 1 ]; then
 	mkdir -p root/lib
 	$DYN -dynamiclib -fobjc-arc -framework UIKit -framework Foundation \
 	    -install_name /redwood/lib/libhakios.munch-phone.dylib -o root/lib/libhakios.munch-phone.dylib src/munch_voice_phone.m
+	$DYN -dynamiclib -fobjc-arc -framework UIKit -framework Foundation -I../xnu/files/bsd/sys \
+	    -install_name /redwood/lib/libhakios.call-route.dylib -o root/lib/libhakios.call-route.dylib src/inject_call_route.m
+	"${LDID:-ldid}" -S root/lib/libhakios.call-route.dylib
+	if [ -z "$INJECT_SET" ]; then
+		INJECT="$INJECT
+/redwood/lib/libhakios.call-route.dylib InCallService"
+	fi
 	if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 		$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -fobjc-arc -framework Foundation -framework CallKit -framework Security \
 		    -Wl,-sectcreate,__TEXT,__info_plist,src/hk_telephony.voice-info.plist -o root/bin/munch_voice src/munch_voice.m

@@ -748,6 +748,18 @@ VBLUR	arg	vblur	GPU and display	u	eagl.c,eagl_app.c
 VIRTIO_BLK	arg	virtio_blk	Storage and APFS	k	hakios.virtio_blk.c	
 VIRTIO_INPUT	arg	virtio_input	Touch and buttons	k	hakios.virtio_input.c	
 VIRTIO_SOUND	arg	virtio_sound	Audio and battery	k	hakios.virtio_sound.c	
+VOICE_AUDIO	arg	voice_audio	Audio and battery	k	hakios.munch_x55.c,hakios.sound.c	X55 call audio stages: 1 mailbox, 2 passive MVM/CVS, 3 two-way audio
+VOICE_BELOW	arg	voice_below	User space	k	hakios.munch_x55.c	Minimum call attenuation in eighths of a dB (96 through 768)
+VOICE_CODEC_DIAG	arg	voice_codec_diag	User space	k	hakios.munch_x55.c	Subscribe to numeric QMI VOICE speech codec diagnostics
+VOICE_CVP	arg	voice_cvp	User space	k	hakios.munch_x55.c	CVP media-format API. Stage 3 requires the stereo mixer in API 2
+VOICE_MIC	arg	voice_mic	Audio and battery	k	hakios.sound.c	Claim the physical TX port for voice_audio=3
+VOICE_QRTR_FWD	arg	voice_qrtr_fwd	User space	k	hakios.munch_x55.c	Forward services and QRTR datagrams between X55 and ADSP.
+VOICE_ROUTE	arg	voice_route	User space	k	hakios.munch_x55.c	Initial output for voice_audio=3: receiver (0) or speaker (1)
+VOICE_ROUTE_IOS	arg	voice_route_ios	User space	k	hakios.munch_x55.c	Enable the receiver HAL route and InCallService Speaker toggle
+VOICE_SAT	arg	voice_sat	User space	k	hakios.munch_x55.c	Enable the ADSP mhi_sat link and the X55 offload event ring
+VOICE_SERVREG_FWD	arg	voice_servreg_fwd	User space	k	hakios.munch_x55.c	Forward only QRTR service registry (64) between X55 and ADSP.
+VOICE_VOLUME	arg	voice_volume	User space	k	hakios.munch_x55.c	Call downlink volume from 0 through 100
+VOICE_VSID	arg	voice_vsid	User space	k	hakios.munch_x55.c	Override the passive session ID. Zero follows the active line
 WALLPAPER_CACHE	arg	wallpaper_cache	User space	u	inject_sb.c	the window that shows the wallpaper rasterized by the window server (CALayer's shouldRasterize), drawn from one texture instead of composed again
 WALLPAPER_FREEZE	arg	wallpaper_freeze	User space	u	inject_sb.c	the wallpaper as one still picture
 WDS_APN_LOCAL	arg	wds_apn_local	User space	k	hakios.munch_baseband.cpp	

@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **845 arguments**: 646 read by the kernel, 41 by the loader, 226 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **857 arguments**: 658 read by the kernel, 41 by the loader, 226 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -385,7 +385,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `soc_pas_mpss` | K | `hakios.mpss.c` | `CONFIG_SOC_PAS_MPSS` |  |
 | `soc_smem` | K | `hakios.mpss.c`, `hakios.socinfo.c` | `CONFIG_SOC_SMEM` |  |
 
-## Audio and battery (58)
+## Audio and battery (60)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -447,6 +447,8 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `sound_step_pause_ms` | K | `hakios.sound.c` | `CONFIG_SOUND_STEP_PAUSE_MS` |  |
 | `speaker_probe` | K | `hakios.munch_speaker.c`, `hakios.speaker.c` | `CONFIG_SPEAKER_PROBE` |  |
 | `virtio_sound` | K | `hakios.virtio_sound.c` | `CONFIG_VIRTIO_SOUND` |  |
+| `voice_audio` | K | `hakios.munch_x55.c`, `hakios.sound.c` | `CONFIG_VOICE_AUDIO` |  |
+| `voice_mic` | K | `hakios.sound.c` | `CONFIG_VOICE_MIC` |  |
 
 ## Cameras (14)
 
@@ -729,7 +731,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  |
 
-## User space (260)
+## User space (270)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -989,6 +991,16 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `tu_debug` | U | `HakiosMetalCA.m` | `CONFIG_TU_DEBUG` |  |
 | `ui_lite` | U | `inject_sb.c` | `CONFIG_UI_LITE` |  |
 | `usb_trust_retry` | U | `usbmux.c` | `CONFIG_USB_TRUST_RETRY` |  |
+| `voice_below` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_BELOW` |  |
+| `voice_codec_diag` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_CODEC_DIAG` |  |
+| `voice_cvp` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_CVP` |  |
+| `voice_qrtr_fwd` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_QRTR_FWD` |  |
+| `voice_route` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_ROUTE` |  |
+| `voice_route_ios` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_ROUTE_IOS` |  |
+| `voice_sat` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_SAT` |  |
+| `voice_servreg_fwd` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_SERVREG_FWD` |  |
+| `voice_volume` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_VOLUME` |  |
+| `voice_vsid` | K | `hakios.munch_x55.c` | `CONFIG_VOICE_VSID` |  |
 | `wallpaper_cache` | U | `inject_sb.c` | `CONFIG_WALLPAPER_CACHE` |  |
 | `wallpaper_freeze` | U | `inject_sb.c` | `CONFIG_WALLPAPER_FREEZE` |  |
 | `wds_apn_local` | K | `hakios.munch_baseband.cpp` | `CONFIG_WDS_APN_LOCAL` |  |

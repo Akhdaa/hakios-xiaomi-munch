@@ -4680,6 +4680,7 @@ down:
 #include <sys/hakios.ipa.h>
 #include <sys/hakios.sms.h>
 #include <sys/hakios.voice.h>
+#include <sys/hakios.munch_call.h>
 #include <sys/hakios.audio.h>
 #include <sys/proc.h>
 #include <IOKit/IOBSD.h>
@@ -4731,6 +4732,53 @@ static bool qrtr_v2 = true;             /* the X55's header version, learnt from
 /* munch_modem_qrtr_rehello=1  Reply to each X55 node again after its QRTR BYE. */
 static uint32_t qrtr_rehello;
 static bool qrtr_hello_sent[4];         /* X55 app and modem nodes 2 and 3 */
+
+unsigned
+munch_call_qrtr_mode(void)
+{
+	/*
+	 * voice_qrtr_fwd=0  Forward services and QRTR datagrams between X55 and ADSP.
+	 */
+	static unsigned cached;
+	unsigned value = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (value) return value - 1;
+	uint32_t full = 0;
+	/*
+	 * voice_servreg_fwd=0  Forward only QRTR service registry (64) between X55 and ADSP.
+	 */
+	uint32_t registry = 0;
+	PE_parse_boot_argn("voice_qrtr_fwd", &full, sizeof(full));
+	PE_parse_boot_argn("voice_servreg_fwd", &registry, sizeof(registry));
+	char root[32];
+	uint32_t saved = 0;
+	PE_parse_boot_argn("var_store", &saved, sizeof(saved));
+	unsigned mode = full ? 2 : registry ? 1 : 0;
+	if (mode && (saved || PE_parse_boot_arg_str("root_apfs", root, sizeof(root)) ||
+	    PE_parse_boot_arg_str("var_hfs", root, sizeof(root)))) mode = 0;
+	__atomic_store_n(&cached, mode + 1, __ATOMIC_RELEASE);
+	return mode;
+}
+
+
+static bool
+munch_call_codec_enabled(void)
+{
+	/*
+	 * voice_codec_diag=0  Subscribe to numeric QMI VOICE speech codec diagnostics.
+	 */
+	uint32_t enabled = 0;
+	PE_parse_boot_argn("voice_codec_diag", &enabled, sizeof(enabled));
+	char root[32];
+	uint32_t saved = 0;
+	PE_parse_boot_argn("var_store", &saved, sizeof(saved));
+	return enabled == 1 && !saved && !PE_parse_boot_arg_str("root_apfs", root, sizeof(root)) &&
+	    !PE_parse_boot_arg_str("var_hfs", root, sizeof(root));
+}
+
+
+#include "munch_call_qrtr.inc"
+#include "munch_call_registry.inc"
+#include "munch_call_codec.inc"
 
 static int
 qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
@@ -4853,6 +4901,10 @@ qrtr_control(const struct qrtr_header *header, const uint32_t *w)
 		/* (to the X55's both nodes, its application processor's 2 and its MPSS's 3, as the OnePlus 8 Pro port found it must) */
 		x55_announce_tftp(2);
 		x55_announce_tftp(3);
+		if (munch_call_qrtr_mode()) {
+			const uint32_t reg[5] = { QRTR_NEW_SERVER, 64, 257, QRTR_US, 0x3002 };
+			(void)qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, node, QRTR_CONTROL, reg, sizeof(reg));
+		}
 		break;
 	}
 	case QRTR_NEW_SERVER: {
@@ -4918,6 +4970,18 @@ qrtr_control(const struct qrtr_header *header, const uint32_t *w)
 	}
 }
 
+static int
+x55_voice_forward(const void *packet, unsigned bytes)
+{
+	return hk_mhi_send(&x55_mhi, qrtr_ul, packet, bytes);
+}
+
+static int
+x55_voice_codec_send(uint32_t local, uint32_t node, uint32_t port, const void *body, unsigned size)
+{
+	return qrtr_out_packet(port == QRTR_CONTROL ? QRTR_DEL_CLIENT : QRTR_DATA, local, node, port, body, size);
+}
+
 static void
 qrtr_input(unsigned dl, const uint8_t *data, uint32_t length)
 {
@@ -4955,7 +5019,7 @@ qrtr_input(unsigned dl, const uint8_t *data, uint32_t length)
 	if (qrtr_peer == 0) {
 		qrtr_peer = h.from_node;
 	}
-	if (h.type == QRTR_RESUME_TX) {
+	if (munch_call_qrtr_input(false, data, length) || h.type == QRTR_RESUME_TX) {
 		return;
 	}
 	if (h.confirm) {
@@ -4975,6 +5039,13 @@ qrtr_input(unsigned dl, const uint8_t *data, uint32_t length)
 			return;
 		}
 		qrtr_control(&h, w);
+		return;
+	}
+	if (munch_call_codec_input(h.to_port, h.from_node, h.from_port, data + at, h.size)) return;
+	if (munch_call_qrtr_mode() && h.to_port == 0x3002) {
+		uint8_t reply[512];
+		unsigned bytes = munch_call_registry(data + at, h.size, reply, sizeof(reply));
+		if (bytes) (void)qrtr_out_packet(QRTR_DATA, 0x3002, h.from_node, h.from_port, reply, bytes);
 		return;
 	}
 	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
@@ -7952,7 +8023,7 @@ static bool sat_accepting;
 static unsigned sat_head, sat_tail;
 static struct sat_message sat_input[SAT_SLOTS];
 static uint16_t sat_seq;
-static bool sat_hello;
+static bool sat_hello, sat_alt;
 static uint8_t sat_contexts;
 static struct {
 	uint64_t physical, iova, bytes;
@@ -8010,7 +8081,8 @@ sat_map(uint64_t physical, uint64_t bytes)
 		}
 	}
 	if (sat_map_count == sizeof(sat_maps) / sizeof(sat_maps[0]) ||
-	    !hakios_munch_modem_map_satellite(page, span, &iova)) {
+	    !(sat_alt ? (iova = munch_call_alt_map(page, span)) != 0 :
+	    hakios_munch_modem_map_satellite(page, span, &iova))) {
 		return 0;
 	}
 	sat_maps[sat_map_count++] = (typeof(sat_maps[0])) { .physical = page, .iova = iova, .bytes = span };
@@ -8045,7 +8117,8 @@ sat_command(struct sat_tre *tre)
 		break;
 	case 0x64:
 		if ((event ? number == SAT_EVENT_RING : channel != 0) && sat_has_mapping(pointer, bytes)) {
-			ok = hk_mhi_sat_context(&x55_mhi, event, number, pointer, bytes) == 0;
+			ok = (sat_alt ? munch_call_alt_context(event, number, pointer, bytes) :
+			    hk_mhi_sat_context(&x55_mhi, event, number, pointer, bytes)) == 0;
 			if (ok) {
 				sat_contexts |= event ? 0x10 : channel;
 			}
@@ -8054,7 +8127,8 @@ sat_command(struct sat_tre *tre)
 	case 0x12:
 	case 0x10:
 		if (!event && channel != 0 && (sat_contexts & channel) && (sat_contexts & 0x10)) {
-			ok = hk_mhi_sat_command(&x55_mhi, number, type == 0x12) == 0;
+			ok = (sat_alt ? munch_call_alt_command(number, type == 0x12) :
+			    hk_mhi_sat_command(&x55_mhi, number, type == 0x12)) == 0;
 		}
 		break;
 	}
@@ -8110,8 +8184,16 @@ sat_poll(void)
 	return sat_hello;
 }
 
-static void
-sat_reset(void)
+bool
+munch_call_sat_poll(bool alternative)
+{
+	if (!munch_call_sat_enabled()) return false;
+	sat_alt = alternative;
+	return sat_poll();
+}
+
+void
+munch_call_sat_reset(void)
 {
 	lck_mtx_lock(&sat_lock);
 	sat_accepting = false;
@@ -8161,6 +8243,96 @@ static struct {
 	uint8_t subscription;
 } voice_dsp;
 static uint16_t voice_source;
+
+static uint32_t
+mca_arg(const char *name, uint32_t fallback)
+{
+	PE_parse_boot_argn(name, &fallback, sizeof(fallback));
+	return fallback;
+}
+
+static bool
+mca_ram_only(void)
+{
+	char root[32];
+	return !mca_arg("var_store", 0) && !PE_parse_boot_arg_str("root_apfs", root, sizeof(root)) &&
+	    !PE_parse_boot_arg_str("var_hfs", root, sizeof(root));
+}
+
+unsigned
+munch_call_stage(void)
+{
+	/*
+	 * voice_audio=0  X55 call audio stages: 1 mailbox, 2 passive MVM/CVS, 3 two-way audio.
+	 */
+	static unsigned cached;
+	unsigned value = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+	if (value) return value - 1;
+	uint32_t stage = 0;
+	PE_parse_boot_argn("voice_audio", &stage, sizeof(stage));
+	if (stage > 3 || (stage && !mca_ram_only())) stage = 0;
+	__atomic_store_n(&cached, stage + 1, __ATOMIC_RELEASE);
+	return stage;
+}
+
+bool
+munch_call_sat_enabled(void)
+{
+	/*
+	 * voice_sat=0  Enable the ADSP mhi_sat link and the X55 offload event ring.
+	 */
+	uint32_t enabled = 0;
+	PE_parse_boot_argn("voice_sat", &enabled, sizeof(enabled));
+	return enabled == 1 && mca_ram_only();
+}
+
+static bool
+mca_route_enabled(void)
+{
+	/*
+	 * voice_route_ios=0  Enable the receiver HAL route and InCallService Speaker toggle.
+	 */
+	uint32_t enabled = 0;
+	PE_parse_boot_argn("voice_route_ios", &enabled, sizeof(enabled));
+	return munch_call_stage() == 3 && enabled == 1;
+}
+
+struct mca_options { unsigned route, volume, below, vsid, cvp; };
+static struct mca_options
+mca_options_read(void)
+{
+	/*
+	 * voice_route=0  Initial output for voice_audio=3: receiver (0) or speaker (1).
+	 */
+	unsigned route_arg = 0;
+	PE_parse_boot_argn("voice_route", &route_arg, sizeof(route_arg));
+	/*
+	 * voice_volume=70  Call downlink volume from 0 through 100.
+	 */
+	unsigned volume = 70;
+	PE_parse_boot_argn("voice_volume", &volume, sizeof(volume));
+	volume = MIN(volume, 100);
+	/*
+	 * voice_below=240  Minimum call attenuation in eighths of a dB (96 through 768).
+	 */
+	unsigned below = 240;
+	PE_parse_boot_argn("voice_below", &below, sizeof(below));
+	below = MAX(96, MIN(768, below)) + (100 - volume) * 4;
+	/*
+	 * voice_vsid=0  Override the passive session ID. Zero follows the active line.
+	 */
+	uint32_t vsid = 0;
+	PE_parse_boot_argn("voice_vsid", &vsid, sizeof(vsid));
+	/*
+	 * voice_cvp=2  CVP media-format API. Stage 3 requires the stereo mixer in API 2.
+	 */
+	uint32_t api = 2;
+	PE_parse_boot_argn("voice_cvp", &api, sizeof(api));
+
+	return (struct mca_options){ .route = route_arg, .volume = volume, .below = below, .vsid = vsid, .cvp = api };
+}
+
+#include "munch_call_control.inc"
 
 static bool
 voice_command(uint8_t service, uint16_t source, uint16_t port, uint32_t opcode, const void *data, uint32_t len, uint16_t *handle)
@@ -9220,6 +9392,7 @@ x55_voice_tick(uint64_t now, uint64_t until, bool ready)
 
 	if (now < voice_next_poll) {
 		if (status.state == HAKIOS_VOICE_CONNECTED) voice_audio_muted = voice_user_muted;
+		if (munch_call_stage()) munch_call_mute(voice_user_muted);
 		return;
 	}
 	voice_next_poll = now + NSEC_PER_SEC;
@@ -9228,6 +9401,7 @@ x55_voice_tick(uint64_t now, uint64_t until, bool ready)
 			return;
 		}
 		ready = false;
+		if (munch_call_stage()) munch_call_status(NULL, 0, voice_subscription);
 	} else {
 		uint16_t length = 0;
 		const uint8_t *calls = x55_rpc_value(0x10, 1, &length);
@@ -9236,6 +9410,10 @@ x55_voice_tick(uint64_t now, uint64_t until, bool ready)
 		voice_poll_failures = 0;
 		if (calls != NULL && length != 1u + 7u * calls[0]) {
 			return;
+		}
+		if (munch_call_stage()) {
+			munch_call_status(calls ? calls + 1 : NULL, calls ? calls[0] : 0, voice_subscription);
+			munch_call_mute(voice_user_muted);
 		}
 		for (unsigned i = 1; i < length; i += 7) {
 			const uint8_t *c = calls + i;
@@ -10045,7 +10223,9 @@ x55_mission(void)
 	x55_data_enabled = x55_data_enabled == 1 && x55_sim_profile;
 	sms = sms == 1 && x55_data_enabled != 0;
 	voice = voice == 1 && sms == 1;
-	voice_audio = voice_audio == 1 && voice == 1;
+	unsigned call_stage = munch_call_stage();
+	bool call_sat = munch_call_sat_enabled();
+	voice_audio = voice_audio == 1 && voice == 1 && call_stage == 0;
 	PE_parse_boot_argn("munch_modem_loc", &loc_enabled, sizeof(loc_enabled));
 	PE_parse_boot_argn("gnss_seed_auth", &seed_auth, sizeof(seed_auth));
 	/* munch_modem_assist=1  Enables XTRA and UTC injection with munch_modem_loc. */
@@ -10192,12 +10372,26 @@ x55_mission(void)
 			irqs_before = hakios_munch_modem_irq_count();
 		}
 		bool saturated = x55_pump(x55_tx.up ? 8 : budget);
+		saturated |= munch_call_qrtr_drain(false, x55_voice_forward);
+		if (munch_call_codec_enabled()) {
+			for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+				if (qrtr_servers[i].there && qrtr_servers[i].service == 9) {
+					munch_call_codec_poll(qrtr_servers[i].node, qrtr_servers[i].port, now / 1000,
+					    x55_voice_codec_send);
+					break;
+				}
+			}
+		}
 		if (x55_mission_failed()) {
 			link_lost = true;
 			x55_say("munch-x55: mission: MHI failed, ending service\n");
 			break;
 		}
 		dms_tick(x55_op_nanoseconds(NULL));
+		if ((call_stage || call_sat) && dms_mode == 0) {
+			bool satellite = call_sat && munch_call_sat_poll(false);
+			if (call_stage) munch_call_link(satellite, mca_impl1_mailbox);
+		}
 		if (cc && !cc_attempted && dms_mode == 0) {
 			cc_attempted = true;
 			hakios_munch_modem_progress("DMS ONLINE, publishing CommCenter services");
@@ -10412,6 +10606,10 @@ x55_mission(void)
 		munch_commcenter_stop();
 	}
 	x55_tearing_down = true;
+	if (call_stage) munch_call_link_down();
+	munch_call_qrtr_down(false);
+	munch_call_codec_reset();
+	if (call_sat) munch_call_sat_reset();
 	link_lost = link_lost || x55_mission_failed();
 	if (voice == 1) {
 		if (voice_started && !link_lost) {
@@ -10429,8 +10627,8 @@ x55_mission(void)
 			}
 			delay_for_interval(10, NSEC_PER_MSEC);
 		}
-		if (voice_audio == 1) {
-			sat_reset();
+		if (voice_audio == 1 && !call_sat) {
+			munch_call_sat_reset();
 		}
 		x55_ims_stop(!link_lost, x55_op_nanoseconds(NULL) + 2 * NSEC_PER_SEC);
 		x55_qrtr_close(x55_ims.dcm);

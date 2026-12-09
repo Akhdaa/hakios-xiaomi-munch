@@ -43,6 +43,9 @@ if [ ${#tests[@]} -eq 0 ]; then
 	if ht_has_dsu "$what"; then
 		tests+=(dsu_map_test)
 	fi
+	if ht_has_voice_apr "$what"; then
+		tests+=(voice_apr_test)
+	fi
 fi
 
 if [ -n "$mutations" ]; then

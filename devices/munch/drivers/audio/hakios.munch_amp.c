@@ -639,63 +639,79 @@ hakios_munch_amp_prepare(const uint8_t *configuration, uint64_t size)
 	return ok;
 }
 
-bool
-hakios_munch_amp_start(void)
+/* Based on xiongnemo/hakios-alioth c370eeb, call audio by @otaviomorais (issue #7). */
+static bool
+start_one(struct amplifier *a)
 {
-	bool ok = true;
+	uint16_t status = 0;
+	int state = -1;
+	bool ok;
 
+	a->needs_powerdown = true;
+	/* tfa_dev_set_state(OPERATING) for a chip without a DSP of its own: out of powerdown, then the amplifier */
+	ok = bf_set(a, BF_MANSCONF, 1) && bf_set(a, BF_PWDN, 0);
+	for (unsigned wait = 0; ok && wait < 50; wait++) {
+		if (reg_read(a, REG_STATUS1, &status) && (status & 1u << 7)) {
+			break;
+		}
+		sleep_us(1000);
+	}
+	if (ok && !(status & 1u << 7)) {
+		say("speaker: the amplifier %s: its clocks are not stable (status %#06x): no MI2S clock?\n", a->where, status);
+		ok = false;
+	}
+	ok = ok && bf_set(a, BF_AMPE, 1);
+	for (unsigned wait = 0; ok && wait < 100 && (state = manager_state(a)) != 9; wait++) {
+		sleep_us(1000);
+	}
+	if (ok && state != 9) {
+		say("speaker: the amplifier %s does not reach its operating state (the manager is in state %d)\n", a->where,
+		    state);
+		ok = false;
+	}
+	a->started = ok;
+	if (ok) {
+		reg_read(a, REG_STATUS1, &status);
+		say("speaker: the amplifier %s is operating (status %#06x)\n", a->where, status);
+		if (dump_wanted) {
+			dump(a);        /* (some 150 ms of the bus each, while a sound waits for it) */
+		}
+	}
+	return ok;
+}
+
+bool
+hakios_munch_amp_route(bool receiver)
+{
 	if (tile_north == 0) {
 		return false;
 	}
 	bus_take();
-	/* oosexgang/hakios-xnu-kernel b7d4df5f: both amplifiers must be prepared before either powers up. */
-	if (broken || !amplifiers[0].prepared || !amplifiers[1].prepared) {
-		bus_give();
-		return false;
+	/* The media path and both call routes use the existing stereo configuration. */
+	bool ok = !broken && amplifiers[0].prepared && amplifiers[1].prepared;
+	if (ok && receiver && amplifiers[1].needs_powerdown) {
+		power_down(&amplifiers[1]);
+		ok = !amplifiers[1].needs_powerdown;
 	}
-	PE_parse_boot_argn("sound_dump", &dump_wanted, sizeof(dump_wanted));
-	__atomic_store_n(&gain_q15, 0, __ATOMIC_RELEASE);
-	for (unsigned i = 0; i < 2 && ok; i++) {
-		struct amplifier *a = &amplifiers[i];
-		uint16_t status = 0;
-		int state = -1;
-
-		a->needs_powerdown = true;
-		/* tfa_dev_set_state(OPERATING) for a chip without a DSP of its own: out of powerdown, then the amplifier */
-		ok = bf_set(a, BF_MANSCONF, 1) && bf_set(a, BF_PWDN, 0);
-		for (unsigned wait = 0; ok && wait < 50; wait++) {
-			if (reg_read(a, REG_STATUS1, &status) && (status & 1u << 7)) {
-				break;
-			}
-			sleep_us(1000);
-		}
-		if (ok && !(status & 1u << 7)) {
-			say("speaker: the amplifier %s: its clocks are not stable (status %#06x): no MI2S clock?\n", a->where, status);
-			ok = false;
-		}
-		ok = ok && bf_set(a, BF_AMPE, 1);
-		for (unsigned wait = 0; ok && wait < 100 && (state = manager_state(a)) != 9; wait++) {
-			sleep_us(1000);
-		}
-		if (ok && state != 9) {
-			say("speaker: the amplifier %s does not reach its operating state (the manager is in state %d)\n", a->where,
-			    state);
-			ok = false;
-		}
-		a->started = ok;
-		if (ok) {
-			reg_read(a, REG_STATUS1, &status);
-			say("speaker: the amplifier %s is operating (status %#06x)\n", a->where, status);
-			if (dump_wanted) {
-				dump(a);        /* (some 150 ms of the bus each, while a sound waits for it) */
-			}
-		}
+	if (ok && !amplifiers[0].started) {
+		ok = start_one(&amplifiers[0]);
+	}
+	if (ok && !receiver && !amplifiers[1].started) {
+		ok = start_one(&amplifiers[1]);
 	}
 	if (!ok) {
-		power_down_all("start failed");
+		power_down_all("route startup failed");
 	}
 	bus_give();
 	return ok;
+}
+
+bool
+hakios_munch_amp_start(void)
+{
+	PE_parse_boot_argn("sound_dump", &dump_wanted, sizeof(dump_wanted));
+	__atomic_store_n(&gain_q15, 0, __ATOMIC_RELEASE);
+	return hakios_munch_amp_route(false);
 }
 
 /* A fault on either: both powered down at once. */
@@ -749,6 +765,13 @@ static uint32_t
 gain_of(uint32_t below)
 {
 	return below >= LEVEL_SILENT ? 0 : (uint32_t)eighths[below % 48] >> (below / 48);
+}
+
+/* Match the media attenuation curve, in the CVP mixer's Q14 units. */
+uint16_t
+hakios_munch_amp_call_gain(uint32_t below)
+{
+	return (uint16_t)(gain_of(below) >> 1);
 }
 
 /* To `below' eighths of a dB under Android's level, 6 dB a step, step_ms apart (hakios_speaker_volume()'s way). */
