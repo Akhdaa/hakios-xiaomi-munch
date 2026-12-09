@@ -1,5 +1,13 @@
-/* Start stock keybagd --init after PID 1 has mounted the RAM data volume.
- * JopangJovan/hackios-xnu-kernel-umi 0afc2bf
+/* Bring up the RAM system keybag after PID 1 has mounted the RAM data volume.
+ * JopangJovan/hackios-xnu-kernel-umi 0afc2bf (system-keybag/ui-controller.c)
+ *
+ * Stock keybagd --init only loads a saved bag. On a mount without content
+ * protection (the ramfs /private/var) it reads systembag.kb with
+ * KBSecureSaveObjectNoCrypto, and a missing file is "FATAL KEYBAG ERROR:
+ * kb_load", which reboots into recovery (run133, run146). A fresh RAM session
+ * has no saved bag, so, as umi's fresh mode, it starts the kernel's empty
+ * session and leaves keybagd to launchd: Settings creates the bag later and
+ * the on-demand keybagd saves it. --init runs only when a bag is present.
  */
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
@@ -118,10 +126,14 @@ main(void)
 		if (connection != IO_OBJECT_NULL) IOServiceClose(connection);
 		return 1;
 	}
-	fprintf(stderr, "passcode: running stock keybagd --init (%s)\n", saved ? "RAM bag present" : "fresh RAM session");
+	if (saved) {
+		fputs("passcode: running stock keybagd --init (RAM bag present)\n", stderr);
+	} else {
+		fputs("passcode: fresh RAM session, no saved bag; keybagd --init is not run\n", stderr);
+	}
 	uint64_t systemHandle = UINT64_MAX, flags = 0;
 	uint32_t count = 1;
-	bool initialized = run_keybag_init() &&
+	bool initialized = (!saved || run_keybag_init()) &&
 	    IOConnectCallScalarMethod(connection, 0x0e, NULL, 0, &systemHandle, &count) == KERN_SUCCESS &&
 	    count == 1 && systemHandle == 0;
 	if (initialized) {
@@ -131,7 +143,8 @@ main(void)
 	}
 	IOServiceClose(connection);
 	if (!initialized) {
-		fputs("passcode: keybagd --init did not reach the expected keybag state\n", stderr);
+		fputs(saved ? "passcode: keybagd --init did not reach the expected keybag state\n" :
+		    "passcode: the fresh RAM session did not reach the no-passcode state\n", stderr);
 		return 1;
 	}
 	return 0;

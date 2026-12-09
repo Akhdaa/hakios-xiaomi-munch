@@ -1264,8 +1264,10 @@ mount_writable(void)
 	}
 }
 
-/* JopangJovan/hackios-xnu-kernel-umi 0afc2bf. Stock keybagd --init runs
- * before launchd publishes clients of the MobileKeyBag service. */
+/* JopangJovan/hackios-xnu-kernel-umi 0afc2bf. The system keybag is ready
+ * before launchd publishes clients of the MobileKeyBag service: a fresh RAM
+ * session starts empty, and stock keybagd --init runs only for a saved bag
+ * (see munch_keybag_boot.c). */
 static int
 init_ram_keybag(void)
 {
@@ -1290,10 +1292,10 @@ init_ram_keybag(void)
 		waited = pid > 0 ? wait4(pid, &status, 0, NULL) : -1;
 	} while (pid > 0 && waited < 0 && errno == 4 /* EINTR */);
 	if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-		printf("passcode: keybagd --init failed\n");
+		printf("passcode: RAM keybag start failed\n");
 		return 0;
 	}
-	printf("passcode: keybagd --init exited successfully\n");
+	printf("passcode: RAM keybag ready\n");
 	return 1;
 }
 
