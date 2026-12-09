@@ -42,6 +42,7 @@
 #include <unistd.h>
 
 void munch_commcenter_install_state_bridge(void);
+void munch_commcenter_install_trace(void);
 
 static io_service_t copy_sdx55_service(void)
 {
@@ -284,5 +285,6 @@ __attribute__((constructor)) static void attach_sdx55(void)
     }
     /* Keep the patched image resident until AppleBasebandManager opens it. */
     munch_commcenter_install_state_bridge();
+    munch_commcenter_install_trace();
     munch_commcenter_console("Munch ABM: selected existing-modem attach for SDX55\n");
 }

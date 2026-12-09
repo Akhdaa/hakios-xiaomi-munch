@@ -405,7 +405,8 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror -dynamiclib -fobjc-arc \
 	    -I../xnu/files/bsd -framework CoreFoundation -framework Foundation -framework CoreTelephony -framework IOKit \
 	    -install_name /redwood/lib/libhakios.munch-commcenter.dylib \
-	    src/munch_commcenter_boot.c src/munch_commcenter_state.m src/munch_commcenter_dsds.c -lMobileGestalt \
+	    src/munch_commcenter_boot.c src/munch_commcenter_state.m src/munch_commcenter_dsds.c src/munch_commcenter_trace.m \
+	    -lMobileGestalt \
 	    -o root/lib/libhakios.munch-commcenter.dylib
 	printf '1\n' > root/etc/munch-commcenter
 fi
