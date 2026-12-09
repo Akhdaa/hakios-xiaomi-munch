@@ -74,6 +74,9 @@ bluetooth bsd/dev/hakios.bt.c
 
 usb      bsd/dev/hakios.usb.c
 usb      bsd/dev/hakios.otg.c
+usb      bsd/dev/hakios.pd.c
+usb      bsd/dev/hakios.pd_pe.c
+usb      bsd/dev/hakios.pd_pe.h
 usb      bsd/dev/hakios.dwc3.c
 usb      bsd/dev/hakios.dwc3.h
 usb      bsd/dev/hakios.dwc3regs.h

@@ -11,6 +11,11 @@ standard iokit/Kernel/hakios.usbmux.cpp iokitcpp
 standard bsd/dev/hakios.otg.c
 	help    POCO F4 Type-C, VBUS boost and USB controller diagnostics
 
+# xiongnemo/hakios-alioth 4572ed8
+standard bsd/dev/hakios.pd.c
+	help    PM8150B USB PD sink and charging-hub data-role swap
+standard bsd/dev/hakios.pd_pe.c
+
 standard bsd/dev/hakios.lp.generic_hub.c
 
 standard bsd/dev/hakios.lp.usb.c

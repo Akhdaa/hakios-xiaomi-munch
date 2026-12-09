@@ -192,6 +192,7 @@ firmware(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3);
 uint64_t wake_abstime;
 volatile bool hakios_buttons_sleep_woke;
 static unsigned cpu_shutdowns[MAX_CPUS], quiesces;
+static uint64_t wall_end_from = NEVER;
 
 int
 hakios_buttons_sleep_power(void)
@@ -218,6 +219,12 @@ hakios_sleep_alive(bool feed)
 		feed_t[nfeeds++] = cnt - t0;
 	}
 	return cnt - t0 >= stop_from;
+}
+
+bool
+hakios_sleep_run_over(void)
+{
+	return cnt - t0 >= wall_end_from;
 }
 
 void gic_v3_irq_sleep_enter(void) { n_gic_enter++; seq_gic_enter = ++seq; }
@@ -575,6 +582,15 @@ wake_for_the_loaders_stop(void)
 	check_woken("the host asks for the run to end", 4200, 4301);
 }
 
+static void
+wake_for_the_wall_deadline(void)
+{
+	setup("syssleep=1 sleep_wake_after=60");
+	wall_end_from = MS(4200);
+	sleep_once();
+	check_woken("the run's end (loader_return_after by the counter, loader_return_wall=1)", 4200, 4301);
+}
+
 /* USB power already there when the sleep began (it came after the gate): no WFI at all, and the hooks still in pairs */
 static void
 refused_late_usb_power(void)
@@ -682,6 +698,7 @@ static const struct fake_scenario scenarios[] = {
 	{ "wake_after_key_misses", wake_after_key_misses },
 	{ "key_misses_reset_by_an_answer", key_misses_reset_by_an_answer },
 	{ "wake_for_the_loaders_stop", wake_for_the_loaders_stop },
+	{ "wake_for_the_wall_deadline", wake_for_the_wall_deadline },
 	{ "refused_late_usb_power", refused_late_usb_power },
 	{ "refused_late_otg_vbus", refused_late_otg_vbus },
 	{ "tick_and_watchdog_cadence", tick_and_watchdog_cadence },

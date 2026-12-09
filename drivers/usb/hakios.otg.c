@@ -1,7 +1,7 @@
 /*
  * USB host mode (OTG) for the POCO F4.
  * Ported from xiongnemo/hakios-alioth 086d6e3, 1102b85, b146ebc, 4a893b6,
- * b944194, 4d09acb and f28e3ff.
+ * b944194, 4d09acb, f28e3ff and 4572ed8.
  *
  *   otg=1   a look, reading only: the PM8150B's Type-C port (peripheral 0x15), its OTG boost (DCDC, 0x11) and its
  *           USB input (0x13) through the PMIC arbiter -- which channels they are, and whether this system may write
@@ -59,7 +59,8 @@ static uint32_t level, xhci_wanted = 1;
  * and the controller goes back and forth by what is on it (role_step()): a device or an adapter (this phone the
  * source, Rd seen) -> USB host (hakios.usbhost.c); anything else (a computer, a charger, nothing) -> the device side
  * that usb= asks for (hakios.usb.c: a serial port, or an iPhone). usb_host=0: the device side only, as before. Only
- * with the controller lent (usbfree=1). The port's every change is not said then (otg_verbose=1 says it).
+ * with the controller lent (usbfree=1). usb_pd=1 adds host mode as the sink of a powered hub after PD DR_Swap.
+ * The port's every change is not said then (otg_verbose=1 says it).
  */
 static bool auto_roles, quiet;
 static volatile bool leaving;
@@ -254,7 +255,7 @@ spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t coun
 	}
 	if (problem != NULL) {
 		memset(bytes, 0xff, count);
-		failures++;
+		__atomic_fetch_add(&failures, 1, __ATOMIC_RELAXED);
 		return false;
 	}
 	return true;
@@ -336,6 +337,87 @@ spmi_write(struct peripheral *p, uint8_t reg, uint8_t value, bool restoring)
 	}
 	return true;
 }
+/* PD PHY access for the USB hub policy driver. */
+static bool pd_writes;
+
+bool hakios_otg_pdphy_read(uint8_t reg, uint8_t *bytes, uint32_t count);
+bool hakios_otg_pdphy_write(uint8_t reg, uint8_t value);
+int hakios_otg_typec_sink(void);
+bool hakios_pd_enabled(void);
+extern bool hakios_pd_host(void);
+extern void hakios_pd_start(void);
+extern void hakios_pd_stop(void);
+
+bool
+hakios_pd_enabled(void)
+{
+	/* usb_pd=0  Set to 1 for fixed 5 V and USB host data role with a powered hub (usb=2/3, usbfree=1). */
+	uint32_t mode = 0;
+
+	(void)PE_parse_boot_argn("usb_pd", &mode, sizeof(mode));
+	return mode == 1;
+}
+
+bool
+hakios_otg_pdphy_read(uint8_t reg, uint8_t *bytes, uint32_t count)
+{
+	return pd_writes && count >= 1 && count <= 8 && spmi_read(&pdphy, reg, bytes, count);
+}
+
+bool
+hakios_otg_pdphy_write(uint8_t reg, uint8_t value)
+{
+	const char *problem = NULL;
+	/* Latched edge setup/clear, message controls and the TX buffer. Leave INT_EN alone. */
+	bool allowed = (reg >= 0x11 && reg <= 0x14) || reg == 0x40 || reg == 0x42 ||
+	    reg == 0x44 || reg == 0x46 || reg == 0x4b || reg == 0x4c || (reg >= 0x60 && reg <= 0x7d);
+
+	if (!pd_writes || !allowed || pdphy.write == 0) {
+		return false;
+	}
+	for (int tries = 0; tries < 3; tries++) {
+		lock();
+		if (((rd(arb_core + ARB_CHANNEL(pdphy.channel)) >> 8) & 0xfff) != pdphy.id ||
+		    (rd(arb_cnfg + ARB_OWNER(pdphy.channel)) & 7) != ARB_SYSTEM) {
+			unlock();
+			say("pd: PD PHY channel ownership changed; write refused\n");
+			return false;
+		}
+		wr(pdphy.write + CHANNEL_WDATA0, value);
+		wr(pdphy.write + CHANNEL_COMMAND, COMMAND_WRITE | (uint32_t)reg << 4);
+		problem = wait_done(pdphy.write);
+		unlock();
+		if (problem == NULL || strcmp(problem, DROPPED) != 0) {
+			break;
+		}
+	}
+	/* The TX buffer and write-to-clear latch do not read back as written. */
+	if (problem != NULL) {
+		say("pd: PD PHY %#04x <- %#04x: %s\n", reg, value, problem);
+	}
+	return problem == NULL;
+}
+
+static bool
+attached_as_sink(uint8_t misc)
+{
+	return (misc & (TC_MISC_ATTACHED | TC_MISC_SOURCE | TC_MISC_FAULTS)) == TC_MISC_ATTACHED;
+}
+
+int
+hakios_otg_typec_sink(void)
+{
+	uint8_t misc, boost;
+
+	if (!spmi_read(&typec, 0x0b, &misc, 1)) {
+		return -1;
+	}
+	if (!attached_as_sink(misc)) {
+		return 0;
+	}
+	return spmi_read(&dcdc, OTG_CMD, &boost, 1) ? (boost & OTG_CMD_ENABLE) == 0 : -1;
+}
+
 static void
 find_channel(struct peripheral *p, uint32_t channels)
 {
@@ -750,7 +832,15 @@ dual_role_step(const struct state *s)
 			fault = !set_vbus(false) || fault;
 		} else if (software && !boost_written && s->in_rt != 0xff && (s->in_rt & 0x10) == 0 &&
 		    (hakios_munch_charge_port_idle == NULL || hakios_munch_charge_port_idle())) {
-			fault = !set_vbus(true);
+			/* Recheck CC and external VBUS before enabling the boost in PD mode. */
+			uint8_t misc, input;
+
+			if (!pd_writes || (spmi_read(&typec, 0x0b, &misc, 1) &&
+			    (misc & (TC_MISC_ATTACHED | TC_MISC_SOURCE | TC_MISC_FAULTS)) ==
+			    (TC_MISC_ATTACHED | TC_MISC_SOURCE) &&
+			    spmi_read(&usbin, 0x10, &input, 1) && (input & 0x10) == 0)) {
+				fault = !set_vbus(true);
+			}
 		}
 
 		if (source && source_since == 0) {
@@ -837,7 +927,10 @@ static void
 role_step(const struct state *s)
 {
 	bool device_on_port = hakios_otg_dual_role() && attached_as_source(s) && s->tc[4] != 0xff && (s->tc[4] & 0x20) != 0;
-	enum role want = device_on_port ? ROLE_HOST : ROLE_DEVICE;
+	bool pd_host = pd_writes && hakios_otg_dual_role() && attached_as_sink(s->tc[5]) &&
+	    s->in_rt != 0xff && (s->in_rt & 0x10) != 0 && s->otg_cmd != 0xff &&
+	    (s->otg_cmd & OTG_CMD_ENABLE) == 0 && hakios_pd_host();
+	enum role want = device_on_port || pd_host ? ROLE_HOST : ROLE_DEVICE;
 
 	if (want == role || !host_started) {
 		role_looks = 0;
@@ -849,7 +942,11 @@ role_step(const struct state *s)
 	role_looks = 0;
 	role = want;
 	if (want == ROLE_HOST) {
-		note("usb: a device on the port (%s): host mode", partner(s->tc[2]));
+		if (pd_host) {
+			note("usb: PD DR_Swap: host mode while charging");
+		} else {
+			note("usb: a device on the port (%s): host mode", partner(s->tc[2]));
+		}
 		hakios_usbhost_role(true);
 	} else {
 		note("usb: the port has no device now: the device side again");
@@ -941,6 +1038,19 @@ otg_thread(__unused void *parameter, __unused wait_result_t result)
 			host_started = true;
 		}
 	}
+	if (hakios_pd_enabled()) {
+		if (!host_started || !auto_roles || !pmic_ok || level < 2) {
+			say("pd: usb_pd=1 requires USB automatic roles and PMIC access\n");
+		} else {
+			pdphy.write = pdphy.writable ? ml_io_map(ARB_CHNLS_PHYS + 0x10000UL * pdphy.channel, 0x1000) : 0;
+			if (pdphy.write != 0) {
+				pd_writes = true;
+				hakios_pd_start();
+			} else {
+				say("pd: usb_pd=1: no writable PD PHY channel\n");
+			}
+		}
+	}
 	PE_parse_boot_argn("otg_fast_ms", &otg_fast_ms, sizeof(otg_fast_ms));
 	if (otg_fast_ms != 0 && (otg_fast_ms < 2 || otg_fast_ms > 100)) {
 		say("otg: otg_fast_ms must be in 2..100 milliseconds\n");
@@ -964,7 +1074,7 @@ otg_thread(__unused void *parameter, __unused wait_result_t result)
 		was = now;
 		if (polls % (4 * 300) == 0) {           /* every 5 minutes */
 			say("otg: still looking: %llu looks, %llu changes, %llu reads failed\n", (unsigned long long)polls,
-			    (unsigned long long)changes, (unsigned long long)failures);
+			    (unsigned long long)changes, (unsigned long long)__atomic_load_n(&failures, __ATOMIC_RELAXED));
 		}
 	}
 out:
@@ -1026,9 +1136,13 @@ hakios_otg_quiesce(void)
 	}
 	leaving = true;
 	hakios_usbhost_quiesce();       /* (the xHCI halted and the controller as found, first) */
+	if (pd_writes) {
+		hakios_pd_stop();
+	}
 
 	say("otg: what this run saw (%llu looks, %llu changes, %llu reads failed; the last %u kept):\n", (unsigned long long)polls,
-	    (unsigned long long)changes, (unsigned long long)failures, noted < NOTES ? noted : NOTES);
+	    (unsigned long long)changes, (unsigned long long)__atomic_load_n(&failures, __ATOMIC_RELAXED),
+	    noted < NOTES ? noted : NOTES);
 	for (unsigned i = noted > NOTES ? noted - NOTES : 0; i < noted; i++) {
 		say("otg:   %s\n", notes[i % NOTES]);
 	}

@@ -725,6 +725,7 @@ USB_HSPHY	arg	usb_hsphy	USB	k	hakios.usbhost.c	1 reads USB HS PHY tuning. 2 also
 USB_IDLE_MS	arg	usb_idle_ms	USB	k	hakios.usb.c	Poll USB every 5–200 ms while detached. Omit to keep the normal interval.
 USB_LIVE	arg	usb_live	USB	ku	hakios.usbmsc.c,inject_uvfs.m,usbmount.c	1 publishes USB volumes as separate Files locations. Build with LIVEFS=1. Default 0.
 USB_NAME	arg	usb_name	USB	k	hakios.usb.c	CDC product string, with underscores standing for spaces
+USB_PD	arg	usb_pd	USB	k	hakios.otg.c	Set to 1 for fixed 5 V and USB host data role with a powered hub (usb=2/3, usbfree=1)
 USB_TRUST_RETRY	arg	usb_trust_retry	User space	u	usbmux.c	
 USBMSC	arg	usbmsc	USB	klu	hakios.fs.c,hakios.usbmsc.c,loader.c,usbmount.c	
 USBMSC_QUIET	arg	usbmsc_quiet	USB	k	hakios.usbmsc.c	1 delays commands after attach and reduces health-check traffic. Default 0.

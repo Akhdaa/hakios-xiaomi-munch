@@ -80,6 +80,7 @@ extern void hakios_munch_charge_stop(void);
 extern void hakios_munch_charge_enable_qc(void);
 extern void hakios_munch_charge_enable_pd(void);
 extern bool hakios_munch_charge_pd_connected(void);
+extern bool hakios_pd_enabled(void);
 
 static uint32_t stop_percent;
 /* munch_charge_typec=1: Enable Type-C input current and JEITA charge limits on munch (default 0). */
@@ -373,6 +374,11 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	PE_parse_boot_argn("munch_charger_look", &charger_look, sizeof(charger_look));
 	PE_parse_boot_argn("munch_charge", &charge_keep, sizeof(charge_keep));
 	PE_parse_boot_argn("munch_charge_typec", &charge_typec, sizeof(charge_typec));
+	const bool hub_pd = hakios_pd_enabled();
+	if (hub_pd) {
+		/* Use the Type-C charger to apply the hub policy's input-current ceiling. */
+		charge_typec = 1;
+	}
 	PE_parse_boot_argn("munch_charge_limit", &charge_limit, sizeof(charge_limit));
 	/* munch_charge_qc=1: Enable QC2/QC3 up to 9 V on munch (default 0, requires munch_charge_typec=1). */
 	uint32_t charge_qc = 0;
@@ -393,7 +399,7 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	char charge_cp[4], charge_cp_mw[24];
 	unsigned cp_mw = 0;
 
-	if (PE_parse_boot_arg_str("charge_cp", charge_cp, sizeof(charge_cp)) && strcmp(charge_cp, "1") == 0) {
+	if (!hub_pd && PE_parse_boot_arg_str("charge_cp", charge_cp, sizeof(charge_cp)) && strcmp(charge_cp, "1") == 0) {
 		cp_mw = MUNCH_CP_MAX_MW;
 		if (PE_parse_boot_arg_str("charge_cp_mw", charge_cp_mw, sizeof(charge_cp_mw))) {
 			cp_mw = strlen(charge_cp_mw) < sizeof(charge_cp_mw) - 1 ?

@@ -10,6 +10,7 @@ HT_SOURCES="xnu/files/osfmk/arm64/psci_smp.c xnu/files/osfmk/arm64/psci_smp.h xn
 	xnu/files/bsd/sys/hakios.input.h xnu/files/bsd/sys/hakios.version.h"
 HT_CP_SOURCES="devices/munch/drivers/power/hakios.munch_cp.c devices/munch/drivers/power/hakios.munch_pd.c
 	xnu/files/bsd/sys/hakios.munch_cp.h"
+HT_PD_SOURCES="drivers/usb/hakios.pd_pe.c drivers/usb/hakios.pd_pe.h"
 # the kernel's headers they include, each a stand-in that includes the fake kernel
 HT_STUBS="mach/mach_types.h mach/vm_types.h kern/clock.h kern/cpu_number.h kern/debug.h kern/kalloc.h kern/misc_protos.h
 	kern/processor.h kern/sched_prim.h kern/simple_lock.h kern/kern_types.h kern/thread_call.h kern/thread.h kern/timer_queue.h kern/locks.h
@@ -31,11 +32,22 @@ ht_has_cp() {
 	fi
 }
 
+ht_has_pd() {
+	if [ "$1" = worktree ]; then
+		test -f "$HT_ROOT/drivers/usb/hakios.pd_pe.c"
+	else
+		git -C "$HT_ROOT" cat-file -e "$1:drivers/usb/hakios.pd_pe.c" 2>/dev/null
+	fi
+}
+
 # ht_sources DIR WHAT: the overlay's files under DIR/src; WHAT is "worktree" or a revision (HEAD, a hash ...)
 ht_sources() {
 	local dir=$1 what=$2 f sources=$HT_SOURCES
 	if ht_has_cp "$what"; then
 		sources="$sources $HT_CP_SOURCES"
+	fi
+	if ht_has_pd "$what"; then
+		sources="$sources $HT_PD_SOURCES"
 	fi
 	for f in $sources; do
 		mkdir -p "$dir/src/$(dirname "$f")"

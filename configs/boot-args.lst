@@ -756,6 +756,7 @@ usb_hsphy	k
 usb_idle_ms	k
 usb_live	ku
 usb_name	k
+usb_pd	k
 usb_trust_retry	u
 usbfree	k
 usbmsc	klu

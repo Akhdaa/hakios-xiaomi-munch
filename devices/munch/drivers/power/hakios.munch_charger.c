@@ -130,6 +130,8 @@ munch_qc3_next(unsigned pulses, unsigned uv)
 
 extern lck_mtx_t hakios_munch_usb_power_lock;
 extern bool hakios_munch_otg_local_vbus(void);
+extern bool hakios_pd_enabled(void);
+extern unsigned hakios_pd_current_ma(void);
 
 bool hakios_munch_charge_port_idle(void);
 bool hakios_munch_charge_sink_allowed(void);
@@ -786,7 +788,7 @@ hakios_munch_charge_sink_allowed(void)
 static unsigned
 charge_poll_locked(const struct munch_cp_battery *battery)
 {
-	static bool tried;
+	static bool tried, hub_pd;
 	uint8_t usb, apsd[2];
 	unsigned rp = 0, icl, bus_mv = 5000;
 	bool sink = false, legacy = false, unsafe = false;
@@ -798,20 +800,24 @@ charge_poll_locked(const struct munch_cp_battery *battery)
 	}
 	if (!tried) {
 		tried = true;
+		hub_pd = hakios_pd_enabled();
+		if (hub_pd) {
+			printf("munch-charge: usb_pd=1 owns the PHY; fixed PD, PPS and QC charge paths disabled\n");
+		}
 		charge.ready = hakios_munch_spmi_open(0x10, true) && hakios_munch_spmi_open(0x13, true) &&
 		    hakios_munch_spmi_open(0x16, true) && hakios_munch_spmi_open(0x11, false) &&
 		    hakios_munch_spmi_open(0x15, false);
 		charge.adc = charge.ready && hakios_munch_spmi_open(0x31, true);
 		charge.adc_cal = charge.adc && hakios_munch_spmi_open(0x37, true);
-		bool switcher = (qc.enabled || charge.pd_enabled) && charge.adc_cal &&
+		bool switcher = !hub_pd && (qc.enabled || charge.pd_enabled) && charge.adc_cal &&
 		    hakios_munch_spmi_open(0x11, true);
 
 		qc.ready = qc.enabled && switcher;
 		charge.pd_ready = charge.pd_enabled && switcher && hakios_munch_pd_prepare();
-		if (charge.pd_enabled && !charge.pd_ready) {
+		if (!hub_pd && charge.pd_enabled && !charge.pd_ready) {
 			printf("munch-charge: PD unavailable, requires ADC VBUS and DCDC/PDPHY write access\n");
 		}
-		if (qc.enabled && !qc.ready) {
+		if (!hub_pd && qc.enabled && !qc.ready) {
 			printf("munch-charge: QC unavailable, requires ADC VBUS and DCDC write access\n");
 		}
 		printf("munch-charge: Type-C %s, ADC current %s, ADC VBUS %s\n",
@@ -928,6 +934,9 @@ charge_poll_locked(const struct munch_cp_battery *battery)
 	}
 	if (!hakios_munch_charge_pd_connected() && bus_mv == 5000) {
 		icl = limit_5v_icl(port, rp, icl, now);
+	}
+	if (hub_pd) {
+		icl = MIN(icl, hakios_pd_current_ma());
 	}
 	if (!charge_profile(port, rp, icl, bus_mv, now)) {
 		charge_fault(now, "setting charge limits failed");
