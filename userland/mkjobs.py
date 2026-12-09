@@ -38,6 +38,9 @@ for one of its Mach services. That is how an application finds the daemons it ne
 all 490 of them being started at boot. Left out: jobs without Mach services (nothing could
 ever start them), jobs whose program will not be there at run time, and those in DENY, which
 drive hardware that is not there or do things nobody wants here.
+
+With --munch-commcenter, stage the native baseband job set with the filtered
+console relay for labels enabled through OSLOG or OSLOG_DEBUG.
 """
 import os
 import plistlib
@@ -234,6 +237,7 @@ DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').sp
 
 args = sys.argv[1:]
 rest = '--rest' in args
+munch_commcenter = '--munch-commcenter' in args
 root_volume = None              # the listing of the whole Darwin volume, when that volume is the root
 if '--root-volume' in args:
     i = args.index('--root-volume')
@@ -244,7 +248,7 @@ if '--staged-root' in args:
     i = args.index('--staged-root')
     staged_root = args[i + 1]
     del args[i:i + 2]
-args = [a for a in args if a != '--rest']
+args = [a for a in args if a not in ('--rest', '--munch-commcenter')]
 src_root, dest, labels = args[0], args[1], args[2:]
 oslog = os.environ.get('OSLOG', '').split()
 oslog_debug = os.environ.get('OSLOG_DEBUG', '').split()
@@ -275,8 +279,65 @@ def present(program):
     return os.path.isfile(f'{src_root}{program}')
 
 
+# Based on xiongnemo/hakios-alioth 39af317 (baseband helper os_log).
+# Keep the stock program, launchd label and bootstrap namespace. The relay
+# execs the program in the same PID and prints only recognized boot events.
+munch_phone_jobs = (
+    'com.apple.CommCenter', 'com.apple.CommCenterRootHelper',
+    'com.apple.CommCenterMobileHelper', 'com.apple.abm-helper',
+    'com.apple.WirelessRadioManager',
+)
+munch_log_relay = '/redwood/bin/munch_abm_log'
+
+
+def stage_munch_commcenter():
+    for label in munch_phone_jobs:
+        name = f'{label}.plist'
+        with open(f'{src}/{name}', 'rb') as f:
+            job = plistlib.load(f)
+        if label == 'com.apple.CommCenter':
+            # The injected readiness wait runs before main.
+            for service, options in job['MachServices'].items():
+                if options is True:
+                    options = {}
+                    job['MachServices'][service] = options
+                if isinstance(options, dict):
+                    options['HideUntilCheckIn'] = True
+        if label in munch_phone_jobs[-2:]:
+            # These were on-demand jobs in the base --rest job set.
+            for key in demand_keys:
+                job.pop(key, None)
+
+        if 'all' in oslog or label in oslog or label in oslog_debug:
+            arguments = job.get('ProgramArguments') or [job['Program']]
+            program = job.get('Program') or arguments[0]
+            if not present(program):
+                raise SystemExit(f'mkjobs.py: {label}: {program} missing from system image')
+            environment = job.setdefault('EnvironmentVariables', {})
+            environment['OS_ACTIVITY_DT_MODE'] = 'YES'
+            if label in oslog_debug:
+                environment['OS_ACTIVITY_MODE'] = 'debug'
+            job['Program'] = munch_log_relay
+            job['ProgramArguments'] = [munch_log_relay, label, program, *arguments]
+            job['StandardOutPath'] = '/dev/console'
+            job['StandardErrorPath'] = '/dev/null'
+
+        # The alternate directory may share hard links with the base set.
+        target = f'{dest}/{name}'
+        if os.path.lexists(target):
+            os.unlink(target)
+        with open(target, 'wb') as f:
+            plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+        os.chmod(target, 0o644)
+
+
+demand_keys = ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval',
+               'WatchPaths', 'QueueDirectories', 'StartOnMount', 'LaunchEvents')
 angels = f'{src_root}/System/Library/LaunchAngels'
 os.makedirs(dest, exist_ok=True)
+if munch_commcenter:
+    stage_munch_commcenter()
+    sys.exit(0)
 for label in labels:
     with open(f'{src}/{label}.plist', 'rb') as f:
         job = plistlib.load(f)
@@ -320,8 +381,7 @@ if rest:
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
         if not job.get('MachServices') or not present(program):
             continue
-        for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
-                    'QueueDirectories', 'StartOnMount', 'LaunchEvents'):
+        for key in demand_keys:
             job.pop(key, None)
         job['StandardErrorPath'] = '/dev/console'
         if label in oslog:

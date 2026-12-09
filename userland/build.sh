@@ -34,8 +34,8 @@
 #                      JOBS="..."   labels of the stock Darwin launchd jobs to load (default: DARWIN_JOBS)
 #                      REST=1       ... and the rest of them, started only when asked for (see mkjobs.py)
 #                      WIFID=0      without wifid, Darwin's Wi-Fi daemon, which is in by default (see below)
-#                      OSLOG="..."  labels of the jobs whose os_log output goes to the console ("all": every
-#                                   one of JOBS; default: only the window server, which says little)
+#                      OSLOG="..."  labels whose os_log output goes to the console ("all": every one of JOBS).
+#                                   Defaults: backboardd and, in the native Munch job set, baseband boot events.
 #                      INJECT="..." the programs started with a library of ours, "LIBRARY NAME..." per line
 #                                   (default: src/inject.c in backboardd, src/inject_sb.c in SpringBoard,
 #                                   src/inject_media.c in mediaserverd);
@@ -84,7 +84,6 @@
 #                      USB_IPHONE=1 build USB serial and iPhone pairing support for RAM boots.
 #                      MUNCH_BT_AUDIO=1  stage the stock Bluetooth HAL for munch_bt_audio=1 in RAM boots.
 #                      MODEM=1      stage checked local MPSS firmware in system.apfs /fw on Redwood.
-#                                   On Munch with MUNCH_COMMCENTER=1, enable baseband helper console logs.
 #                                   This does not start the modem; the XNU MPSS driver is still required.
 #   system.apfs      the system image, the root filesystem (the resident RAM disk, /dev/md0), an
 #                    APFS container: the part of Darwin userland 16.5 chosen by ../sysimage/select-system.py at
@@ -408,6 +407,9 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	    src/munch_commcenter_boot.c src/munch_commcenter_state.m src/munch_commcenter_dsds.c src/munch_commcenter_trace.m \
 	    -lMobileGestalt \
 	    -o root/lib/libhakios.munch-commcenter.dylib
+	$DYN -target arm64-apple-ios16.5 -Wall -Wextra -Werror \
+	    -o root/bin/munch_abm_log src/munch_abm_log.c
+	"${LDID:-ldid}" -S root/bin/munch_abm_log
 	printf '1\n' > root/etc/munch-commcenter
 fi
 if [ "$MUNCH_CELL_CONTROLS" = 1 ]; then
@@ -992,9 +994,6 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $DARWIN/rootfs.slt ] && VOLUME="--root-volume $DARWIN/rootfs.slt"
 	OSLOG_DEFAULT=com.apple.backboardd
-	if [ "${MUNCH_COMMCENTER:-0}" = 1 ] && [ "${MODEM:-0}" = 1 ]; then
-		OSLOG_DEFAULT="$OSLOG_DEFAULT com.apple.CommCenter com.apple.abm-helper com.apple.CommCenterRootHelper com.apple.WirelessRadioManager"
-	fi
 	[ -n "$DARWIN_JOBS" ] && USB_IPHONE="$USB_IPHONE" OSLOG=${OSLOG-"$OSLOG_DEFAULT"} OSLOG_DEBUG="${OSLOG_DEBUG:-}" ./mkjobs.py ${REST:+--rest} $VOLUME "${STAGED_JOBS[@]}" $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
 	if is_munch && [ "${LIVEFS:-0}" = 1 ] && [ -x root/bin/livefs_mounter ]; then
 		install -m 0644 com.apple.filesystems.livefileproviderd.livefs.plist \
@@ -1272,37 +1271,11 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	# The bridge jobs belong to the native profile selected by init.
 	[ "${MUNCH_SMS:-0}" != 1 ] || rm -f "root/LaunchDaemons/$sms_job.plist"
 	[ "${MUNCH_VOICE:-0}" != 1 ] || rm -f "root/LaunchDaemons/$voice_job.plist"
-	install -m 0644 "$DARWIN/rootfs/$commcenter_job" root/LaunchDaemons.munch-commcenter/
-	for helper in "${commcenter_helpers[@]}"; do
-		install -m 0644 "$DARWIN/rootfs/${commcenter_job%.plist}$helper.plist" root/LaunchDaemons.munch-commcenter/
-	done
-	# launchd can start the job while the bridge waits. Keep Mach lookups
-	# from queuing against a daemon whose main has yet to run.
-	OSLOG=${OSLOG-"$OSLOG_DEFAULT"} python3 - root/LaunchDaemons.munch-commcenter <<'PYTHON'
-import os
-import plistlib
-import sys
-from pathlib import Path
-
-directory = Path(sys.argv[1])
-oslog = os.environ.get("OSLOG", "").split()
-for label in ("com.apple.CommCenter", "com.apple.CommCenterRootHelper"):
-    path = directory / f"{label}.plist"
-    job = plistlib.loads(path.read_bytes())
-    if label == "com.apple.CommCenter":
-        for name, options in job["MachServices"].items():
-            if options is True:
-                options = {}
-                job["MachServices"][name] = options
-            if isinstance(options, dict):
-                options["HideUntilCheckIn"] = True
-    elif "all" not in oslog and label not in oslog:
-        continue
-    if "all" in oslog or label in oslog:
-        job["StandardErrorPath"] = "/dev/console"
-        job.setdefault("EnvironmentVariables", {})["OS_ACTIVITY_DT_MODE"] = "YES"
-    path.write_bytes(plistlib.dumps(job))
-PYTHON
+	# Based on xiongnemo/hakios-alioth 39af317. Scope the boot logs to the native
+	# job set. Munch stages Mav17 independently of the MODEM build option.
+	cc_oslog="com.apple.CommCenter com.apple.abm-helper com.apple.CommCenterRootHelper com.apple.WirelessRadioManager"
+	OSLOG=${OSLOG-"$cc_oslog"} OSLOG_DEBUG=${OSLOG_DEBUG-${OSLOG-"$cc_oslog"}} \
+	    ./mkjobs.py --munch-commcenter "$DARWIN/rootfs" root/LaunchDaemons.munch-commcenter
 	# The reference disables the stock Visual Voicemail job for SDX55 calls and SMS.
 	rm -f root/LaunchDaemons.munch-commcenter/com.apple.voicemail.vmd.plist
 	if [ "${MUNCH_VOICE:-0}" = 1 ]; then
@@ -1459,14 +1432,20 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	rm -rf sysroot
 	linkcopy $DARWIN/rootfs sysroot                   # hard links or clones: no copies of the 0.5 GB
 	if [ -n "$mav17_source" ]; then
-		# BBUpdater looks under both paths. The synthetic hash matches the loader's chosen node.
+		# Based on xiongnemo/hakios-alioth 0641051, e9eafc6 and a383a27.
+		# BBUpdater needs loose files. The preboot key is the loader's hash.
 		bb_hash=726564776F6F64$(printf '%082d' 0)
+		bb_hash_lower=$(printf '%s' "$bb_hash" | tr 'A-F' 'a-f')
 		bb_path=usr/local/standalone/firmware/Baseband/Mav17
 		bb_preboot="sysroot/private/preboot/$bb_hash/$bb_path"
 		rm -rf "sysroot/$bb_path" "$bb_preboot"
 		mkdir -p "sysroot/$bb_path" "$bb_preboot"
 		cp -R "$mav17_source/." "sysroot/$bb_path/"
+		python3 ./stage-mav17.py "sysroot/$bb_path"
 		linkcopy "sysroot/$bb_path/." "$bb_preboot/"
+		if [ ! -e "sysroot/private/preboot/$bb_hash_lower" ]; then
+			ln -s "$bb_hash" "sysroot/private/preboot/$bb_hash_lower"
+		fi
 	fi
 	# CommCenter finds a SIM's carrier bundle by an MCC-MNC link beside the bundles (as alioth's 46015 -> CMCC_cn).
 	# The 20F66 image has none for Indonesia, so the APN came up empty or from the modem: link Telkomsel (510-10) to its

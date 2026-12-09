@@ -438,9 +438,11 @@ MODEM_WDA_OFF	arg	modem_wda_off	Cellular	k	hakios.mpss.c
 MOTION_HOOK	arg	motion_hook	User space	u	inject_motion.c	CoreMotion left as it is (to tell what is ours from what is not)
 MRUI_METAL	arg	mrui_metal	User space	u	inject_alioth_metal.c,inject_ui.c	Enable the experimental MediaRemoteUI Metal path (default off)
 MRUI_NOBACKDROP	arg	mrui_nobackdrop	User space	u	inject_ui.c	Show Now Playing without the Metal cover backdrop (Munch RAM default)
+MUNCH_ABM_NV_GUARD	arg	munch_abm_nv_guard	User space	k	hakios.munch_baseband.cpp	Block explicit QMI profile and nonvolatile management requests on impl2
 MUNCH_ALT_IMS	arg	munch_alt_ims	User space	k	hakios.munch_baseband.cpp	
 MUNCH_ALT_RTPOK	arg	munch_alt_rtpok	User space	k	hakios.munch_baseband.cpp	
 MUNCH_ALT_VOPS	arg	munch_alt_vops	User space	k	hakios.munch_baseband.cpp	
+MUNCH_BB_DT	arg	munch_bb_dt	Loader	l	loader.c	Also publish the impl2 Mav17 baseband node under arm-io
 MUNCH_BT	arg	munch_bt	User space	k	hakios.munch_bt.c	
 MUNCH_BT_AUDIO	arg	munch_bt_audio	User space	u	init.c	Exposes the staged Bluetooth HAL to CoreAudio on RAM boots
 MUNCH_BT_RFR	arg	munch_bt_rfr	User space	k	hakios.munch_bt.c	Enables UART RX flow control for the iOS bridge

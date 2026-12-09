@@ -574,6 +574,22 @@ dt_end(struct dt_writer *w)
 	w->depth--;
 }
 
+/* Based on xiongnemo/hakios-alioth a383a27 (the Mav17 tree nodes). */
+static void
+dt_baseband(struct dt_writer *w, int mav17)
+{
+	static const uint32_t config[] = { 250, 500, 18500, 1000, 100, 100, 131, 37, 20, 100 };
+
+	dt_begin(w, "baseband");
+	dt_prop_str(w, "device_type", "baseband");
+	dt_prop_str(w, "compatible", mav17 ? "baseband,n41" : "baseband,sdx55");
+	if (mav17) {
+		dt_prop_u32(w, "class", 3);
+		dt_prop(w, "config", config, sizeof(config));
+	}
+	dt_end(w);
+}
+
 /* ------------------------------------------------------------------------ */
 /* Platform description                                                     */
 
@@ -3428,6 +3444,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	int camera_requested = 0;
 	/* "baseband=1" there too: the phone has a modem Darwin is to know of (a "baseband" node, below) */
 	int baseband_requested = 0;
+	/* munch_bb_dt=0  Also publish the impl2 Mav17 baseband node under arm-io. */
+	int baseband_arm_io = 0;
 	int buttons_off = 0;
 	int modem_impl = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
@@ -3527,6 +3545,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 		torch_requested |= starts_with(c, "munch_torch=") && (c == pi.cmdline || c[-1] == ' ') && c[12] >= '3' && c[12] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
 		baseband_requested |= starts_with(c, "baseband=1") && (c == pi.cmdline || c[-1] == ' ') && (c[10] == 0 || c[10] == ' ');
+		baseband_arm_io |= starts_with(c, "munch_bb_dt=1") && (c == pi.cmdline || c[-1] == ' ') &&
+		    (c[13] == 0 || c[13] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
@@ -4138,26 +4158,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	 * Cellular pane). As the OnePlus 8 Pro port does (hackios-op8pro, xnuloader/loader.c): under arm-io and at the root,
 	 * since which place iOS matches is not known.
 	 */
-	if (baseband_requested && modem_impl != 2) {
-		dt_begin(&w, "baseband");
-		dt_prop_str(&w, "device_type", "baseband");
-		dt_prop_str(&w, "compatible", "baseband,sdx55");
-		dt_end(&w);
+	const int mav17 = modem_impl == 2;
+	if (baseband_requested && (!mav17 || baseband_arm_io)) {
+		dt_baseband(&w, mav17);
 	}
 	dt_end(&w);
-
 	if (baseband_requested) {
-		dt_begin(&w, "baseband");
-		dt_prop_str(&w, "device_type", "baseband");
-		if (modem_impl == 2) {
-			static const uint32_t config[] = { 250, 500, 18500, 1000, 100, 100, 131, 37, 20, 100 };
-			dt_prop_str(&w, "compatible", "baseband,n41");
-			dt_prop_u32(&w, "class", 3);
-			dt_prop(&w, "config", config, sizeof(config));
-		} else {
-			dt_prop_str(&w, "compatible", "baseband,sdx55");
-		}
-		dt_end(&w);
+		dt_baseband(&w, mav17);
 	}
 	dt_end(&w);
 

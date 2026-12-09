@@ -909,6 +909,38 @@ static bool bb_wds_attach_push(uint32_t service, const uint8_t *sdu, uint32_t n)
   return false;
 }
 
+static bool bb_nv_guard;
+
+// Explicit profile and nonvolatile management requests. RMTFS from the X55
+// itself is handled separately by the read-only firmware service.
+static bool bb_nv_request(uint32_t service, uint32_t message)
+{
+  switch (service) {
+  case CBD_SVC_WDS:
+    switch (message) {
+    case 0x0027u:  // Create Profile
+    case 0x0028u:  // Modify Profile
+    case 0x0029u:  // Delete Profile
+    case 0x004au:  // Set Default Profile Number
+    case 0x0093u:  // Set LTE Attach PDN List
+    case 0x00c7u:  // Vendor profile operation
+      return true;
+    default:
+      return false;
+    }
+  case 0x02u:  // DMS activation, user lock/data and restore factory defaults
+    return (message >= 0x0032u && message <= 0x0036u && message != 0x0034u) ||
+        message == 0x0038u || message == 0x003au;
+  case 0x0eu:  // RMTFS
+  case 0x15u:  // MFS
+  case 0x1cu:  // RFSA
+  case 0x24u:  // PDC
+    return true;
+  default:
+    return false;
+  }
+}
+
 // One write from ABM on a channel, after its bytes were copied in.
 static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 {
@@ -971,6 +1003,19 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
   case CBQ_TO_MODEM: {
     const uint8_t *sdu = data + CBQ_HDR;
     uint32_t n = r.len;
+    if (bb_wds_apn_local && bb_wds_attach_push(r.service, sdu, n)) {
+      const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (m) bb_push(channel, bb_out, m);
+      static uint32_t apn_local_said;
+      if (apn_local_said++ < 8)
+        BB_LOG("WDS attach-APN push (Modify Profile 0x28, profile 255) answered here: success, not sent (wds_apn_local)\n");
+      break;
+    }
+    if (bb_nv_guard && bb_nv_request(r.service, cbd_rd16(sdu + 3))) {
+      bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), cbd_rd16(sdu + 3), CBQ_ERR_NOT_SUPPORTED,
+                      "persistent modem configuration blocked");
+      break;
+    }
     // Route B probe (report INVESTIGATION-routeB-x55-noreg.md §3.2b): one line for iOS's IMS Start
     // Network -- TLV 0x31 profile index and vendor 0xC2 -- so it can be matched against the modem's
     // own IMSDCM 0x20 request. Off with the switch; never changes the request.
@@ -1001,14 +1046,6 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (bb_req_lines++ < BB_REQ_LINES)
         BB_LOG("req svc 0x%x msg 0x%x txn %u cid %u answered here: success (vendor reporting)\n", r.service, cbd_rd16(sdu + 3),
                cbd_rd16(sdu + 1), r.cid);
-      break;
-    }
-    if (bb_wds_apn_local && bb_wds_attach_push(r.service, sdu, n)) {
-      const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
-      if (m) bb_push(channel, bb_out, m);
-      static uint32_t apn_local_said;
-      if (apn_local_said++ < 8)
-        BB_LOG("WDS attach-APN push (Modify Profile 0x28, profile 255) answered here: success, not sent (wds_apn_local)\n");
       break;
     }
     // Multiplex all CommCenter NAS (0x03) clients onto 2 X55 QRTR ports (sub 0 / sub 1)
@@ -1657,6 +1694,12 @@ IOReturn AppleBasebandUserClient::nativeMethod(uint32_t selector, IOExternalMeth
     }
     IOLockUnlock(bb_lock);
     if (result == CBC_UNSUPPORTED) BB_LOG("AppleBaseband selector %u unsupported\n", selector);
+    // Based on xiongnemo/hakios-alioth a383a27. Compare the board-call
+    // sequence across ports without printing caller-supplied scalar values.
+    static uint32_t logged;
+    if (__atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 32u)
+      BB_LOG("board selector %u: scalar-in %u, result 0x%x, scalar-out %u\n",
+             selector, args->scalarInputCount, (uint32_t)result, nout);
     for (uint32_t i = 0; i < nout; i++) args->scalarOutput[i] = out[i];
     args->scalarOutputCount = nout;
     return result;
@@ -2093,6 +2136,10 @@ extern "C" void munch_alt_bb_publish(void)
   int apnlocal = 0;
   bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
+  /* munch_abm_nv_guard=0  Block explicit QMI profile and nonvolatile management requests on impl2. */
+  int nv_guard = 0;
+  bb_nv_guard = PE_parse_boot_argn("munch_abm_nv_guard", &nv_guard, sizeof nv_guard) && nv_guard == 1;
+  if (bb_nv_guard) BB_LOG("ABM explicit nonvolatile QMI requests blocked\n");
   if (provider) {
     bb_nub_service = bb_publish<AppleBaseband>(provider, ~0u, "/baseband",
                                                bb_state_on ? "BasebandState" : nullptr, 64);
