@@ -54,7 +54,7 @@ OPTION_CALL = re.compile(r'\boption\(\s*"([a-z][a-z0-9_]*)"')
 # and boot_arg_on("search_model", false) in inject_search.m.
 BOOT_ARG_DEF = re.compile(r'^boot_arg(?:_on)?\(const char \*name(?:, bool otherwise)?\)', re.M)
 BOOT_ARG_CALL = re.compile(r'\bboot_arg(?:_on)?\(\s*"([a-z][a-z0-9_]*)"')
-LOADER = re.compile(r'starts_with\((?:c|cmd|p|a|s), "([a-z][a-z0-9_.]*)=')
+LOADER = re.compile(r'(?:starts_with\((?:c|cmd|p|a|s)|dsu_token\(pi\.cmdline), "([a-z][a-z0-9_.]*)=')
 # user space reads sysctl kern.bootargs into a buffer called arguments, args or argument, and looks in it with strstr:
 # strstr(arguments, "gltrace_at="), strstr(args, "touch_lat=1"): the name is what stands before the =
 USER = re.compile(r'(?:strstr|boot_arg_number(?:_default)?)\(\s*(?:arguments|args|argument)\s*,\s*"([a-z][a-z0-9_]*)=')
@@ -238,6 +238,10 @@ MUNCH_FEATURE_ARGS = {
     "corenfc_ndef": "1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0.",
     "disp_census": "1 logs frame delivery while the panel sleeps and measures panel wake time. Default 0.",
     "disp_off_ar": "1 pauses display autorefresh while the panel sleeps. Default 0.",
+    "dsu_boot": "1 loads a plaintext DSU system into RAM for an explicit one-shot boot. Default 0.",
+    "dsu_data": "1 keeps /private/var on DSU HFS+, 2 uses the DSU archive. Requires a verified live DSU map and write plan. Default 0.",
+    "dsu_newfs": "1 permits first-time formatting of a newly claimed DSU HFS+ data area. Default 0.",
+    "var_hfs_new": "1 permits DSU HFS+ formatting when the first block is empty. The loader injects 2 on a fresh claim. Default 0.",
     "dt_buttons": "0 suppresses the loader's buttons and multi-touch nodes on Munch. Default 1.",
     "fpd_hfs": "0 disables File Provider eligibility for the Munch RAM or HFS+ data volume. Default 1.",
     "gov_idle_pct": "Set the CPU load threshold for governor idle waits to 10–90%. Omit to keep the built-in threshold.",

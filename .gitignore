@@ -45,6 +45,10 @@ __pycache__/
 *.rej
 
 /xnuloader/*
+!/xnuloader/dsu.c
+!/xnuloader/dsu_data.c
+!/xnuloader/dsu_place.c
+!/xnuloader/dsu_sha256.h
 !/xnuloader/build.sh
 !/xnuloader/efi.h
 !/xnuloader/filemap.h

@@ -916,11 +916,54 @@ read_whole(const char *path, char *buf, size_t size)
 static int var_in_ram;          /* mount_writable mounted ramfs on /private/var */
 static int var_kept;            /* /private/var is the volume on the flash: what is in it stays */
 
+/* Based on xiongnemo/hakios-alioth 71b3339 and 96b372a overlays/userland/src/init.c. */
+static int
+dsu_hfs_uninitialized(const char *raw)
+{
+	unsigned char first[4096];
+	int fd = open(raw, O_RDONLY, 0);
+	if (fd < 0) {
+		return 0;
+	}
+	ssize_t n = pread(fd, first, sizeof(first), 0);
+	close(fd);
+	if (n != sizeof(first)) {
+		return 0;
+	}
+	for (unsigned i = 0; i < sizeof(first); i++) {
+		if (first[i] != 0) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int
+make_dsu_hfs(const char *raw)
+{
+	const char *tool = "/System/Library/Filesystems/hfs.fs/newfs_hfs";
+	char *argv[] = { (char *)tool, "-s", "-v", "Data", "-U", "0", "-G", "0", "-M", "755", "-J", (char *)raw, NULL };
+	int status = 0;
+	pid_t pid = fork();
+
+	if (pid == 0) {
+		execve(tool, argv, environ);
+		printf("  newfs_hfs: %s\n", strerror(errno));
+		_exit(127);
+	}
+	if (pid < 0 || wait4(pid, &status, 0, NULL) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		printf("  newfs_hfs failed on userdata_gsi (status %d)\n", status);
+		return 0;
+	}
+	return 1;
+}
+
 static int
 mount_data_volume(void)
 {
 	const char *name = boot_arg("var_hfs");
 	static char dev[64];
+	int dsu_hfs;
 	/* struct hfs_mount_args (bsd/hfs/hfs_mount.h) */
 	struct {
 		const char *fspec;
@@ -936,9 +979,22 @@ mount_data_volume(void)
 	}
 	strcpy(dev, "/dev/");
 	strcpy(dev + 5, name);
+	const char *dsu = boot_arg("dsu_data");
+	dsu_hfs = dsu && strcmp(dsu, "1") == 0 && strcmp(dev, "/dev/ufs_darwin_data") == 0;
+	if (dsu_hfs) {
+		/* var_hfs_new=0  Mode 1 permits an empty data header; the loader alone sets mode 2. */
+		const char *raw = "/dev/rufs_darwin_data", *fresh = boot_arg("var_hfs_new");
+		if (fresh && (strcmp(fresh, "2") == 0 ||
+		    (strcmp(fresh, "1") == 0 && dsu_hfs_uninitialized(raw)))) {
+			printf("  Creating a journaled HFS Plus volume on userdata_gsi\n");
+			if (!make_dsu_hfs(raw)) {
+				return 0;
+			}
+		}
+	}
 	memset(&args, 0, sizeof(args));
 	args.fspec = dev;
-	if (mount("hfs", "/private/var", 0, &args) != 0) {
+	if (mount("hfs", "/private/var", dsu_hfs ? 0x10000000 /* MNT_NOATIME */ : 0, &args) != 0) {
 		printf("  HFS Plus from %s: %s; a memory filesystem instead, empty at every boot\n", dev, strerror(errno));
 		return 0;
 	}
@@ -985,6 +1041,39 @@ empty_tree(const char *path, int depth)
 		lseek(fd, 0, 0);
 	}
 	close(fd);
+}
+
+/* Based on xiongnemo/hakios-alioth 2c0d0f9 overlays/userland/src/init.c. */
+static int
+keep_jb_prefix(const char *from, int *entries)
+{
+	static const char staged[] = "/private/var/.hakios-jb-stage";
+	static const char mark[] = "/private/var/.hakios-jb-stage/.hakios-prefix";
+	static const char target[] = "/private/var/jb";
+	struct stat st;
+	int fd;
+
+	if (stat("/private/var/jb/.hakios-prefix", &st) == 0) {
+		return 1;
+	}
+	if (lstat(staged, &st) == 0) {
+		empty_tree(staged, 0);
+		if (rmdir(staged) != 0) {
+			return 0;
+		}
+	}
+	if (!copy_tree(from, staged, entries)) {
+		return 0;
+	}
+	fd = open(mark, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	if (fd < 0) {
+		return 0;
+	}
+	close(fd);
+	if (lstat(target, &st) == 0) {
+		return 0;                /* preserve an existing prefix with no completion marker */
+	}
+	return rename(staged, target) == 0;
 }
 
 static void
@@ -1082,6 +1171,16 @@ mount_writable(void)
 		printf("init: jb=0: the package manager's prefix is not installed this boot\n");
 		jb = NULL;
 	}
+	const char *dsu = boot_arg("dsu_data");
+	const int keep_prefix = var_kept && dsu != NULL && strcmp(dsu, "1") == 0;
+	char own_jb[64];
+	if (keep_prefix && (jb == NULL || strcmp(jb, "/private/preboot/jb") == 0) &&
+	    (boot_arg("jb") == NULL || strcmp(boot_arg("jb"), "0") != 0)) {
+		strcpy(own_jb, in_image("/jb"));
+		if (stat(own_jb, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
+			jb = own_jb;
+		}
+	}
 	if (ok && jb != NULL) {
 		const char *to = "/private/var/jb";
 		int dirs = 0, entries = 0, grafted, users = 0;
@@ -1094,7 +1193,7 @@ mount_writable(void)
 		 * /var/jb/Applications was "Unable to register", with nothing on the files even looked at.
 		 */
 		/* the prefix is grafted anew at every boot: on the kept volume, last boot's goes first */
-		if (var_kept && lstat(to, &st) == 0) {
+		if (var_kept && !keep_prefix && lstat(to, &st) == 0) {
 			if ((st.st_mode & S_IFMT) == S_IFDIR) {
 				empty_tree(to, 0);
 				rmdir(to);
@@ -1102,7 +1201,7 @@ mount_writable(void)
 				unlink(to);
 			}
 		}
-		if (strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
+		if (!keep_prefix && strcmp(jb, "/private/preboot/jb") == 0 && stat("/private/preboot/jb-rw", &st) == 0) {
 			if (mount("ramfs", "/private/preboot/jb-rw", 0, NULL) == 0 &&
 			    symlink("/private/preboot/jb-rw/procursus", "/private/var/jb") == 0) {
 				to = "/private/preboot/jb-rw/procursus";
@@ -1110,7 +1209,7 @@ mount_writable(void)
 				printf("  the prefix on /private/preboot/jb-rw: %s\n", strerror(errno));
 			}
 		}
-		grafted = graft_tree(jb, to, 1, &dirs, &entries);
+		grafted = keep_prefix ? keep_jb_prefix(jb, &entries) : graft_tree(jb, to, 1, &dirs, &entries);
 
 		/*
 		 * All of it belongs to root, as it does on a phone, but for the user's corner of it: an
@@ -1898,6 +1997,12 @@ main(int argc, char **argv, char **envp)
 		return 1;
 	}
 	restore_var();
+	if (var_kept) {
+		const char *dsu = boot_arg("dsu_data");
+		if (dsu != NULL && strcmp(dsu, "1") == 0) {
+			fresh_gestalt_cache();
+		}
+	}
 	if (!var_kept && !flash_root_mode && boot_arg("root_apfs") == NULL) {
 		fresh_gestalt_cache();
 		if (var_in_ram) {

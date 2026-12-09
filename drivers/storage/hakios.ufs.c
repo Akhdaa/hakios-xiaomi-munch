@@ -43,6 +43,7 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/thread.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -53,6 +54,8 @@
 #include <sys/conf.h>
 #include <sys/disk.h>
 #include <sys/errno.h>
+#include <sys/mount.h>
+#include <sys/vnode.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
@@ -73,6 +76,7 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
 #define BLOCK_MAX_PARTS    160
 #define BLOCK_MAX_UNITS    16
 #define BLOCK_PART_UNIT    1u                          /* a whole logical unit, not a partition */
+#define BLOCK_PART_VIRTUAL 2u                         /* loader-backed DSU extents without a native LUN */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
 #define BLOCK_OP_WRITE_FAST 2u                         /* written only: the data volume's (the loader, BLOCK_OP_WRITE_FAST) */
@@ -88,6 +92,11 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
  * that is): at least the layout's 20 GiB.
  */
 #define UFS_WRITE_FIRST    2042368ULL                  /* darwin's blocks of 4096 */
+/* Based on xiongnemo/hakios-alioth 71b3339 devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.ufs.c. */
+#define UFS_DSU_FIRST      256ULL
+#define UFS_DSU_MIN        ((12ULL << 30) / 4096)
+#define UFS_DSU_STORE_FROM (8ULL << 30)
+#define UFS_DSU_STORE_END  (12ULL << 30)
 #define UFS_DARWIN_MIN     5242875ULL                  /* the first phone's darwin, in blocks of 4096 */
 
 struct loader_block_part {
@@ -215,13 +224,18 @@ static int ufs_var_busy_pid;
 
 /* ufs_write=1 and the one partition it is for: everything else answers EROFS as it always did */
 static int ufs_write_part = -1;
+static uint64_t ufs_write_first = UFS_WRITE_FIRST;
+static uint32_t ufs_dsu_mode;
 static volatile bool ufs_write_busy;            /* a write of ours has this kernel's list out: not a failure */
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
 
 /* /dev/ufs_darwin_data: the minor number past every partition's, and the block size it is counted in */
 #define UFS_DATA_MINOR     BLOCK_MAX_PARTS
+#define UFS_DATA_BLOCK     1u
+#define UFS_DATA_CHAR      2u
 static uint32_t ufs_data_bsize = 4096;
+static uint32_t ufs_data_writer;
 static bool ufs_data_used;                      /* opened for writing this run: the packed store is not */
 static LCK_MTX_DECLARE(ufs_data_mtx, &ufs_lck_grp);     /* one write of the data volume at a time */
 
@@ -612,7 +626,7 @@ ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint6
 	if (len == 0 || offset % nbs != 0 || len % nbs != 0) {
 		return EINVAL;          /* whole blocks only: nothing is read before a write */
 	}
-	if (offset / nbs < UFS_WRITE_FIRST || offset > ufs_part_bytes(part) ||
+	if (offset / nbs < ufs_write_first || offset > ufs_part_bytes(part) ||
 	    len > ufs_part_bytes(part) - offset) {
 		/* the Darwin volume, the cryptexes, and anything past the partition's end: never */
 		ufs_write_refused++;
@@ -682,13 +696,13 @@ ufs_write_restore(void)
 static bool
 ufs_is_data(dev_t dev)
 {
-	return ufs_ready && ufs_write_part >= 0 && (uint32_t)minor(dev) == UFS_DATA_MINOR;
+	return ufs_ready && ufs_write_part >= 0 && ufs_dsu_mode != 2 && (uint32_t)minor(dev) == UFS_DATA_MINOR;
 }
 
 static uint64_t
 ufs_data_bytes(void)
 {
-	return ufs_part_bytes((uint32_t)ufs_write_part) - UFS_WRITE_FIRST * 4096;
+	return ufs_part_bytes((uint32_t)ufs_write_part) - ufs_write_first * 4096;
 }
 
 /*
@@ -713,7 +727,7 @@ ufs_data_flush(void)
 	lck_mtx_lock(&ufs_write_mtx);
 	lck_mtx_lock(&ufs_lock);
 	/* one block in bounds, for the loader's checks; nothing of it is touched */
-	error = ufshc_list_in() ? EIO : ufs_request(BLOCK_OP_FLUSH, (uint32_t)ufs_write_part, UFS_WRITE_FIRST, 1, NULL, NULL);
+	error = ufshc_list_in() ? EIO : ufs_request(BLOCK_OP_FLUSH, (uint32_t)ufs_write_part, ufs_write_first, 1, NULL, NULL);
 	lck_mtx_unlock(&ufs_lock);
 	lck_mtx_unlock(&ufs_write_mtx);
 	return error;
@@ -727,7 +741,7 @@ ufs_data_flush(void)
 static int
 ufs_data_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
 {
-	uint64_t base = UFS_WRITE_FIRST * 4096, size = ufs_data_bytes();
+	uint64_t base = ufs_write_first * 4096, size = ufs_data_bytes();
 	uint8_t *bounce;
 	int error = 0;
 
@@ -823,6 +837,19 @@ ufs_data_ioctl(u_long cmd, caddr_t data)
 	case DKIOCGETMAXBLOCKCOUNTWRITE:
 		*(uint64_t *)data = ufs_buffer_size / ufs_data_bsize;
 		return 0;
+	case DKIOCGETMAXBYTECOUNTREAD:
+	case DKIOCGETMAXBYTECOUNTWRITE:
+		if (ufs_dsu_mode != 1) {
+			return ENOTTY;
+		}
+		*(uint64_t *)data = ufs_buffer_size;
+		return 0;
+	case DKIOCISSOLIDSTATE:
+		if (ufs_dsu_mode != 1) {
+			return ENOTTY;
+		}
+		*(uint32_t *)data = 1;
+		return 0;
 	case DKIOCSYNCHRONIZE:
 	case DKIOCSYNCHRONIZECACHE:
 		return ufs_data_flush();
@@ -831,22 +858,45 @@ ufs_data_ioctl(u_long cmd, caddr_t data)
 	}
 }
 
+/* HFS and the formatter must not open their two nodes for writing at the same time. */
+static int
+ufs_data_open(int flags, uint32_t kind)
+{
+	int error = 0;
+
+	if (flags & FWRITE) {
+		lck_mtx_lock(&ufs_write_mtx);
+		if (ufs_var_busy_pid != 0 ||
+		    (ufs_dsu_mode == 1 && ufs_data_writer != 0 && (kind == UFS_DATA_CHAR || ufs_data_writer != kind))) {
+			error = EBUSY;
+		} else {
+			ufs_data_used = true;
+			if (ufs_dsu_mode == 1) {
+				ufs_data_writer = kind;
+			}
+		}
+		lck_mtx_unlock(&ufs_write_mtx);
+	}
+	return error;
+}
+
+static void
+ufs_data_close(uint32_t kind)
+{
+	lck_mtx_lock(&ufs_write_mtx);
+	if (ufs_data_writer == kind) {
+		ufs_data_writer = 0;
+	}
+	lck_mtx_unlock(&ufs_write_mtx);
+}
+
 /* ---- the devices ---- */
 
 static int
 ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 {
 	if (ufs_is_data(dev)) {
-		if (flags & FWRITE) {
-			lck_mtx_lock(&ufs_write_mtx);
-			if (ufs_var_busy_pid != 0) {
-				lck_mtx_unlock(&ufs_write_mtx);
-				return EBUSY;   /* a saver is writing the packed store into darwin */
-			}
-			ufs_data_used = true;
-			lck_mtx_unlock(&ufs_write_mtx);
-		}
-		return 0;
+		return ufs_data_open(flags, UFS_DATA_BLOCK);
 	}
 	if (!ufs_ready || (uint32_t)minor(dev) >= ufs_parts || (ufs_page->part[minor(dev)].flags & BLOCK_PART_UNIT)) {
 		return ENXIO;
@@ -861,8 +911,11 @@ ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 static int
 ufs_copen(dev_t dev, int flags, int devtype, proc_t p)
 {
+	if (ufs_is_data(dev)) {
+		return ufs_data_open(flags, UFS_DATA_CHAR);
+	}
 	if ((flags & FWRITE) && ufs_write_part >= 0 && (uint32_t)minor(dev) == (uint32_t)ufs_write_part) {
-		if (ufs_data_used) {
+		if (ufs_data_used || ufs_dsu_mode == 1) {
 			return EBUSY;   /* the data volume is in darwin this run */
 		}
 		flags &= ~FWRITE;
@@ -871,8 +924,11 @@ ufs_copen(dev_t dev, int flags, int devtype, proc_t p)
 }
 
 static int
-ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+ufs_close(dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
 {
+	if (ufs_dsu_mode == 1 && ufs_is_data(dev)) {
+		ufs_data_close(UFS_DATA_BLOCK);
+	}
 	return 0;
 }
 
@@ -882,6 +938,11 @@ static void ufs_write_restore(void);
 static int
 ufs_cclose(dev_t dev, int flags, int devtype, proc_t p)
 {
+	if (ufs_dsu_mode == 1 && ufs_is_data(dev)) {
+		(void)ufs_data_flush();
+		ufs_data_close(UFS_DATA_CHAR);
+		return 0;
+	}
 	if (ufs_write_part >= 0 && (uint32_t)minor(dev) == (uint32_t)ufs_write_part) {
 		ufs_write_restore();
 	}
@@ -985,6 +1046,43 @@ ufs_psize(dev_t dev)
 	return ufs_ready && part < ufs_parts ? (int)ufs_bsize[part] : -1;
 }
 
+/* newfs_hfs opens the raw counterpart of the DSU HFS device. Use the same bounded I/O as the block node. */
+static int
+ufs_data_raw(bool write, struct uio *uio)
+{
+	uint64_t size = ufs_data_bytes();
+	uint8_t *bounce;
+	int error = 0;
+
+	if (uio_offset(uio) < 0 || (uint64_t)uio_offset(uio) > size ||
+	    (write && (uint64_t)uio_resid(uio) > size - (uint64_t)uio_offset(uio))) {
+		return EINVAL;
+	}
+	bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
+	if (bounce == NULL) {
+		return ENOMEM;
+	}
+	while (!error && uio_resid(uio) > 0 && (uint64_t)uio_offset(uio) < size) {
+		uint64_t at = (uint64_t)uio_offset(uio);
+		uint64_t len = MIN((uint64_t)uio_resid(uio), MIN(ufs_buffer_size, size - at));
+
+		if (write) {
+			error = uiomove((caddr_t)bounce, (int)len, uio);
+			if (!error && (error = ufs_data_io(true, at, bounce, len))) {
+				uio_setoffset(uio, (off_t)at);
+				uio_setresid(uio, uio_resid(uio) + (user_ssize_t)len);
+			}
+		} else {
+			error = ufs_data_io(false, at, bounce, len);
+			if (!error) {
+				error = uiomove((caddr_t)bounce, (int)len, uio);
+			}
+		}
+	}
+	kfree_data(bounce, ufs_buffer_size);
+	return error;
+}
+
 /*
  * A read of /dev/rufs_NAME: a bufferful at a time into memory of this kernel's and out to the
  * reader with uiomove. Not physio, which hands the driver the reader's own address to copy to --
@@ -1000,6 +1098,9 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 	uint8_t *bounce;
 	int error = 0;
 
+	if (ufs_is_data(dev)) {
+		return ufs_data_raw(false, uio);
+	}
 	if (!ufs_ready || part >= ufs_parts) {
 		return ENXIO;
 	}
@@ -1042,6 +1143,17 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 	uint8_t *bounce;
 	int error = 0;
 
+	if (ufs_is_data(dev)) {
+		return ufs_data_writer == UFS_DATA_CHAR ? ufs_data_raw(true, uio) : EBADF;
+	}
+	if (ufs_dsu_mode == 1) {
+		return EROFS;
+	}
+	if (ufs_dsu_mode == 2 && (uio_offset(uio) < 0 || (uint64_t)uio_offset(uio) < UFS_DSU_STORE_FROM ||
+	    (uint64_t)uio_offset(uio) >= UFS_DSU_STORE_END ||
+	    (uint64_t)uio_resid(uio) > UFS_DSU_STORE_END - (uint64_t)uio_offset(uio))) {
+		return EROFS;
+	}
 	if (!ufs_ready || part >= ufs_parts || ufs_write_part < 0 || part != (uint32_t)ufs_write_part) {
 		return EROFS;
 	}
@@ -1114,6 +1226,53 @@ static const struct cdevsw ufs_cdevsw = {
  * so twenty seconds here is well inside both. Nothing else of the way out has happened yet: the
  * GPU, the DSPs and this kernel's transfer list are still as the run had them.
  */
+/* Sync the mounted DSU volume in a worker so a stuck file system cannot prevent loader return. */
+static bool ufs_dsu_sync_started;
+static volatile int ufs_dsu_sync_result;
+
+static int
+ufs_sync_dsu_mount(mount_t mp, void *arg)
+{
+	if (vfs_statfs(mp)->f_fsid.val[0] == (int32_t)makedev(ufs_bmajor, UFS_DATA_MINOR) && !vfs_isrdonly(mp)) {
+		*(int *)arg = VFS_SYNC(mp, MNT_WAIT, vfs_context_kernel());
+		return VFS_RETURNED_DONE;
+	}
+	return VFS_RETURNED;
+}
+
+static void
+ufs_sync_dsu_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	int sync_error = ENOENT;
+
+	vfs_iterate(LK_NOWAIT, ufs_sync_dsu_mount, &sync_error);
+	os_atomic_store(&ufs_dsu_sync_result, ufs_data_flush() == 0 && !sync_error ? 1 : -1, release);
+}
+
+static void
+ufs_sync_dsu_on_return(uint32_t ms)
+{
+	thread_t thread;
+
+	lck_mtx_lock(&ufs_write_mtx);
+	bool start = !ufs_dsu_sync_started && ufs_data_writer == UFS_DATA_BLOCK;
+	ufs_dsu_sync_started |= start;
+	lck_mtx_unlock(&ufs_write_mtx);
+	if (!start) {
+		return;
+	}
+	if (kernel_thread_start(ufs_sync_dsu_thread, NULL, &thread) != KERN_SUCCESS) {
+		printf("ufs: could not start the HFS+ sync worker\n");
+		return;
+	}
+	thread_deallocate(thread);
+	for (uint64_t waited = 0; !os_atomic_load(&ufs_dsu_sync_result, acquire) && waited < ms; waited += 20) {
+		IOSleep(20);
+	}
+	printf("ufs: DSU HFS+ run-end flush %s\n", os_atomic_load(&ufs_dsu_sync_result, acquire) == 1 ?
+	    "completed" : "did not complete");
+}
+
 void
 hakios_var_save_on_return(void)
 {
@@ -1124,6 +1283,10 @@ hakios_var_save_on_return(void)
 		return;
 	}
 	PE_parse_boot_argn("var_save_ms", &ms, sizeof(ms));
+	if (ufs_dsu_mode == 1) {
+		ufs_sync_dsu_on_return(ms);
+		return;
+	}
 	printf("var_store: the run is ending: the data volume is asked for\n");
 	ufs_var_save = VAR_SAVE_WANTED;
 	while (ufs_var_save != VAR_SAVE_DONE && waited < ms) {
@@ -1767,8 +1930,23 @@ hakios_ufs_init(void)
 	check = 0;
 	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
 		uint32_t offered = ufs_page->write_part_plus_one;
+		uint32_t dsu_mode = 0;
 
-		if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
+		(void)PE_parse_boot_argn("dsu_data", &dsu_mode, sizeof(dsu_mode));
+		if (dsu_mode == 1 || dsu_mode == 2) {
+			if (offered != 1 || ufs_parts != 1 || ufs_page->write_first != UFS_DSU_FIRST ||
+			    ufs_page->part[0].flags != BLOCK_PART_VIRTUAL || ufs_page->part[0].unit != 0xffff ||
+			    ufs_page->part[0].lun != 0xff || ufs_page->part[0].start_lba != 0 ||
+			    ufs_page->part[0].blocks < UFS_DSU_MIN || ufs_page->part[0].block_size != 4096 ||
+			    strncmp((const char *)ufs_page->part[0].name, "darwin", 7) != 0) {
+				printf("ufs: invalid DSU data handoff, writes refused\n");
+				return;
+			}
+			ufs_dsu_mode = dsu_mode;
+			ufs_write_first = UFS_DSU_FIRST;
+		}
+
+		if (offered == 0 || offered > ufs_parts || ufs_page->write_first != ufs_write_first) {
 			printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
 			    "line too, and a loader that knows about writes)\n");
 		}
@@ -1778,16 +1956,16 @@ hakios_ufs_init(void)
 			if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) != 0) {
 				continue;
 			}
-			if (i != offered - 1) {
+			if (i != offered - 1 || ufs_page->write_first != ufs_write_first) {
 				why = "the loader offers another partition";
 			} else if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
 				why = "it is a whole logical unit, not the partition";
-			} else if (ufs_page->part[i].unit != 0) {
+			} else if (!ufs_dsu_mode && ufs_page->part[i].unit != 0) {
 				/* the first unit UEFI lists, which this kernel's own driver reads as LUN 0 and
 				 * has compared with the loader's reads; the device path this firmware gives
 				 * says no logical unit number at all, so part[].lun is 0xff for every unit */
 				why = "it is not on the first logical unit";
-			} else if (ufs_page->part[i].blocks < UFS_DARWIN_MIN) {
+			} else if (!ufs_dsu_mode && ufs_page->part[i].blocks < UFS_DARWIN_MIN) {
 				why = "it is smaller than the layout's 20 GiB";
 			} else if (ufs_page->part[i].block_size != 4096) {
 				why = "its blocks are not 4096 bytes";
@@ -1798,12 +1976,18 @@ hakios_ufs_init(void)
 			}
 			ufs_write_part = (int)i;
 		}
-		if (ufs_write_part >= 0) {
+		if (ufs_write_part >= 0 && ufs_dsu_mode == 2) {
+			printf("ufs: userdata_gsi archive writes enabled, logical bytes 8 GiB through 12 GiB\n");
+		} else if (ufs_write_part >= 0) {
 			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
-			    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
-			    (ufs_page->part[ufs_write_part].blocks - UFS_WRITE_FIRST) * 4096 >> 20);
+			    "everything else of the storage is read only\n", ufs_write_first,
+			    (ufs_page->part[ufs_write_part].blocks - ufs_write_first) * 4096 >> 20);
 			if (devfs_make_node(makedev(ufs_bmajor, UFS_DATA_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
 			    "ufs_darwin_data") != NULL) {
+				if (ufs_dsu_mode == 1) {
+					(void)devfs_make_node(makedev(ufs_cmajor, UFS_DATA_MINOR), DEVFS_CHAR,
+					    UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_data");
+				}
 				printf("ufs: /dev/ufs_darwin_data: the same %llu MB as a block device, for the data volume; "
 				    "%s\n", ufs_data_bytes() >> 20, ufs_data_op() == BLOCK_OP_WRITE_FAST ?
 				    "writes flushed when the file system asks" : "every write flushed and read back (an older loader)");

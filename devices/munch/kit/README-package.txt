@@ -9,3 +9,12 @@ Logs: get-log.bat saves the phone's log into logs\ (while iOS runs, or after it 
 not after a reboot to Android). The Wi-Fi address and serial number are blanked out in it.
 
 This folder holds Apple's files (from the IPSW), your phone's firmware and your Wi-Fi password: keep it to yourself.
+
+Optional Android DSU boot and kept iOS data
+
+  See DSU.md before installing. install-dsu.bat, dsu-status.bat,
+  start-keep-data.bat, update-dsu.bat, reset-dsu-data.bat and remove-dsu.bat
+  use the Android DSU slot. Writing actions show a plan unless you pass
+  -Apply, then ask for confirmation. Supply the Android USB device privately
+  using -Serial or ANDROID_SERIAL. Add -DryRun for a plan without a phone.
+  After installation, boot-ios.ps1 -Dsu starts the read-only DSU test.

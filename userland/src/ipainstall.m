@@ -25,6 +25,7 @@
 // An application's STATE -- its data container and its app group containers, as a zip
 // (data/..., group/<GROUP-ID>/...) -- can go to the computer (SAVE over the computer's connection, or -S) and come
 // back with the IPA at the next boot (STATE, or -s): the computer keeps it (start.ps1's apps\state\BUNDLE-ID.zip).
+#include <CommonCrypto/CommonDigest.h>
 #include <limits.h>
 #include <stdlib.h>
 #import <Foundation/Foundation.h>
@@ -424,6 +425,36 @@ unpack_archive(NSString *ipa, NSString *dest, BOOL preview)
 
 // ---------------------------------------------------------------- the data container
 
+/* Based on xiongnemo/hakios-alioth bc2845d and a33a9e8 overlays/userland/src/ipainstall.m. */
+static NSString *boot_arg(const char *name);
+static NSMutableSet<NSString *> *fresh_push_data;
+static BOOL observing_pushed_install;
+static NSString *last_pushed_bundle;
+
+static BOOL
+dsu_keeps_apps(void)
+{
+	struct statfs fs;
+	return [boot_arg("dsu_data") isEqualToString:@"1"] && statfs("/private/var", &fs) == 0 &&
+	    strcmp(fs.f_fstypename, "hfs") == 0;
+}
+
+static NSString *
+managed_bundle_home(NSString *bundle_id)
+{
+	if (!bundle_id.length || !dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager",
+	    RTLD_NOW)) {
+		return nil;
+	}
+	Class mcm = NSClassFromString(@"MCMAppContainer");
+	MCMContainer *container = [mcm containerWithIdentifier:bundle_id createIfNecessary:YES existed:NULL error:NULL];
+	NSString *path = container.url.path.stringByResolvingSymlinksInPath;
+	NSString *parent = path.stringByDeletingLastPathComponent;
+
+	return [parent isEqualToString:@BUNDLES] || [parent isEqualToString:@"/var/containers/Bundle/Application"] ?
+	    path : nil;
+}
+
 // The application's home: containermanagerd's own when it makes one, else a directory laid out as it would
 static NSString *
 data_container(NSString *bundle_id)
@@ -439,6 +470,9 @@ data_container(NSString *bundle_id)
 		MCMContainer *c = [mcm containerWithIdentifier:bundle_id createIfNecessary:YES existed:&existed error:&error];
 
 		if (c.url != nil) {
+			if (!existed && observing_pushed_install) {
+				[fresh_push_data addObject:bundle_id];
+			}
 			say("ipainstall: data container %s (containermanagerd, %s)\n", c.url.path.UTF8String,
 			    existed ? "kept" : "new");
 			return c.url.path;
@@ -603,7 +637,6 @@ download(NSString *url_string, BOOL preview)
 
 // ---------------------------------------------------------------- signing (src/adhoc_sign.c)
 
-static NSString *boot_arg(const char *name);
 static NSDictionary *inspect_app(NSString *app);
 
 /*
@@ -784,11 +817,52 @@ ram_install_directory(NSString *path)
 	    ram_install_directory(path.stringByDeletingLastPathComponent);
 }
 
+/* Keep the former app until LaunchServices has accepted the replacement. */
+static BOOL
+install_managed_app(NSString *app, NSString *bundle_id, NSString *scratch)
+{
+	NSFileManager *fm = NSFileManager.defaultManager;
+	NSString *home = managed_bundle_home(bundle_id);
+	if (home == nil) {
+		say("ipainstall: containermanagerd did not provide a bundle container\n");
+		return NO;
+	}
+	NSString *destination = [home stringByAppendingPathComponent:app.lastPathComponent];
+	NSString *backup = [scratch stringByAppendingPathComponent:@"previous.app"];
+	BOOL hadDestination = [fm fileExistsAtPath:destination];
+
+	if (hadDestination && ![fm moveItemAtPath:destination toPath:backup error:NULL]) {
+		return NO;
+	}
+	BOOL placed = [fm moveItemAtPath:app toPath:destination error:NULL];
+	if (!placed || !register_app(destination)) {
+		if (placed) {
+			[fm removeItemAtPath:destination error:NULL];
+		}
+		if (hadDestination) {
+			if ([fm moveItemAtPath:backup toPath:destination error:NULL]) {
+				register_app(destination);
+			} else {
+				say("ipainstall: previous app bundle remains in the temporary staging directory\n");
+			}
+		}
+		return NO;
+	}
+	for (NSString *name in [fm contentsOfDirectoryAtPath:home error:NULL]) {
+		if ([name.pathExtension isEqualToString:@"app"] && ![name isEqualToString:app.lastPathComponent]) {
+			[fm removeItemAtPath:[home stringByAppendingPathComponent:name] error:NULL];
+		}
+	}
+	last_pushed_bundle = bundle_id;
+	return YES;
+}
+
 static BOOL
 install_ipa_once(NSString *ipa, NSDictionary *reviewed)
 {
 	NSFileManager *fm = NSFileManager.defaultManager;
 	BOOL inspect = reviewed != nil || ipa_inspect_enabled();
+	BOOL keep = dsu_keeps_apps();
 
 	if (inspect && (!ram_install_directory(@BUNDLES) || !ram_install_directory(@DATA))) {
 		return NO;
@@ -806,7 +880,8 @@ install_ipa_once(NSString *ipa, NSDictionary *reviewed)
 		}
 		return ok;
 	}
-	NSString *dir = [@BUNDLES stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+	NSString *dir = [(keep ? @"/private/var/tmp/hakios-unpack" : @BUNDLES)
+	    stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
 
 	[fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
 	NSString *app = unpack_archive(ipa, dir, inspect);
@@ -830,6 +905,13 @@ install_ipa_once(NSString *ipa, NSDictionary *reviewed)
 		sign_bundle(app, inspect);
 	} else {
 		say("ipainstall: bundle signature page hashes match; signatures kept\n");
+	}
+	if (keep) {
+		BOOL ok = install_managed_app(app, bundle_id, dir);
+		if (ok || ![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"previous.app"]]) {
+			[fm removeItemAtPath:dir error:NULL];
+		}
+		return ok;
 	}
 	if (!register_app(app)) {
 		[fm removeItemAtPath:dir error:NULL];
@@ -1461,6 +1543,67 @@ said_to(int fd, BOOL (^work)(void))
 	return ok;
 }
 
+#define KEPT_IPAS "/private/var/db/hakios-pushed.plist"
+
+static NSString *
+ipa_file_digest(NSString *file)
+{
+	unsigned char bytes[65536], digest[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256_CTX hash;
+	ssize_t n;
+	int fd = open(file.fileSystemRepresentation, O_RDONLY);
+
+	if (fd < 0) {
+		return nil;
+	}
+	CC_SHA256_Init(&hash);
+	while ((n = read(fd, bytes, sizeof(bytes))) > 0) {
+		CC_SHA256_Update(&hash, bytes, (CC_LONG)n);
+	}
+	close(fd);
+	if (n < 0) {
+		return nil;
+	}
+	CC_SHA256_Final(digest, &hash);
+	NSMutableString *hex = [NSMutableString string];
+	for (size_t i = 0; i < sizeof(digest); i++) {
+		[hex appendFormat:@"%02x", digest[i]];
+	}
+	return hex;
+}
+
+static BOOL
+install_pushed_ipa(NSString *name, NSString *file)
+{
+	if (!dsu_keeps_apps()) {
+		return install_ipa(file);
+	}
+	NSString *sha = ipa_file_digest(file);
+	NSMutableDictionary *record = [NSMutableDictionary dictionaryWithContentsOfFile:@KEPT_IPAS] ?:
+	    [NSMutableDictionary dictionary];
+	NSDictionary *old = record[name];
+	NSString *bundleID = old[@"id"];
+	NSString *at = bundleID ? [LSApplicationProxy applicationProxyForIdentifier:bundleID].bundleURL.path : nil;
+
+	if (sha != nil && [old[@"sha256"] isEqualToString:sha] && at != nil &&
+	    [NSFileManager.defaultManager fileExistsAtPath:[at stringByAppendingPathComponent:@"Info.plist"]]) {
+		say("ipainstall: %s already installed from the same IPA\n", name.UTF8String);
+		return YES;
+	}
+	last_pushed_bundle = nil;
+	observing_pushed_install = YES;
+	BOOL installed = install_ipa(file);
+	observing_pushed_install = NO;
+	if (!installed) {
+		return NO;
+	}
+	if (sha != nil && last_pushed_bundle != nil) {
+		record[name] = @{ @"id": last_pushed_bundle, @"sha256": sha };
+		[record writeToFile:@KEPT_IPAS atomically:YES];
+	}
+	return YES;
+}
+
 static void
 push_session(int fd)
 {
@@ -1474,6 +1617,7 @@ push_session(int fd)
 		return;
 	}
 	send_text(fd, "OK\n");
+	fresh_push_data = dsu_keeps_apps() ? [NSMutableSet set] : nil;
 	while (read_line(fd, line, sizeof(line))) {
 		NSString *tmp = [@"/private/var/tmp" stringByAppendingPathComponent:
 		    [NSString stringWithFormat:@"push-%@.zip", NSUUID.UUID.UUIDString]];
@@ -1489,11 +1633,19 @@ push_session(int fd)
 			}
 			BOOL ok = said_to(fd, ^BOOL {
 				if (state) {
+					if (dsu_keeps_apps() && ![fresh_push_data containsObject:name]) {
+						say("ipainstall: %s's existing data kept\n", name.UTF8String);
+						return YES;
+					}
 					say("ipainstall: %s's state from the computer, %.1f MB\n", name.UTF8String, size / 1e6);
-					return restore_state(name, tmp);
+					BOOL restored = restore_state(name, tmp);
+					if (restored) {
+						[fresh_push_data removeObject:name];
+					}
+					return restored;
 				}
 				say("ipainstall: %s from the computer, %.1f MB\n", name.UTF8String, size / 1e6);
-				return install_ipa(tmp);
+				return install_pushed_ipa(name, tmp);
 			});
 
 			unlink(tmp.fileSystemRepresentation);

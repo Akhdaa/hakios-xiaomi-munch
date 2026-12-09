@@ -397,7 +397,7 @@ if [ "$bt_audio" = 1 ]; then
 	fi
 fi
 # start.bat's launcher refuses arguments it does not list: find that out here, not on the phone
-args=$(python3 - "$ROOT/win-boot/boot-ios.ps1" "$OUT/boot-ios.ps1" "$args" "$wifi_file" "$WIFI_RSSI_EVENT" <<'EOF'
+args=$(python3 - "$ROOT/win-boot/boot-ios.ps1" "$OUT/boot-ios-ram.ps1" "$args" "$wifi_file" "$WIFI_RSSI_EVENT" <<'EOF'
 import re, sys
 from pathlib import Path
 
@@ -451,6 +451,19 @@ echo "copying the system image ($(( $(stat -c %s "$U/system.apfs") >> 20 )) MB)"
 cp "$U/system.apfs" "$OUT/system.apfs"
 cp "$ROOT/devices/munch/kit/start.bat" "$ROOT/devices/munch/kit/get-log.bat" \
 	"$ROOT/devices/munch/kit/README-package.txt" "$OUT/"
+cp "$ROOT/docs/porting/munch-dsu.md" "$OUT/DSU.md"
+for launcher in boot-ios.ps1 dsu-common.ps1 dsu.ps1 install-dsu.bat dsu-status.bat remove-dsu.bat \
+	reset-dsu-data.bat update-dsu.bat start-keep-data.bat; do
+	cp "$ROOT/devices/munch/kit/$launcher" "$OUT/"
+done
+rm -f "$OUT/dsu-data-ready.txt"
+if [ -f "$ROOT/sysimage/rootfs/System/Library/Filesystems/hfs.fs/newfs_hfs" ] &&
+   [ -f "$U/root/bin/ipainstall" ] &&
+   strings -a "$KIT/prebuilt/kernel-munch.bin" | grep -F 'invalid DSU data handoff' >/dev/null &&
+   strings -a "$U/root/sbin/init" | grep -F 'Creating a journaled HFS Plus volume on userdata_gsi' >/dev/null &&
+   strings -a "$U/root/bin/ipainstall" | grep -F 'containermanagerd did not provide a bundle container' >/dev/null; then
+	printf '%s\n' 'The package contains the DSU kernel, init, IPA installer and formatter.' > "$OUT/dsu-data-ready.txt"
+fi
 windows_platform_tools
 cp "$PT"/adb.exe "$PT"/fastboot.exe "$PT"/AdbWinApi.dll "$PT"/AdbWinUsbApi.dll "$OUT/bin/" 2> /dev/null || true
 rm -f "$KIT/usb-payload.bin"

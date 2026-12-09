@@ -40,6 +40,9 @@ if [ ${#tests[@]} -eq 0 ]; then
 	if ht_has_pd "$what"; then
 		tests+=(pd_pe_test)
 	fi
+	if ht_has_dsu "$what"; then
+		tests+=(dsu_map_test)
+	fi
 fi
 
 if [ -n "$mutations" ]; then

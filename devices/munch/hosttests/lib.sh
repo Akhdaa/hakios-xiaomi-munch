@@ -8,6 +8,7 @@ HT_TESTS="psci_sleep_test gic_v3_irq_test buttons_test cpufreq_sleep_test batter
 HT_SOURCES="xnu/files/osfmk/arm64/psci_smp.c xnu/files/osfmk/arm64/psci_smp.h xnu/files/osfmk/arm64/gic_v3_irq.c
 	drivers/input/hakios.buttons.c drivers/power/hakios.cpufreq.c drivers/power/hakios.battery.cpp
 	xnu/files/bsd/sys/hakios.input.h xnu/files/bsd/sys/hakios.version.h"
+HT_DSU_SOURCES="xnuloader/dsu_place.c xnuloader/dsu_sha256.h"
 HT_CP_SOURCES="devices/munch/drivers/power/hakios.munch_cp.c devices/munch/drivers/power/hakios.munch_pd.c
 	xnu/files/bsd/sys/hakios.munch_cp.h"
 HT_PD_SOURCES="drivers/usb/hakios.pd_pe.c drivers/usb/hakios.pd_pe.h"
@@ -40,6 +41,14 @@ ht_has_pd() {
 	fi
 }
 
+ht_has_dsu() {
+	if [ "$1" = worktree ]; then
+		test -f "$HT_ROOT/xnuloader/dsu_place.c"
+	else
+		git -C "$HT_ROOT" cat-file -e "$1:xnuloader/dsu_place.c" 2>/dev/null
+	fi
+}
+
 # ht_sources DIR WHAT: the overlay's files under DIR/src; WHAT is "worktree" or a revision (HEAD, a hash ...)
 ht_sources() {
 	local dir=$1 what=$2 f sources=$HT_SOURCES
@@ -48,6 +57,9 @@ ht_sources() {
 	fi
 	if ht_has_pd "$what"; then
 		sources="$sources $HT_PD_SOURCES"
+	fi
+	if ht_has_dsu "$what"; then
+		sources="$sources $HT_DSU_SOURCES"
 	fi
 	for f in $sources; do
 		mkdir -p "$dir/src/$(dirname "$f")"

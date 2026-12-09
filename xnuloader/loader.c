@@ -1578,6 +1578,7 @@ ufs_survey(void)
 #define BLOCK_VERSION      3
 #define BLOCK_MAX_PARTS    160
 #define BLOCK_MAX_UNITS    16
+#define BLOCK_PART_VIRTUAL 2u                          /* DSU-backed device with no native LUN */
 #define BLOCK_PART_UNIT    1u                          /* the entry is a whole logical unit, not a partition */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
@@ -1693,6 +1694,7 @@ static int blk_wfe;
 static int block_enabled;
 static int block_write_requested;       /* ufs_write=1 on the command line */
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
+static uint64_t block_write_first = BLOCK_WRITE_FIRST;
 static uint64_t block_writes, block_writes_refused, block_write_bytes;
 
 /* the bytes of a device path before its end node */
@@ -1979,6 +1981,8 @@ block_is_darwin(const efi_partition_info *info, const efi_block_io *bio, const s
 	return 1;
 }
 
+#include "dsu_data.c"
+
 static void
 block_start(void)
 {
@@ -1998,6 +2002,20 @@ block_start(void)
 
 	memset(&block_shared, 0, sizeof(block_shared));
 	block_tables();
+	if (dsu_data_mode != DSU_NONE) {
+		struct loader_block_part *bp = &block_shared.part[0];
+		memcpy(bp->name, "darwin", sizeof("darwin"));
+		bp->block_size = DSU_BLOCK;
+		bp->blocks = dsu_data_media.last_block + 1;
+		bp->unit = 0xffff;
+		bp->lun = 0xff;
+		bp->flags = BLOCK_PART_VIRTUAL;
+		block_bios[0] = &dsu_data_bio;
+		block_shared.parts = 1;
+		block_write_part = 0;
+		block_write_first = DSU_DATA_FIRST;
+		goto finish;
+	}
 	/* the logical units: the block devices that are not partitions of another */
 	if (!EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &blk_guid, NULL, &count, &handles))) {
 		for (uint64_t i = 0; i < count && nunits < BLOCK_MAX_UNITS; i++) {
@@ -2094,6 +2112,7 @@ block_start(void)
 	} else if (hc_requested) {
 		print("ufs: the kernel's own transfer list is not offered: the controller is not as UEFI keeps it\n");
 	}
+finish:
 	hc_refused_reads = 0;
 	hc_log_skips = 0;
 	/* per run, like the two above: this loader stays resident across runs, and a tally carried
@@ -2101,7 +2120,7 @@ block_start(void)
 	block_writes = block_writes_refused = block_write_bytes = 0;
 	if (block_write_part >= 0) {
 		block_shared.write_part_plus_one = (uint32_t)block_write_part + 1;
-		block_shared.write_first = BLOCK_WRITE_FIRST;
+		block_shared.write_first = block_write_first;
 		block_shared.write_caps = BLOCK_CAN_FAST;
 	}
 	block_shared.magic = BLOCK_MAGIC;
@@ -2317,7 +2336,7 @@ block_poll(void)
 		} else if (storage_map != NULL) {
 			s = op == BLOCK_OP_READ ? block_read_file(bio, lba, count) : 0x800000000000000fULL;
 		} else if (op == BLOCK_OP_WRITE || op == BLOCK_OP_WRITE_FAST || op == BLOCK_OP_FLUSH) {
-			if (block_write_part < 0 || part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
+			if (block_write_part < 0 || part != (uint32_t)block_write_part || lba < block_write_first) {
 				/* not darwin, or not past what the build writes from the computer: never */
 				if (block_writes_refused++ < 8) {
 					print("ufs: a write of %d blocks from %d of %s: REFUSED\n", count, lba,
@@ -3261,6 +3280,8 @@ otg_pool_arg(const char *value)
 	return addr != 0 ? addr : UINT64_MAX;
 }
 
+#include "dsu.c"
+
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 {
@@ -3344,6 +3365,32 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 		print("unexpected kernel layout\n");
 		return 0;
 	}
+	/* dsu_boot=0  Load the installed DSU system into RAM for an explicit one-shot boot. */
+	const int dsu_boot = dsu_token(pi.cmdline, "dsu_boot=1");
+	/* dsu_data=0  1 uses a journaled HFS+ volume, 2 uses an archive on userdata_gsi. */
+	enum dsu_action requested_data = dsu_token(pi.cmdline, "dsu_data=1") ? DSU_HFS : DSU_NONE;
+	if (dsu_token(pi.cmdline, "dsu_data=2")) {
+		if (requested_data != DSU_NONE) {
+			return 0;
+		}
+		requested_data = DSU_ARCHIVE;
+	}
+	/* dsu_newfs=0  Allow a fresh DSU HFS+ volume, never reformat a claimed area. */
+	const int dsu_newfs = dsu_token(pi.cmdline, "dsu_newfs=1");
+	if (dsu_boot || requested_data != DSU_NONE) {
+		if (PLAT != &platform_munch || pi.filemap || pi.resident || pi.resident_rd || !pi.ramdisk_size ||
+		    (dsu_boot && requested_data != DSU_NONE)) {
+			print("dsu: incompatible payload\n");
+			return 0;
+		}
+	}
+	if (dsu_boot) {
+		const char *why = dsu_load(&pi, 0);
+		if (why != NULL) {
+			print("dsu: %s\n", why);
+			return 0;
+		}
+	}
 	if (!choose_window(&pi)) {
 		return 0;
 	}
@@ -3359,6 +3406,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	uint64_t rd1_pa = 0, rd1_size = 0;
 
 	if (pi.resident_rd != 0) {
+		dsu_resident = dsu_verified = 0;
 		/*
 		 * The size is the payload's word: one that does not even fit above the resident address would wrap
 		 * the page rounding or the device tree address below, and the room check after them would pass.
@@ -3375,6 +3423,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	 * "oem ramdisk" puts it, once per run, and taken as if it had been sent.
 	 */
 	if (pi.resident != NULL) {
+		dsu_resident = dsu_verified = 0;
 		if (win_size <= RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE ||
 		    pi.resident_size > win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE) {
 			print("resident %x does not fit in the memory window\n", (uint64_t)pi.resident_size);
@@ -3454,6 +3503,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	 * loader asked for (the loader stays resident across runs) */
 	block_write_requested = 0;
 	block_write_part = -1;
+	block_write_first = BLOCK_WRITE_FIRST;
+	dsu_data_mode = DSU_NONE;
+	dsu_data_fresh = 0;
 	/*
 	 * the same for the other storage requests (they are only ever OR-ed in below): without this a run
 	 * that did not ask for ufs=2 is still offered a stale page and given its ufs_shared_pa
@@ -3585,6 +3637,37 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	    (usb_storage_args || hc_requested || ufs_requested || pi.filemap != NULL || (lend_usb && rd_size == 0))) {
 		print("usb: these modes require a RAM disk without UFS or persistent data boot arguments\n");
 		return 0;
+	}
+	const char *dsu_args = "";
+	if (dsu_resident == 1 && (usb_storage_args || hc_requested || ufs_requested || block_write_requested)) {
+		print("dsu: a separate UFS or data volume was requested\n");
+		return 0;
+	}
+	if (requested_data != DSU_NONE) {
+		if (dsu_planned != requested_data || dsu_resident != 1 || !dsu_verified ||
+		    usb_requested || passcode_requested || cpu0_ram || usb_storage_args || hc_requested || ufs_requested ||
+		    checkpoint == CHECKPOINT_SELFTEST || str_len(pi.cmdline) > KERNEL_LINE_LENGTH - 320) {
+			print("dsu: persistent data requires a verified plan and compatible boot arguments\n");
+			return 0;
+		}
+		dsu_planned = DSU_NONE;
+		if (!dsu_open_data(requested_data, dsu_newfs)) {
+			print("dsu: userdata_gsi unavailable or its marker does not match\n");
+			return 0;
+		}
+		dsu_data_mode = requested_data;
+		block_start();
+		if (requested_data == DSU_HFS) {
+			if (dsu_data_fresh) {
+				dsu_args = "ufs=2 ufs_write=1 var_hfs=ufs_darwin_data var_hfs_new=2 ";
+			} else if (dsu_token(pi.cmdline, "var_hfs_new=1")) {
+				dsu_args = "ufs=2 ufs_write=1 var_hfs=ufs_darwin_data var_hfs_new=1 ";
+			} else {
+				dsu_args = "ufs=2 ufs_write=1 var_hfs=ufs_darwin_data var_hfs_new=0 ";
+			}
+		} else {
+			dsu_args = "ufs=2 ufs_write=1 var_store=1 ";
+		}
 	}
 	if (battery_requested) {
 		charger_start();
@@ -3824,9 +3907,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 			print("usb host: no reserved DMA pool; XNU may allocate its own below 4 GiB\n");
 		}
 	}
+	for (; *dsu_args && n < sizeof(kernel_line) - 1; dsu_args++) {
+		kernel_line[n++] = *dsu_args;
+	}
 	const char *rest = pi.cmdline;
 	for (; *rest && n < sizeof(kernel_line) - 1; rest++) {
 		kernel_line[n++] = *rest;
+	}
+	if (*rest != 0 && requested_data != DSU_NONE) {
+		print("dsu: boot arguments would be truncated\n");
+		return 0;
 	}
 	if (*rest != 0 && passcode_requested) {
 		print("passcode: boot arguments would be truncated\n");
@@ -4406,7 +4496,6 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 #define USB_CHUNK    (1024 * 1024)
 
 static usb_device_protocol *USB;
-static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download that follows */
 static uint8_t *usb_rx_buf, *usb_tx_buf;
 static int usb_connected, usb_lent;
 static int usb_rx_queued; /* one OUT transfer for the next command */
@@ -4658,7 +4747,8 @@ fb_command(char *cmd)
 	{
 		if (busy && (starts_with(cmd, "oem ramdisk") || starts_with(cmd, "download:") || starts_with(cmd, "oem run") ||
 		    starts_with(cmd, "oem selftest") || starts_with(cmd, "oem hang") || starts_with(cmd, "oem recording") ||
-		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap"))) {
+		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem dsu") || str_eq(cmd, "oem verify") ||
+		    starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap"))) {
 			fb_reply("FAIL", "a kernel is running (oem stop ends it)");
 		} else if (starts_with(cmd, "oem stop")) {
 			/* the kernel looks at this once a second and comes back as it does when its time is up */
@@ -4692,12 +4782,18 @@ fb_command(char *cmd)
 			} else {
 				fb_reply("OKAY", "");
 			}
+		} else if (str_eq(cmd, "oem verify")) {
+			dsu_verify();
+		} else if (str_eq(cmd, "oem dsu") || starts_with(cmd, "oem dsu ")) {
+			dsu_command(cmd);
 		} else if (starts_with(cmd, "oem ramdisk")) {
 			/* "oem ramdisk": the next download is a root image for the resident area; "oem ramdisk none" drops it */
 			struct payload_info pi;
 
 			if (starts_with(cmd, "oem ramdisk none")) {
 				resident_rd_size = 0;
+				dsu_resident = dsu_verified = 0;
+				dsu_planned = DSU_NONE;
 				/* (an "oem ramdisk" before this one must not leave the next download aimed at the resident area) */
 				download_to_ramdisk = 0;
 				fb_reply("OKAY", "");
@@ -4721,6 +4817,8 @@ fb_command(char *cmd)
 			if (to_ramdisk) {
 				dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
 				resident_rd_size = 0;
+				dsu_resident = dsu_verified = 0;
+				dsu_planned = DSU_NONE;
 			}
 			if (total == 0 || total > limit) {
 				fb_reply("FAIL", "bad size");
@@ -4763,6 +4861,7 @@ fb_command(char *cmd)
 				}
 				if (to_ramdisk) {
 					resident_rd_size = total;
+					dsu_resident = 2;
 				}
 				fb_reply("OKAY", "");
 			} else {
@@ -4842,6 +4941,8 @@ fb_command(char *cmd)
 				set_result("not-started", 0, 0);
 				compose_logs(NULL, 0);
 			}
+			dsu_clear_binding();
+			dsu_verified = 0;
 		} else if (starts_with(cmd, "oem hang")) {
 			fb_reply("OKAY", "watchdog test: not petting any more");
 			for (;;) {

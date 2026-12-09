@@ -163,6 +163,9 @@ disp_census	k
 disp_off_ar	k
 display_probe	k
 dl_max	u
+dsu_boot	l
+dsu_data	klu
+dsu_newfs	l
 dt_buttons	lu
 epoch	k
 exec_env	k
@@ -771,6 +774,7 @@ ustacks_ms	k
 ustacks_threads	k
 ustacks_tname	k
 var_hfs	klu
+var_hfs_new	lu
 var_save_ms	k
 var_store	klu
 vblur	u
