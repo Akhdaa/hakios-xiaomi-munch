@@ -26,6 +26,7 @@ AF_FAST	arg	af_fast	User space	u	camera_device.c	Measure each sweep point once a
 AF_NOTIFY	arg	af_notify	User space	u	camera_device.c	Post AFOperationCompleted on the capture stream (default off)
 AF_PROBE	arg	af_probe	User space	u	camera_device.c	Log CMCapture focus metadata lookups on iOS 16.5 20F66 (default off)
 AF_STATUS	arg	af_status	User space	u	camera_device.c	Report tap focus progress, and with 2 include stability and lens position (default off)
+AIRPLANE	arg	airplane	User space	u	init.c	1 starts iOS in airplane mode with Wi-Fi kept on (the three settings iOS writes, each only when absent; alioth e6aec69). Default 0.
 AMP_HOLD_MS	arg	amp_hold_ms	Audio and battery	k	hakios.sound.c	
 AMP_LEAD_MS	arg	amp_lead_ms	Audio and battery	k	hakios.sound.c	
 AMP_LOOK_MS	arg	amp_look_ms	Audio and battery	k	hakios.sound.c	
@@ -294,6 +295,7 @@ GPUGOV_JUMP	arg	gpugov_jump	GPU and display	k	hakios.adreno.c
 GPUGOV_TOUCH_MS	arg	gpugov_touch_ms	GPU and display	k	hakios.adreno.c	
 GPUGOV_UP	arg	gpugov_up	GPU and display	k	hakios.adreno.c	
 HALT_TO_LOADER	arg	halt_to_loader	CPU, memory and boot	k	loader_return.c	
+HAPTIC_BST_IGNORE	arg	haptic_bst_ignore	Haptics and torch	k	hakios.haptic.c	1 plays through a boost short circuit flag alone instead of resetting the haptic chip, as Android masks it (alioth eefbb2c). Default 0.
 HAPTIC_EFFECT	arg	haptic_effect	Haptics and torch	k	hakios.haptic.c	
 HAPTIC_I2C_FIX	arg	haptic_i2c_fix	Haptics and torch	k	hakios.haptic.c	
 HAPTIC_IDLE	arg	haptic_idle	Haptics and torch	k	hakios.haptic.c	
@@ -317,10 +319,11 @@ LANG	arg	lang	User space	u	init.c	Seed RAM preferences before launchd, for examp
 LAYERCHECK	arg	layercheck	User space	u	inject_ui.c	
 LOADER_LEAVE	arg	loader_leave	Touch and buttons	k	hakios.input.c	Let root write 1 to kern.hakios.leave to return to the loader (default off)
 LOADER_QUIESCE_IRQOFF	arg	loader_quiesce_irqoff	CPU, memory and boot	k	loader_return.c	Mask interrupts before driver quiesce, including on single-core boots (default 0)
+LOADER_RETURN_WALL	arg	loader_return_wall	CPU, memory and boot	k	loader_return.c	1 counts loader_return_after on CNTVCT_EL0, which runs on during system sleep, so a test run that slept still ends on time (alioth 03ba485). Default 0.
 LOC_POLL	arg	loc_poll	User space	u	loc_enable.m	Sets the fallback app census interval for loc_enable --all
 LOGSAVE	arg	logsave	User space	u	logsave.c	Capture the console into RAM-backed /private/var/log/hakios on Munch. Set 0 to disable.
 LOGSAVE_DARK_MS	arg	logsave_dark_ms	User space	u	logsave.c	Poll the console every 200–2000 ms while blanked. Omit for the normal 100 ms interval.
-LOGSAVE_ROTATE	arg	logsave_rotate	User space	u	logsave.c	Rotate logs at the requested size in MiB and compress closed segments. Default 0.
+LOGSAVE_ROTATE	arg	logsave_rotate	User space	u	logsave.c	Rotate logs at the requested size in MiB and compress closed segments. Default 16; 0 writes one file per boot.
 LSD_HRN	arg	lsd_hrn	User space	u	inject_lsd.m	0 leaves +[LSHRNSupport deviceConfiguredForHRN] as it is (lsd waits for mobileactivationd, the clipboard and identifierForVendor hang); default 1 answers NO at once (alioth b651072).
 M2V_UTRACE	arg	m2v_utrace	User space	u	HakiosMetalCA.m	Turnip's GPU trace of every render pass (u_trace) into a file, printed during the run
 MACHINE_NAME	arg	machine_name	CPU, memory and boot	k	GenericARMPE.cpp	
@@ -442,6 +445,7 @@ MUNCH_BT	arg	munch_bt	User space	k	hakios.munch_bt.c
 MUNCH_BT_AUDIO	arg	munch_bt_audio	User space	u	init.c	Exposes the staged Bluetooth HAL to CoreAudio on RAM boots
 MUNCH_BT_RFR	arg	munch_bt_rfr	User space	k	hakios.munch_bt.c	Enables UART RX flow control for the iOS bridge
 MUNCH_CAM	arg	munch_cam	User space	k	hakios.munch_camera.c	read IDs from the three Camera.app sensors
+MUNCH_CC_TRACE	arg	munch_cc_trace	User space	u	munch_commcenter_trace.m	1 logs which CommCenter XPC requests each client sends and the shape of each answer (class or nil, error code; never a value), for the first few calls of each. Default 0.
 MUNCH_CELL_PAGE	arg	munch_cell_page	User space	u	munch_cell_settings.m	Use the X55 Cellular Data page (default with native CommCenter)
 MUNCH_CHARGE	arg	munch_charge	User space	k	hakios.munch_battery.c	
 MUNCH_CHARGE_LIMIT	arg	munch_charge_limit	User space	k	hakios.munch_battery.c	

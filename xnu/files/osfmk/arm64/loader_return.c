@@ -736,11 +736,27 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	loader_return_test((void *)(uintptr_t)(as_panic ? 2 : 1));
 }
 
+/*
+ * boot-arg loader_return_wall=1 (alioth 03ba485): loader_return_after counted on CNTVCT_EL0, the counter that runs on
+ * while the system sleeps (psci_smp.c's sleep loop counts by it). The timer above runs on mach_absolute_time(), which
+ * stops for a sleep (ml_arm_sleep()), so a run that slept did not end at its time. With it, a sleeping system wakes for
+ * the run's end (hakios_sleep_run_over()) and loader_stop_poll() ends the run within a second; the timer stays as the
+ * end for a run that never slept. Off by default.
+ */
+static uint64_t loader_return_wall_at;          /* CNTVCT_EL0 of the run's end; 0: not asked for */
+
+static uint64_t
+loader_return_counter(void)
+{
+	__builtin_arm_isb(ISB_SY);
+	return __builtin_arm_rsr64("CNTVCT_EL0");
+}
+
 __startup_func
 static void
 loader_return_timer_init(void)
 {
-	uint32_t seconds = 0;
+	uint32_t seconds = 0, wall = 0;
 	uint64_t deadline;
 
 	if (!PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0) {
@@ -749,6 +765,9 @@ loader_return_timer_init(void)
 	thread_call_t call = thread_call_allocate(loader_return_timer, NULL);
 	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(call, deadline);
+	if (PE_parse_boot_argn("loader_return_wall", &wall, sizeof(wall)) && wall != 0) {
+		loader_return_wall_at = loader_return_counter() + (uint64_t)seconds * __builtin_arm_rsr64("CNTFRQ_EL0");
+	}
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_return_timer_init);
 
@@ -763,6 +782,10 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 {
 	uint64_t deadline;
 
+	if (loader_return_wall_at != 0 && loader_return_counter() >= loader_return_wall_at) {
+		loader_return_wall_at = 0;
+		loader_return_timer(NULL, NULL);      /* (loader_return_wall=1: the run's end by the counter, after a sleep) */
+	}
 	if (loader_live.stop) {
 		if (!loader_return_claim_worker()) {
 			return;
@@ -962,6 +985,15 @@ hakios_sleep_alive(bool feed)
 		loader_live.heartbeat++;
 	}
 	return loader_live.stop != 0;
+}
+
+/* For the same loop: the run's end has come by the counter (loader_return_wall=1) -- the system wakes for it */
+bool hakios_sleep_run_over(void);
+
+bool
+hakios_sleep_run_over(void)
+{
+	return loader_return_wall_at != 0 && loader_return_counter() >= loader_return_wall_at;
 }
 
 /* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */

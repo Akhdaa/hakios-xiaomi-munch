@@ -479,6 +479,15 @@ put(uint8_t reg, uint8_t value)
 	return true;
 }
 
+/*
+ * haptic_bst_ignore=1 (alioth eefbb2c, issue #5 there): a BOOST SHORT CIRCUIT flag alone (0x80, no other fault) is
+ * said and played through instead of putting the chip into reset. Android's driver masks it (SYSINTM) and never looks;
+ * a reset makes the next tap a first one again, so the flag comes back at each. Any other fault still stops the chip.
+ * Off by default.
+ */
+static uint32_t haptic_bst_ignore;
+static unsigned bst_ignored;
+
 /* The chip's interrupt flags (reading clears them): false, and the chip given up on, if one is a fault. */
 static bool
 healthy(const char *when)
@@ -493,6 +502,13 @@ healthy(const char *when)
 			give_up("the flags could not be read");
 		}
 		return false;
+	}
+	if ((flags & SYSINT_FAULTS) == SYSINT_BOOST_SHORT && haptic_bst_ignore) {
+		if (bst_ignored++ < 8) {
+			say("haptic: %s: the chip reports %#04x: BOOST SHORT CIRCUIT alone -- played through (haptic_bst_ignore, %u)\n",
+			    when, flags, bst_ignored);
+		}
+		return true;
 	}
 	if (flags & SYSINT_FAULTS) {
 		say("haptic: %s: the chip reports %#04x:%s%s%s%s%s\n", when, flags, flags & SYSINT_BOOST_SHORT ? " BOOST SHORT CIRCUIT" : "",
@@ -1250,6 +1266,9 @@ hakios_haptic_init(void)
 	if (board == &board_munch && level == 5) {
 		haptic_recover = 1;
 		(void)PE_parse_boot_argn("haptic_recover", &haptic_recover, sizeof(haptic_recover));
+	}
+	if (PE_parse_boot_argn("haptic_bst_ignore", &haptic_bst_ignore, sizeof(haptic_bst_ignore)) && haptic_bst_ignore) {
+		say("haptic: haptic_bst_ignore=1: a boost short circuit flag alone is played through, as Android does\n");
 	}
 	if (PE_parse_boot_argn("haptic_tap_floor", &tap_floor_pct, sizeof(tap_floor_pct))) {
 		if (tap_floor_pct > 100) {

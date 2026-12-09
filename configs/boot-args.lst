@@ -27,6 +27,7 @@ af_fast	u
 af_notify	u
 af_probe	u
 af_status	u
+airplane	u
 amp_hold_ms	k
 amp_lead_ms	k
 amp_look_ms	k
@@ -306,6 +307,7 @@ gpugov_up	k
 hakios_kver	k
 halt_to_loader	k
 haptic	k
+haptic_bst_ignore	k
 haptic_effect	k
 haptic_i2c_fix	k
 haptic_idle	k
@@ -331,6 +333,7 @@ layercheck	u
 loader_leave	k
 loader_quiesce_irqoff	k
 loader_return_after	kl
+loader_return_wall	k
 loc_poll	u
 logsave	u
 logsave_dark_ms	u
@@ -460,6 +463,7 @@ munch_bt	k
 munch_bt_audio	u
 munch_bt_rfr	k
 munch_cam	k
+munch_cc_trace	u
 munch_cell_page	u
 munch_charge	k
 munch_charge_limit	k

@@ -12,7 +12,8 @@
  * at most LOG_CAP bytes each, with the oldest files removed past DIR_CAP. The files are local to this RAM boot.
  * Set logsave=0 to disable capture. A kernel without kern.hakios.conslog leaves the job inactive.
  *
- * logsave_rotate=N (2026-12-05, the owner: "空闲时 rotate + 压缩"; off by default -- without it, one file as above):
+ * logsave_rotate=N (2026-12-05, the alioth owner: "空闲时 rotate + 压缩"; ON by default since alioth c434612 (2026-12-08) --
+ * 16 MB when not given; logsave_rotate=0: one file per boot as above):
  * this boot's console goes into segments of N MB, console-YYYYMMDD-HHMMSS-pNNN.log, a new one as soon as the live one
  * is full (only a close and an open). A segment that is closed -- and an earlier boot's whole file -- is packed into
  * NAME.gz by a thread of background priority (CPU and disk throttled by the system) when the phone is idle: the
@@ -580,6 +581,10 @@ main(void)
 {
 	long arg = boot_value("logsave");
 	long rotate = boot_value("logsave_rotate");
+	/* (alioth c434612) on by default: segments of 16 MB; logsave_rotate=0 is off */
+	if (rotate < 0) {
+		rotate = 16;
+	}
 	struct statfs fs;
 	struct conslog_head *head;
 	char path[1024], stamp[32], *buf;
