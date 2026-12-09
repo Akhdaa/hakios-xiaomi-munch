@@ -146,7 +146,7 @@ makes a folder with `boot-ios.bat`. HakiOS's general guides: [docs/](docs/index.
 
 ## Documentation
 
-Documentation of the port: [t.me/ProjectIseng](https://t.me/ProjectIseng) (Telegram).
+Documentation of the port: [Telegram](https://t.me/ProjectIseng).
 
 ## Credits
 
