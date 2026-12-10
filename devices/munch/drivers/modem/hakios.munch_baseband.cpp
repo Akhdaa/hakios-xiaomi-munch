@@ -562,6 +562,59 @@ static void bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32
   BB_LOG("qmi: %s ch %u svc 0x%x cid %u type %u msg 0x%x txn %u len %u err 0x%x n %u t %u\n",
          dir, channel, service, cid, type, message, txn, n, error, count, bb_now_ms());
 }
+// CTL as ABM sees it: every GetClientId (the service asked for, the client id given, the error), every ReleaseClientId,
+// and the X55's service list at the first GetVersionInfo. Never TLV contents beyond those numbers.
+#define BB_CTL_LINES 96u
+static uint32_t bb_ctl_lines;
+static bool bb_ctl_tlv(const uint8_t *f, uint32_t len, uint32_t type, const uint8_t **v, uint32_t *vlen)
+{
+  if (len < CBQ_HDR + CBQ_CTL_HDR) return false;
+  uint32_t at = CBQ_HDR + CBQ_CTL_HDR;
+  const uint32_t end = at + (uint32_t)(f[CBQ_HDR + 4] | f[CBQ_HDR + 5] << 8);
+  if (end > len) return false;
+  while (at + 3u <= end) {
+    const uint32_t t = f[at], l = (uint32_t)(f[at + 1] | f[at + 2] << 8);
+    if (at + 3u + l > end) return false;
+    if (t == type) { *v = f + at + 3u; *vlen = l; return true; }
+    at += 3u + l;
+  }
+  return false;
+}
+static void bb_ctl_note(uint32_t qmux, const uint8_t *req, uint32_t req_len, const uint8_t *ans, uint32_t ans_len)
+{
+  if (req_len < CBQ_HDR + CBQ_CTL_HDR || req[4] != 0u || bb_ctl_lines >= BB_CTL_LINES) return;
+  const uint32_t msg = (uint32_t)(req[CBQ_HDR + 2] | req[CBQ_HDR + 3] << 8);
+  const uint8_t *v = nullptr;
+  uint32_t vlen = 0, error = 0xffffu;
+  if (bb_ctl_tlv(ans, ans_len, 0x02u, &v, &vlen) && vlen >= 4u) error = (uint32_t)(v[2] | v[3] << 8);
+  if (msg == CBQ_CTL_GET_CLIENT_ID) {
+    const uint32_t service = bb_ctl_tlv(req, req_len, 0x01u, &v, &vlen) && vlen >= 1u ? v[0] : 0xffffu;
+    const uint32_t cid = bb_ctl_tlv(ans, ans_len, 0x01u, &v, &vlen) && vlen >= 2u ? v[1] : 0xffffu;
+    bb_ctl_lines++;
+    BB_LOG("CTL qmux%u GetClientId svc 0x%x -> cid %u error 0x%x%s\n", qmux + 1u, service, cid, error,
+           cbq_server_find(&bb_qmux, service) ? "" : (cbq_private_service(&bb_qmux, service) ? " (private)" : " (no X55 server)"));
+  } else if (msg == CBQ_CTL_RELEASE_CLIENT_ID) {
+    const uint32_t service = bb_ctl_tlv(req, req_len, 0x01u, &v, &vlen) && vlen >= 2u ? v[0] : 0xffffu;
+    const uint32_t cid = vlen >= 2u ? v[1] : 0xffffu;
+    bb_ctl_lines++;
+    BB_LOG("CTL qmux%u ReleaseClientId svc 0x%x cid %u error 0x%x\n", qmux + 1u, service, cid, error);
+  } else if (msg == CBQ_CTL_GET_VERSION_INFO || msg == CBQ_CTL_SYNC) {
+    static uint32_t listed;
+    bb_ctl_lines++;
+    BB_LOG("CTL qmux%u %s error 0x%x\n", qmux + 1u, msg == CBQ_CTL_SYNC ? "Sync" : "GetVersionInfo", error);
+    if (msg == CBQ_CTL_GET_VERSION_INFO && listed++ < 2u) {
+      char line[220];
+      uint32_t w = 0, count = 0;
+      for (unsigned i = 0; i < CBQ_MAX_SERVERS && w + 8u < sizeof line; i++) {
+        if (!bb_qmux.server[i].present) continue;
+        count++;
+        w += (uint32_t)snprintf(line + w, sizeof line - w, " %x", bb_qmux.server[i].service);
+      }
+      line[w < sizeof line ? w : sizeof line - 1] = 0;
+      BB_LOG("X55 QMI servers (%u):%s\n", count, line);
+    }
+  }
+}
 // A QMUX frame (I/F type 1, length, flags, service, client id, then the SDU).
 static void bb_trace_frame(const char *dir, uint32_t channel, const uint8_t *frame, uint32_t len)
 {
@@ -994,6 +1047,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (r.service == CBD_SVC_NAS && r.local_port >= CBQ_PORT_BASE && r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS)
       bb_nas_sub[r.local_port - CBQ_PORT_BASE] = 0;
     ims_note_ctl(data, len, bb_out, r.len);
+    bb_ctl_note(qmux, data, len, bb_out, r.len);
     bb_push(channel, bb_out, r.len);
     if (bb_qmux.ctl_other != bb_ctl_logged) {
       bb_ctl_logged = bb_qmux.ctl_other;
