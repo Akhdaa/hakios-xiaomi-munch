@@ -14,7 +14,8 @@
 #   WIFI_SETUP=preconfigured (default) reuse or ask for a boot-time network. An empty name selects Settings.
 #   WIFI_SETUP=settings      choose the network in Settings and omit any saved password from this package.
 #   WIFI_RSSI_EVENT=1/0      report Wi-Fi signal strength immediately on reconnect (default 1).
-#   FW_FROM=DIR        take the fw-* directories from DIR instead of the phone (a second assembly)
+#   FW_FROM=DIR        take the fw-* directories from DIR instead of the phone (a second assembly; an older
+#                      munch-kit-* beside this one is found by itself, with its IPSW and IPSW extraction)
 #   FW_PULL=1          pull every enabled firmware group again (complete groups are reused by default)
 #   BACKUP=1/0         back up the firmware partitions as .img files before pulling firmware (default 0)
 #   JB=1 / JB=0        add Sileo (a rootless jailbreak prefix) to the system, or not (asked when run in a terminal)
@@ -61,6 +62,33 @@ export PATH=$TOOLS:$PATH
 log() { printf '\n== %s\n' "$*"; }
 die() { echo "assemble: $*" >&2; exit 1; }
 [ -f "$KIT/prebuilt/kernel-munch.bin" ] && [ -f "$KIT/prebuilt/kernel-munch.ver" ] && [ -d "$ROOT/devices/munch" ] || die "this is not an unpacked kit ($KIT)"
+
+# A newer kit unpacked beside an older one (munch-kit-*): its IPSW, its IPSW extraction and its firmware are reused
+# instead of being downloaded, unpacked or pulled again. IPSW=, SYSIMAGE_FROM= and FW_FROM= given here win; a firmware
+# group the old kit lacks is still pulled from the phone. The newest older kit comes first.
+IPSW_NAME=iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw
+old_kits=()
+while IFS= read -r -d '' old; do
+	[ "$old" -ef "$KIT" ] || old_kits+=("$old")
+done < <(find "$(dirname "$KIT")" -mindepth 1 -maxdepth 1 -type d -name 'munch-kit-*' -printf '%T@ %p\0' 2>/dev/null |
+	sort -z -rn | sed -z 's/^[^ ]* //')
+for old in "${old_kits[@]}"; do
+	if [ -z "${IPSW:-}" ] && [ "$(stat -c %s "$KIT/$IPSW_NAME" 2>/dev/null)" != 6165698198 ] &&
+	   [ "$(stat -c %s "$old/$IPSW_NAME" 2>/dev/null)" = 6165698198 ]; then
+		IPSW=$old/$IPSW_NAME
+		echo "Reusing the IPSW of $old"
+	fi
+	if [ -z "${SYSIMAGE_FROM:-}" ] && [ ! -f "$ROOT/sysimage/.done-rootfs" ] &&
+	   [ -f "$old/source/sysimage/.done-rootfs" ] && [ -f "$old/source/sysimage/DeviceTree.d22ap.im4p" ]; then
+		SYSIMAGE_FROM=$old/source/sysimage
+		echo "Reusing the IPSW extraction of $old"
+	fi
+	if [ -z "${FW_FROM:-}" ] && compgen -G "$old/source/fw-*" > /dev/null; then
+		FW_FROM=$old/source
+		export FW_FROM
+		echo "Reusing the firmware of $old (groups it lacks are pulled from the phone)"
+	fi
+done
 
 backup_warning="They hold this phone's identity (IMEI, addresses, calibration): keep them private."
 
@@ -524,6 +552,8 @@ for launcher in boot-ios.ps1 apps-push.ps1 fetch-phone-log.ps1 fetch-phone-log.b
 done
 rm -f "$OUT/dsu-data-ready.txt"
 cp "$ROOT/devices/munch/kit/settings.bat" "$OUT/"
+# cmd.exe reads batch files with LF line ends badly (a goto can miss its label): CRLF in the package
+for bat in "$OUT"/*.bat; do sed -i 's/\r$//; s/$/\r/' "$bat"; done
 if [ "$SETTINGS_KEEP" = 0 ]; then
 	{
 		echo "# Settings added to the kernel's arguments at every start (start.bat reads this file). Save, and the next"

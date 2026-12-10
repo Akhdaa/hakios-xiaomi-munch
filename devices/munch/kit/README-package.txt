@@ -1,8 +1,9 @@
 iOS 16.5 on the POCO F4 (munch), in RAM
 
   1. Connect the phone in Android (USB debugging on) or in fastboot (Power + Volume Down).
-  2. Run start.bat (with Sileo in the package it first asks whether to boot with it). It boots Mu-Silicium and the loader with "fastboot boot", uploads system.apfs (about 100 s)
-     and starts the kernel. iOS appears about 30-45 s later.
+  2. Run start.bat and press Enter (1: boot in RAM; with Sileo in the package it then asks whether to boot with it).
+     It boots Mu-Silicium and the loader with "fastboot boot", uploads system.apfs (about 100 s) and starts the
+     kernel. iOS appears about 30-45 s later.
   3. A reboot (hold Power) brings Android back. Nothing is ever flashed or written to the phone's storage.
 
 Logs: get-log.bat saves the phone's log into logs\ (while iOS runs, or after it returned to the loader;
@@ -10,6 +11,12 @@ not after a reboot to Android). The Wi-Fi address, serial number and app session
 fetch-phone-log.bat fetches the phone's whole console log (kernel and programs) over Wi-Fi while iOS runs,
 as logs\phone-console-<time>.zip; the PC and the phone must be on the same network. It may hold your Wi-Fi
 network's name: look before you share it.
+
+start.bat's menu, optional entries:
+  2    boot with the system image from Android's DSU slot (seconds instead of the upload; data stays in RAM)
+  4-7  DSU status, install (system image only), update, remove: needs Magisk root and the phone in Android.
+       The DSU is Android's own "Dynamic System" files in /data; no partition is changed. See DSU.md.
+  8    fetch-phone-log, 9 settings (below). The same tools are also there as separate .bat files.
 
 Settings: settings.bat opens settings.txt, boot arguments start.bat adds at every start (lang=zh-Hans, ...);
 a key there replaces the package's own value. Storage and passcode modes are not taken from it.

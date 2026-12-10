@@ -24,7 +24,9 @@ Modelled on [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth
 ## Making the package
 
 Run `assemble.bat` on Windows or `bash assemble.sh` on Linux. Assembly asks about backup, sensors, System Check,
-Sileo and Wi-Fi before any downloads. Connect the phone in Android and allow root if a backup or firmware pull is
+Sileo, language, other boot arguments and Wi-Fi before any downloads. A kit unpacked beside an older `munch-kit-*`
+reuses that kit's IPSW, IPSW extraction and firmware (and its Wi-Fi network) instead of downloading or pulling them
+again. Connect the phone in Android and allow root if a backup or firmware pull is
 needed. Then assembly
 
 1. optionally backs up the firmware partitions as images, then pulls the missing firmware groups from Android over read-only adb
@@ -32,8 +34,10 @@ needed. Then assembly
 3. builds the boot image from the IPSW's device tree, the loader and the kit's prebuilt Mu-Silicium UEFI. Nothing is compiled from EDK2.
 4. builds the system image, root disk and payload, and writes `ios-munch/` with `start.bat`, `get-log.bat`, adb and fastboot.
 
-Then run `start.bat` in `ios-munch/` with the phone in Android or fastboot (with Sileo in the package it asks first
-whether to boot with it). A reboot brings Android back. `get-log.bat` saves the log, with the Wi-Fi address, serial number
+Then run `start.bat` in `ios-munch/` with the phone in Android or fastboot and press Enter: it boots iOS in RAM (with
+Sileo in the package it asks first whether to boot with it). Its menu also boots with the system image from Android's
+DSU slot and installs, updates or removes that DSU (Magisk root; see `DSU.md`), fetches the phone's whole console log
+over Wi-Fi (`fetch-phone-log.bat`) and opens `settings.txt` (`settings.bat`): boot arguments added at every start. A reboot brings Android back. `get-log.bat` saves the log, with the Wi-Fi address, serial number
 and app session token blanked out. The five-finger hold that ended a test run is off (`touch_exit=1` turns it on).
 
 **Keep `ios-munch/` to yourself**: it holds Apple's files, the vendor's firmware and your Wi-Fi password.
