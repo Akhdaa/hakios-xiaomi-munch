@@ -617,11 +617,112 @@ apple_vendor_command(const uint8_t *packet, unsigned length)
 	bt_log("munch-bt: Apple vendor command %#x status %#x\n", opcode, reply[6]);
 }
 
+/*
+ * The connection trace: what a pairing or connection does, without any address, key or name -- the commands iOS
+ * sends for it, the events back, and SMP's own codes on LE links. Up to BT_CONN_TRACE_LINES lines a boot.
+ */
+#define BT_CONN_TRACE_LINES 400u
+static unsigned bt_conn_lines;
+
+static void
+bt_conn_command(uint16_t opcode, const uint8_t *packet, unsigned length)
+{
+	switch (opcode) {
+	case 0x0405: case 0x0406: case 0x0408: case 0x0409: case 0x040a: case 0x040b: case 0x040c: case 0x040d:
+	case 0x040e: case 0x0411: case 0x0413: case 0x0419: case 0x042b: case 0x042c: case 0x042d: case 0x0434:
+	case 0x200d: case 0x200e: case 0x2016: case 0x2019: case 0x201a: case 0x201b: case 0x2043:
+		break;
+	default:
+		return;
+	}
+	if (bt_conn_lines++ < BT_CONN_TRACE_LINES) {
+		/* Disconnect carries its reason after the handle; the others' parameters are addresses or keys. */
+		if (opcode == 0x0406 && length >= 7) {
+			bt_log("munch-bt: conn: iOS command 0x406 (Disconnect) reason %#x\n", packet[6]);
+		} else {
+			bt_log("munch-bt: conn: iOS command %#x\n", opcode);
+		}
+	}
+}
+
+/* SMP's code, and only the bytes that are not key material: the reason of Pairing Failed, the IO capability of a
+ * Pairing Request or Response. */
+static void
+bt_conn_smp(const char *from, const uint8_t *smp)
+{
+	if (smp[0] == 0x05) {
+		bt_log("munch-bt: conn: SMP from %s: Pairing Failed, reason %#x\n", from, smp[1]);
+	} else if (smp[0] == 0x01 || smp[0] == 0x02) {
+		bt_log("munch-bt: conn: SMP from %s: Pairing %s, IO capability %#x\n", from,
+		    smp[0] == 0x01 ? "Request" : "Response", smp[1]);
+	} else {
+		bt_log("munch-bt: conn: SMP from %s: code %#x\n", from, smp[0]);
+	}
+}
+
+static void
+bt_conn_event(const uint8_t *packet, unsigned length)
+{
+	if (bt_conn_lines >= BT_CONN_TRACE_LINES) {
+		return;
+	}
+	if (packet[0] == 2 && length >= 11) {
+		/* ACL: L2CAP channel 6 is LE SMP; say its code and, for Pairing Failed, the reason. */
+		uint16_t cid = read_le16(packet + 7);
+
+		if (cid == 0x0006) {
+			bt_conn_lines++;
+			bt_conn_smp("the device", packet + 9);
+		}
+		return;
+	}
+	if (packet[0] != 4 || length < 4) {
+		return;
+	}
+	uint8_t event = packet[1];
+
+	switch (event) {
+	case 0x03: case 0x05: case 0x06: case 0x08: case 0x16: case 0x17: case 0x18: case 0x31: case 0x32:
+	case 0x33: case 0x34: case 0x36: case 0x30:
+		bt_conn_lines++;
+		/* Every one of these starts with a status (or the first byte of an address for the requests, not said). */
+		if (event == 0x05 && length >= 7) {
+			bt_log("munch-bt: conn: event Disconnection Complete status %#x reason %#x\n", packet[3], packet[6]);
+		} else if (event == 0x03 || event == 0x06 || event == 0x08 || event == 0x36 || event == 0x30) {
+			bt_log("munch-bt: conn: event %#x status %#x\n", event, packet[3]);
+		} else {
+			bt_log("munch-bt: conn: event %#x\n", event);
+		}
+		break;
+	case 0x0f:
+		if (length >= 7) {
+			uint16_t opcode = read_le16(packet + 5);
+
+			if ((opcode >> 8) == 0x04 || opcode == 0x200d || opcode == 0x2043 || opcode == 0x2019 ||
+			    opcode == 0x2016) {
+				bt_conn_lines++;
+				bt_log("munch-bt: conn: command status %#x for %#x\n", packet[3], opcode);
+			}
+		}
+		break;
+	case 0x3e:
+		if (length >= 5 && (packet[3] == 0x01 || packet[3] == 0x0a || packet[3] == 0x04 || packet[3] == 0x05)) {
+			bt_conn_lines++;
+			bt_log("munch-bt: conn: LE event %#x status/first %#x\n", packet[3], packet[4]);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
 static void
 deliver_hci_reply(uint8_t *packet, unsigned length)
 {
 	static unsigned replies_logged;
 	static unsigned adv_events;
+
+	bt_conn_event(packet, length);
 
 	if (length >= 5 && packet[0] == 4 && packet[1] == 0x3e && packet[3] == 0x02) {
 		if (++adv_events <= 3 || adv_events % 32 == 0) {
@@ -961,6 +1062,11 @@ bridge_hci(void)
 			bt_log("munch-bt: iOS LE scan enable %u\n", tx[4]);
 		} else if (tx[0] == 1 && reported++ < 24) {
 			bt_log("munch-bt: iOS HCI command %#x sent\n", opcode);
+		}
+		if (tx[0] == 1) {
+			bt_conn_command(opcode, tx, length);
+		} else if (tx[0] == 2 && length >= 11 && read_le16(tx + 7) == 0x0006 && bt_conn_lines++ < BT_CONN_TRACE_LINES) {
+			bt_conn_smp("iOS", tx + 9);
 		}
 	}
 out:
