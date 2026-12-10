@@ -83,6 +83,8 @@
 #                                   the kernel. adsp=1 needs none of it: the system image has the firmware in /fw.
 #                      USB_IPHONE=1 build USB serial and iPhone pairing support for RAM boots.
 #                      MUNCH_BT_AUDIO=1  stage the stock Bluetooth HAL for munch_bt_audio=1 in RAM boots.
+#                      MUNCH_ABM_LOG=1   with MUNCH_COMMCENTER=1, relay CommCenter/ABM os_log to the console. Off by default:
+#                                   with it on, run146 never got past launchd.
 #                      MODEM=1      stage checked local MPSS firmware in system.apfs /fw on Redwood.
 #                                   This does not start the modem; the XNU MPSS driver is still required.
 #   system.apfs      the system image, the root filesystem (the resident RAM disk, /dev/md0), an
@@ -1280,9 +1282,35 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	[ "${MUNCH_VOICE:-0}" != 1 ] || rm -f "root/LaunchDaemons/$voice_job.plist"
 	# Based on xiongnemo/hakios-alioth 39af317. Scope the boot logs to the native
 	# job set. Munch stages Mav17 independently of the MODEM build option.
-	cc_oslog="com.apple.CommCenter com.apple.abm-helper com.apple.CommCenterRootHelper com.apple.WirelessRadioManager"
-	OSLOG=${OSLOG-"$cc_oslog"} OSLOG_DEBUG=${OSLOG_DEBUG-${OSLOG-"$cc_oslog"}} \
-	    ./mkjobs.py --munch-commcenter "$DARWIN/rootfs" root/LaunchDaemons.munch-commcenter
+	# MUNCH_ABM_LOG=1 only: with the relay on by default, every run146 boot (impl1 and impl2)
+	# ended at launchd's start, back in the loader. Off, the jobs are staged as run141 had them.
+	if [ "${MUNCH_ABM_LOG:-0}" = 1 ]; then
+		cc_oslog="com.apple.CommCenter com.apple.abm-helper com.apple.CommCenterRootHelper com.apple.WirelessRadioManager"
+		OSLOG=${OSLOG-"$cc_oslog"} OSLOG_DEBUG=${OSLOG_DEBUG-${OSLOG-"$cc_oslog"}} \
+		    ./mkjobs.py --munch-commcenter "$DARWIN/rootfs" root/LaunchDaemons.munch-commcenter
+	else
+		install -m 0644 "$DARWIN/rootfs/$commcenter_job" root/LaunchDaemons.munch-commcenter/
+		for helper in "${commcenter_helpers[@]}"; do
+			install -m 0644 "$DARWIN/rootfs/${commcenter_job%.plist}$helper.plist" root/LaunchDaemons.munch-commcenter/
+		done
+		# launchd can start the job while the bridge waits. Keep Mach lookups
+		# from queuing against a daemon whose main has yet to run.
+		python3 - root/LaunchDaemons.munch-commcenter <<'PYTHON'
+import plistlib
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1]) / "com.apple.CommCenter.plist"
+job = plistlib.loads(path.read_bytes())
+for name, options in job["MachServices"].items():
+    if options is True:
+        options = {}
+        job["MachServices"][name] = options
+    if isinstance(options, dict):
+        options["HideUntilCheckIn"] = True
+path.write_bytes(plistlib.dumps(job))
+PYTHON
+	fi
 	# The reference disables the stock Visual Voicemail job for SDX55 calls and SMS.
 	rm -f root/LaunchDaemons.munch-commcenter/com.apple.voicemail.vmd.plist
 	if [ "${MUNCH_VOICE:-0}" = 1 ]; then
