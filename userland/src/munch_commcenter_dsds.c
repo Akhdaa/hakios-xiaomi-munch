@@ -50,10 +50,11 @@ static const char *(*real_get_hw_config)(void *self);
 static uintptr_t dsc_slide;
 static uintptr_t cc_base;
 
-/* munch_dsds=1 in the boot-args turns the shim on (default off: single SIM, as on alioth). Shared with
- * munch_commcenter_state.m's dual SIM capability answer. */
+/* munch_dsds=1 in the boot-args turns the shim on (default off: single SIM, as on alioth); munch_dsds=2 also
+ * turns on the label probes (munch_commcenter_labels.c), as alioth's dualsim=2. Shared with
+ * munch_commcenter_state.m's dual SIM capability answer and the label identity. */
 __attribute__((visibility("hidden"))) int
-munch_dsds_enabled(void)
+munch_dsds_level(void)
 {
 	static int cached = -1;
 	if (cached >= 0) return cached;
@@ -63,9 +64,15 @@ munch_dsds_enabled(void)
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
 		args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
 		for (char *p = strstr(args, "munch_dsds="); p; p = strstr(p + 1, "munch_dsds="))
-			if (p == args || p[-1] == ' ') cached = p[11] == '1';
+			if (p == args || p[-1] == ' ') cached = p[11] == '1' ? 1 : (p[11] == '2' ? 2 : 0);
 	}
 	return cached;
+}
+
+__attribute__((visibility("hidden"))) int
+munch_dsds_enabled(void)
+{
+	return munch_dsds_level() >= 1;
 }
 
 /*

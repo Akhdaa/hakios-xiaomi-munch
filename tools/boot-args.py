@@ -228,7 +228,7 @@ MUNCH_FEATURE_ARGS = {
     "blk_wfe": "1 enables an event-stream wait in the loader's block mailbox loop. Default 0.",
     "ca_metal": "1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0.",
     "cc_d22": "0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1.",
-    "munch_dsds": "1 turns on the dual SIM (DSDS) CommCenter shim and reports dual SIM capability; default 0, one SIM as on alioth. Pair with munch_modem_secondary_gw=1.",
+    "munch_dsds": "1 turns on dual SIM (as alioth's dualsim=1): the CommCenter DSDS shim, dual SIM capability, a stable label per slot and the second SIM's GW session; 2 also logs CommCenter's label probes; default 0, one SIM.",
     "munch_cc_trace": "1 logs which CommCenter XPC requests each client sends and the shape of each answer (class or nil, error code; never a value), for the first few calls of each. Default 0.",
     "airplane": "1 starts iOS in airplane mode with Wi-Fi kept on (the three settings iOS writes, each only when absent; alioth e6aec69). Default 0.",
     "haptic_bst_ignore": "1 plays through a boost short circuit flag alone instead of resetting the haptic chip, as Android masks it (alioth eefbb2c). Default 0.",

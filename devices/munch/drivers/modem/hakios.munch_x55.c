@@ -7631,8 +7631,8 @@ x55_sim_open(void)
 	x55_secondary_gw = 0;
 	x55_dsd_probe = 1;
 	/* munch_dsds=0  1: dual SIM, the one switch (as alioth's dualsim=1): CommCenter's DSDS shim and the second
-	 * SIM's GW session; default one SIM. */
-	if (PE_parse_boot_argn("munch_dsds", &dsds, sizeof(dsds)) && dsds == 1) {
+	 * SIM's GW session; 2 adds CommCenter's label probes; default one SIM. */
+	if (PE_parse_boot_argn("munch_dsds", &dsds, sizeof(dsds)) && (dsds == 1 || dsds == 2)) {
 		x55_secondary_gw = 1;
 	}
 	/* munch_modem_secondary_gw=0  The second SIM's GW session alone (munch_dsds=1 sets it); 0 with munch_dsds=1 leaves it off. */
