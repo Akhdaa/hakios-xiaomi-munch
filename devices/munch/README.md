@@ -31,6 +31,7 @@ Status as of 30 November 2026. "Works" means seen working on the phone, not only
 | Microphone | works | WCD938x ADC1 over SoundWire into decimator 0 (`mic=4`): Voice Memos records |
 | Cellular | partial | The X55 enters mission mode over PCIe 2, and both SIMs registered on LTE in the supplied RAM boot evidence. SpringBoard showed signal and operator. The dual-subscription provider, stock Cellular pane, Control Center status, and alternate line 2 signal query still need a RAM boot check. The MHI host and Sahara are from [hackios-op8pro](https://github.com/dekefake/hackios-op8pro). |
 | Bluetooth | works | QCA6390 on QUP0 SE6, on by default (`munch_bt=4`, bluetoothd and BlueTool in the standard image). Earbuds and speakers pair and connect from Settings and play A2DP (AAC-LC, 460800 baud). The kit takes iOS's audio plug-in from the user's own IPSW (`munch_bt_audio=1`). CoreBluetooth discovery is still open |
+| Tap to Wake | works | a double tap wakes the locked screen when **Settings > Accessibility > Touch > Tap to Wake** is on (`touch_wake=3`, 11 December RAM test) |
 | Deep sleep | not yet | idle cores wait in WFI; no power collapse, no system suspend |
 | Passcode, Apple ID, Face ID | not yet | there is no Secure Enclave |
 | Persistent data | by design not | everything lives in RAM; a reboot loses it |
@@ -294,7 +295,7 @@ for options and defaults.
 | Feature | Munch test |
 |---|---|
 | NFC and Core NFC | Start with `nfc=1` for the NCI handshake. Use `nfc=2` with a test tag for Core NFC, and add `corenfc_ndef=1` for NDEF. The board describes an NCI controller at I²C address `0x28`. Confirm the chip and NCI version from the handshake. |
-| Touch and side button | The FT3658U now follows the iOS Tap to Wake setting by default. Turn it on under **Settings > Accessibility > Touch** to exercise the path. `touch_wake=0` disables touch wake. `touch_crc0=1` and `2` are opt-in FocalTech report-recovery modes for replacement screens. |
+| Touch and side button | The FT3658U follows the iOS Tap to Wake setting by default (works, see above). `touch_wake=0` disables touch wake. `touch_crc0=1` and `2` are opt-in FocalTech report-recovery modes for replacement screens. |
 | Proximity | `slpi=1 prox=1` asks SEE for its proximity service and leases it when needed. The DSP has to publish a compatible service for HID proximity and pocket suppression to work. |
 | Files and diagnostics | **On My iPhone** uses the RAM-backed data volume. `fpd_hfs=0` and `hfs_fpfs=0` disable the compatibility paths. The console keeper writes under `/private/var/log/hakios` in RAM. `logsave_rotate=4` splits it into 4 MiB segments, with compression while idle. |
 | Power at rest | Exercise each option against the same baseline. `wifi_ps_dark=1`, `touch_dark_stop=1`, `disp_off_ar=1`, `sensor_dark=1` and the poll-interval options are opt-in. `disp_census=1` measures frame delivery while blanked and panel wake time. |
