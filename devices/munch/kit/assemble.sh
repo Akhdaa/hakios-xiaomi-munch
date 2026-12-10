@@ -18,7 +18,7 @@
 #   FW_PULL=1          pull every enabled firmware group again (complete groups are reused by default)
 #   BACKUP=1/0         back up the firmware partitions as .img files before pulling firmware (default 0)
 #   JB=1 / JB=0        add Sileo (a rootless jailbreak prefix) to the system, or not (asked when run in a terminal)
-#   SYSTEM_CHECK=1/0   include the System Check app (default 1; asked when run in a terminal)
+#   SYSTEM_CHECK=1/0   include the System Check IPA (default 1; asked when run in a terminal)
 #   SENSORS=1/0        include SLPI firmware and calibration for working sensors (default 1; asked in a terminal)
 #   PERSIST_IMG=FILE   with SENSORS=1, take calibration from an offline dump of your persist partition
 #   SYSIMAGE_FROM=DIR  use an IPSW extraction already made (another tree's sysimage/)
@@ -131,7 +131,7 @@ if [ -z "${SENSORS:-}" ] && [ -t 0 ]; then
 fi
 if [ -z "${SYSTEM_CHECK:-}" ] && [ -t 0 ]; then
 	question "System Check"
-	printf '%s\n' "  An app that tests the screen, GPU, camera and sensors."
+	printf '%s\n' "  Install the screen, GPU, camera and sensor test app over Wi-Fi at each RAM boot."
 	ask_yes_no SYSTEM_CHECK 1 "  Include it? [Y/n]"
 fi
 if [ -z "${JB:-}" ] && [ -t 0 ]; then
@@ -312,7 +312,7 @@ log "3/4 boot: IPSW tree, loader, prebuilt Mu-Silicium UEFI (no EDK2 build)"
 (cd "$ROOT/xnuloader" && rm -f identity.h && bash mkidentity.sh "$ROOT/sysimage/DeviceTree.d22ap.im4p" && bash build.sh) \
 	> "$KIT/loader.log" 2>&1 || { tail -20 "$KIT/loader.log"; die "the loader did not build"; }
 mkdir -p "$ROOT/devices/munch/prebuilt" && cp "$KIT"/prebuilt/silicium/* "$ROOT/devices/munch/prebuilt/"
-mkdir -p "$OUT/bin"
+mkdir -p "$OUT/bin" "$OUT/apps"
 python3 "$ROOT/xnuloader/mkpayload.py" -o "$KIT/usb-payload.bin" loader.efi="$ROOT/xnuloader/loader.efi" --usb > /dev/null
 (cd "$ROOT" && DEVICE=munch python3 mkxnuimg.py -p "$KIT/usb-payload.bin" -o "$OUT/xnu-usb.img" > /dev/null)
 
@@ -326,30 +326,8 @@ else
 	rm -rf "$ROOT/jb"
 fi
 rm -rf "$ROOT/prebuilt/userland" && mkdir -p "$ROOT/prebuilt" && cp -r "$KIT/prebuilt/userland" "$ROOT/prebuilt/userland"
-mkdir -p "$ROOT/apps"
-system_check_status=off
-if [ "$SYSTEM_CHECK" = 0 ]; then
-	rm -rf "$ROOT/apps/SystemCheck.app"
-else
-	# Prefer the kit's own build (xiongnemo/ios-system-check 580e9ec, MIT), then a previously staged app or the latest release.
-	if [ -d "$KIT/prebuilt/apps/SystemCheck.app" ]; then
-		rm -rf "$ROOT/apps/SystemCheck.app"
-		cp -R "$KIT/prebuilt/apps/SystemCheck.app" "$ROOT/apps/"
-		echo "apps: System Check (the kit's build)"
-	elif [ ! -d "$ROOT/apps/SystemCheck.app" ]; then
-		url=$(curl -fsSL https://api.github.com/repos/xiongnemo/ios-system-check/releases/latest | grep -o 'https://[^"]*/SystemCheck-[^"]*\.ipa' | head -1 || true)
-		if [ -n "$url" ]; then
-			curl -fsSL -o "$TOOLS/SystemCheck.ipa" "$url" && rm -rf "$TOOLS/ipa" &&
-				unzip -q "$TOOLS/SystemCheck.ipa" 'Payload/*' -d "$TOOLS/ipa" &&
-				mv "$TOOLS/ipa/Payload/SystemCheck.app" "$ROOT/apps/" && echo "apps: System Check (xiongnemo/ios-system-check)"
-		fi
-	fi
-	if [ -d "$ROOT/apps/SystemCheck.app" ]; then
-		system_check_status=on
-	else
-		system_check_status="on (app unavailable)"
-	fi
-fi
+# Remove the baked copy left by an older assembly. SYSTEM=1 below rebuilds the image.
+rm -rf "$ROOT/apps/SystemCheck.app"
 rootfs_dmg=$ROOT/sysimage/rootfs.dmg
 if [ "$bt_audio" = 1 ] && [ ! -s "$rootfs_dmg" ]; then
 	if [ -n "${SYSIMAGE_FROM:-}" ] && [ -s "$SYSIMAGE_FROM/rootfs.dmg" ]; then
@@ -420,25 +398,68 @@ keys = [a.split("=", 1)[0] for a in args + ["jb=0"]]
 bad = sorted({k for k in keys if k not in allowed} | {k for k in keys if keys.count(k) > 1})
 if bad:
     sys.exit("assemble: not allowed (or given twice): " + " ".join(bad))
+# Based on xiongnemo/hakios-alioth bcd1819. The kit wrapper supplies $kitApps
+# to this launcher. Patch the exact stage/run points in the generated RAM copy.
+def replace_once(old, new):
+    global text
+    if text.count(old) != 1:
+        sys.exit("assemble: missing or ambiguous RAM launcher hook")
+    text = text.replace(old, new, 1)
+
+replace_once(
+    "    $payload = Prepare-Payload $source",
+    "    $payload = Prepare-Payload $source\n"
+    "    if ($kitApps -and !$InstallIPA) {\n"
+    "        $payload = (Update-KitPayload -Bytes $payload -AppsToken $kitApps.Token).Bytes\n"
+    "    }",
+)
+replace_once(
+    "        [IO.File]::WriteAllBytes($temporaryPayload, (Prepare-Payload $temporaryPayload))",
+    "        $ipaPayload = Prepare-Payload $temporaryPayload\n"
+    "        if ($kitApps) {\n"
+    "            $ipaPayload = (Update-KitPayload -Bytes $ipaPayload -AppsToken $kitApps.Token).Bytes\n"
+    "        }\n"
+    "        [IO.File]::WriteAllBytes($temporaryPayload, $ipaPayload)",
+)
+replace_once(
+    "    $null = Invoke-PlatformTool $fastboot @('stage', $temporaryPayload) 45",
+    "    $null = Invoke-PlatformTool $fastboot @('stage', $temporaryPayload) 45\n"
+    "    if ($kitApps) {\n"
+    "        Remove-Item -LiteralPath $temporaryPayload -Force\n"
+    "        $temporaryPayload = $null\n"
+    "    }",
+)
+replace_once(
+    "    Write-Host 'The kernel is running. iOS appears in about 30-45 seconds.'",
+    "    Write-Host 'The kernel is running. iOS appears in about 30-45 seconds.'\n"
+    "    if ($kitApps) { Send-KitApps $kitApps }",
+)
+
 with Path(output).open("w", encoding="utf-8-sig", newline="\r\n") as launcher:
     launcher.write(text)
 print(" ".join(args))
 EOF
 ) || die "win-boot/boot-ios.ps1 would refuse this package's arguments"
-# Include the loader prefix, kernel version and direct-scanout slot handoff, plus the optional " jb=0".
+# Allow for " jb=0", space for the loader prefix, and the extended apps_token entry.
 prefix=$((160 + ${#kver}))
-(( prefix + ${#args} + 5 <= 1022 )) ||
+apps_start=$(( ${#args} + 6 ))
+(( apps_start >= 607 )) || apps_start=607
+(( prefix + apps_start + 43 <= 1022 )) ||
 	die "the Munch boot arguments exceed the loader's command-line budget"
 # (kernel.ver: the loader hands it to the kernel as hakios_kver, where the drivers find the SoC: without -sm8250- none of
 # the phone's drivers starts -- kit 1.0's crash at the Apple logo)
 write_run_payload() {
-	local payload=$1 cmdline=$2
+	local payload=$1 cmdline=$2 token_at cmdline_growth
 	python3 "$ROOT/xnuloader/mkpayload.py" -o "$payload" kernel="$KIT/prebuilt/kernel-munch.bin" ramdisk="$U/root.apfs" \
 		--kernel-version "$kver" --cmdline "$cmdline" > /dev/null
+	# Reserve space for the token, including XNUP's 16-byte entry padding.
+	token_at=$(( ${#cmdline} + 1 ))
+	(( token_at >= 607 )) || token_at=607
+	cmdline_growth=$(( 16 * (((token_at + 43 + 16) / 16) - ((${#cmdline} + 16) / 16)) ))
 	# The last MiB of the loader's 64 MiB region is reserved for the panic log.
-	if [ "$(stat -c %s "$payload")" -gt $((63 << 20)) ]; then
+	if (( $(stat -c %s "$payload") + cmdline_growth > (63 << 20) )); then
 		rm -f -- "$payload"
-		die "the payload is more than the loader takes (63 MiB): $payload"
+		die "the payload with the app session token exceeds the loader's 63 MiB limit: $payload"
 	fi
 }
 write_run_payload "$OUT/run-payload.bin" "$args"
@@ -452,7 +473,7 @@ cp "$U/system.apfs" "$OUT/system.apfs"
 cp "$ROOT/devices/munch/kit/start.bat" "$ROOT/devices/munch/kit/get-log.bat" \
 	"$ROOT/devices/munch/kit/README-package.txt" "$OUT/"
 cp "$ROOT/docs/porting/munch-dsu.md" "$OUT/DSU.md"
-for launcher in boot-ios.ps1 dsu-common.ps1 dsu.ps1 install-dsu.bat dsu-status.bat remove-dsu.bat \
+for launcher in boot-ios.ps1 apps-push.ps1 dsu-common.ps1 dsu.ps1 install-dsu.bat dsu-status.bat remove-dsu.bat \
 	reset-dsu-data.bat update-dsu.bat start-keep-data.bat; do
 	cp "$ROOT/devices/munch/kit/$launcher" "$OUT/"
 done
@@ -466,6 +487,61 @@ if [ -f "$ROOT/sysimage/rootfs/System/Library/Filesystems/hfs.fs/newfs_hfs" ] &&
 fi
 windows_platform_tools
 cp "$PT"/adb.exe "$PT"/fastboot.exe "$PT"/AdbWinApi.dll "$PT"/AdbWinUsbApi.dll "$OUT/bin/" 2> /dev/null || true
+# Based on xiongnemo/hakios-alioth 8fd846e and 6513859 (release assets for apps/).
+# A failed transfer must not leave a partial IPA for the launcher to install.
+fetch_app_asset() {
+	local url=$1 destination=$2 tmp
+	tmp=$(mktemp "$OUT/apps/.download.XXXXXX") || return 1
+	if curl -fsSL --max-time 180 -o "$tmp" "$url" && [ -s "$tmp" ] && mv -fT -- "$tmp" "$destination"; then
+		return 0
+	fi
+	rm -f -- "$tmp"
+	return 1
+}
+
+system_check_status=off
+for app in ios-system-check:SystemCheck ios-map:Map; do
+	repo=${app%%:*} ipa=${app##*:}
+	marker="$OUT/apps/.$repo-release"
+	previous=
+	if [ -f "$marker" ]; then
+		IFS= read -r previous < "$marker" || true
+		case "$previous" in "$ipa"-*.ipa) ;; *) previous= ;; esac
+		case "$previous" in */*|*\\*) previous= ;; esac
+	fi
+	if [ "$ipa" = SystemCheck ] && [ "$SYSTEM_CHECK" = 0 ]; then
+		if [ -n "$previous" ]; then rm -f -- "$OUT/apps/$previous"; fi
+		rm -f -- "$marker"
+		continue
+	fi
+	url=$(curl -fsSL --max-time 30 "https://api.github.com/repos/xiongnemo/$repo/releases/latest" |
+		grep -om1 "https://[^\"]*/$ipa-[^\"]*\.ipa" || true)
+	if [ -n "$url" ]; then filename=$(basename "$url"); else filename=; fi
+	if [ -n "$filename" ] && fetch_app_asset "$url" "$OUT/apps/$filename"; then
+		if [ -n "$previous" ] && [ "$previous" != "$filename" ]; then rm -f -- "$OUT/apps/$previous"; fi
+		printf '%s\n' "$filename" > "$marker"
+		echo "apps/$filename"
+		if [ "$ipa" = SystemCheck ]; then system_check_status="on (Wi-Fi IPA)"; fi
+	else
+		echo "$repo: no release available to fetch"
+		if [ "$ipa" = SystemCheck ]; then
+			if [ -n "$previous" ] && [ -s "$OUT/apps/$previous" ]; then
+				system_check_status="on (cached Wi-Fi IPA)"
+			else
+				system_check_status="on (IPA unavailable)"
+			fi
+		fi
+	fi
+done
+
+# LocalSend upstream ships the source under Apache-2.0. The devtools workflow builds the pinned iOS IPA.
+localsend=https://github.com/xiongnemo/ios-alioth-devtools/releases/download/localsend-1.19.0
+if fetch_app_asset "$localsend/LocalSend-LICENSE.txt" "$OUT/apps/LocalSend-LICENSE.txt" &&
+	fetch_app_asset "$localsend/LocalSend-1.19.0.ipa" "$OUT/apps/LocalSend-1.19.0.ipa"; then
+	echo "apps/LocalSend-1.19.0.ipa"
+else
+	echo "LocalSend: no release available to fetch"
+fi
 rm -f "$KIT/usb-payload.bin"
 printf '\n'
 heading "Done"

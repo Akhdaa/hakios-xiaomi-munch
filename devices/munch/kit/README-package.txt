@@ -6,9 +6,23 @@ iOS 16.5 on the POCO F4 (munch), in RAM
   3. A reboot (hold Power) brings Android back. Nothing is ever flashed or written to the phone's storage.
 
 Logs: get-log.bat saves the phone's log into logs\ (while iOS runs, or after it returned to the loader;
-not after a reboot to Android). The Wi-Fi address and serial number are blanked out in it.
+not after a reboot to Android). The Wi-Fi address, serial number and app session token are blanked out in it.
 
 This folder holds Apple's files (from the IPSW), your phone's firmware and your Wi-Fi password: keep it to yourself.
+
+Apps installed at boot
+
+  Drop unencrypted .ipa files in apps\ and run start.bat. Once iOS has joined Wi-Fi, the
+  launcher finds the phone and sends the apps. Connect both devices to the same Wi-Fi
+  network and leave the boot window open until it reports the result. If Windows shows a
+  firewall prompt, allow access on the private network.
+
+  The kit downloads System Check (when selected), Map and LocalSend 1.19.0 when available.
+  The read-only DSU boot (-Dsu) also installs apps in RAM. Apps reinstall on each RAM boot
+  and their data is lost at reboot. Use the on-device IPA Installer for keep-data sessions.
+
+  LocalSend is licensed under Apache-2.0. See apps\LocalSend-LICENSE.txt.
+  Source: https://github.com/localsend/localsend
 
 Optional Android DSU boot and kept iOS data
 

@@ -33,8 +33,8 @@ needed. Then assembly
 4. builds the system image, root disk and payload, and writes `ios-munch/` with `start.bat`, `get-log.bat`, adb and fastboot.
 
 Then run `start.bat` in `ios-munch/` with the phone in Android or fastboot (with Sileo in the package it asks first
-whether to boot with it). A reboot brings Android back. `get-log.bat` saves the log, with the Wi-Fi address and serial
-number blanked out. The five-finger hold that ended a test run is off (`touch_exit=1` turns it on).
+whether to boot with it). A reboot brings Android back. `get-log.bat` saves the log, with the Wi-Fi address, serial number
+and app session token blanked out. The five-finger hold that ended a test run is off (`touch_exit=1` turns it on).
 
 **Keep `ios-munch/` to yourself**: it holds Apple's files, the vendor's firmware and your Wi-Fi password.
 
@@ -49,9 +49,6 @@ Wi-Fi setup follows xiongnemo/hakios-alioth c0bdf94 and 86b5b99.
 The kit sets `wifi_rssi_event=1` to refresh the status-bar Wi-Fi bars at link-up and every five seconds while connected.
 Set `WIFI_RSSI_EVENT=0` during assembly to use the kernel's original RSSI delivery.
 
-- `SYSTEM_CHECK=1` includes System Check, a test app for the screen, GPU, camera and sensors. Assembly prefers
-  the kit's `prebuilt/apps/SystemCheck.app` and can fetch the GitHub release if no copy is available.
-  `SYSTEM_CHECK=0` skips the app and its download and removes any previously staged copy from `source/apps/`.
 - `SENSORS=1` enables the sensor DSP for ambient light, motion, automatic rotation and the compass. If the
   files need to be pulled, assembly reads the sensor calibration from the phone's persist partition in read-only
   mode. The calibration stays on your computer. Set `PERSIST_IMG=FILE` to read it from an existing ext4 persist
@@ -66,6 +63,21 @@ assembly's firmware source tree, with an adb fallback for missing sensor files w
 Assembly tries to stage the Bluetooth audio plug-in from your iOS 16.5 IPSW for A2DP. For it,
 a fresh extraction keeps the disk images (about 7.2 GB), and `SYSIMAGE_FROM` can supply a retained `rootfs.dmg`.
 Assembly continues without Bluetooth audio if the plug-in cannot be staged. Set `BT_AUDIO=0` to skip it.
+
+### Apps installed at boot
+
+Put unencrypted `.ipa` files in `ios-munch/apps/`. At the next RAM boot, the Windows launcher finds the phone on
+the computer's local network and sends the IPAs in size order. Connect the phone and computer to the same Wi-Fi
+network and leave the boot window open until it reports the result. If Windows shows a firewall prompt, allow
+access on the private network. The computer opens the connection to the phone on TCP port 48620.
+
+Assembly fetches the System Check and Map release IPAs and LocalSend 1.19.0 when available.
+`SYSTEM_CHECK=1` includes the System Check IPA for screen, GPU, camera and sensor tests. `SYSTEM_CHECK=0`
+omits the kit's IPA. System Check installs over Wi-Fi like the other apps. Apps reinstall on each RAM boot and their data is lost at reboot. The read-only DSU boot (`boot-ios.ps1 -Dsu`) also uses RAM for app installs.
+Use the on-device IPA Installer for keep-data sessions.
+
+LocalSend is built from the [LocalSend source](https://github.com/localsend/localsend) and distributed under
+Apache-2.0. Its licence is in `apps/LocalSend-LICENSE.txt`.
 
 ### Partition backup
 

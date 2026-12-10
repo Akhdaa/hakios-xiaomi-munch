@@ -8,9 +8,22 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'apps-push.ps1')
+
+$kitApps = $null
+if (!$Check -and !$Persist -and !$UpdateDsu -and !$Archive -and !$Storage) {
+    $kitApps = New-AppsPush -Root $PSScriptRoot
+}
+$name = if ($NoJB) { 'run-payload-nojb.bin' } else { 'run-payload.bin' }
+$source = Join-Path $PSScriptRoot $name
+
 if (!$Dsu -and !$Persist -and !$UpdateDsu -and !$Archive) {
     if ($DryRun) {
         Write-Host 'PLAN: boot the existing RAM loader, upload system.apfs and run the kernel in RAM.'
+        if ($kitApps -and (Test-Path -LiteralPath $source -PathType Leaf)) {
+            $preview = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -AppsToken $kitApps.Token
+            Write-Host ('  [dry run] ' + (Hide-KitBootSecrets $preview.CommandLine))
+        }
         exit 0
     }
     & (Join-Path $PSScriptRoot 'boot-ios-ram.ps1') -Check:$Check -Storage:$Storage -Bluetooth:$Bluetooth `
@@ -19,62 +32,6 @@ if (!$Dsu -and !$Persist -and !$UpdateDsu -and !$Archive) {
 }
 
 . (Join-Path $PSScriptRoot 'dsu-common.ps1')
-
-function New-DsuPayload([string]$Source, [string]$Destination, [int]$DataMode) {
-    $bytes = [IO.File]::ReadAllBytes($Source)
-    if ($bytes.Length -lt 32 -or $bytes.Length -gt 63MB -or [BitConverter]::ToUInt32($bytes, 0) -ne 0x50554e58 -or
-        [BitConverter]::ToUInt32($bytes, 4) -ne $bytes.Length - 8) {
-        throw 'Invalid XNUP payload.'
-    }
-    $out = New-Object IO.MemoryStream
-    $seen = @{}
-    try {
-        $out.Write($bytes, 0, 8)
-        for ($at = 8; $at + 24 -le $bytes.Length;) {
-            $name = [Text.Encoding]::ASCII.GetString($bytes, $at, 16).TrimEnd([char]0)
-            $len = [BitConverter]::ToUInt32($bytes, $at + 16)
-            if (!$name) { break }
-            $pad = [int]([Math]::Ceiling($len / 16.0) * 16)
-            if ($seen.ContainsKey($name) -or $len -eq 0 -or $pad -gt $bytes.Length - $at - 24 -or
-                $name -notin @('kernel', 'ramdisk', 'cmdline', 'kernel.ver')) {
-                throw 'Payload entries are incompatible with DSU boot.'
-            }
-            $seen[$name] = $true
-            if ($name -ne 'cmdline') {
-                $out.Write($bytes, $at, 24 + $pad)
-            } else {
-                $settings = [Text.Encoding]::ASCII.GetString($bytes, $at + 24, $len).TrimEnd([char]0)
-                if ($settings -match '(?:^|\s)(?:dsu_\w+|ufs(?:_\w+)?|root_apfs|var_store|var_hfs(?:_new)?|rd)=' -or
-                    ($DataMode -and $settings -match '(?:^|\s)(?:munch_passcode|usb|usb_gadget|otg|usbmsc)=[1-9]')) {
-                    throw 'The payload already selects a storage, USB or passcode mode incompatible with DSU.'
-                }
-                $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-                $settings = $settings -replace '(?<!\S)epoch=\d+(?=\s|$)', "epoch=$epoch"
-                if ($DataMode -eq 1) { $settings = 'dsu_data=1 dsu_newfs=1 ' + $settings }
-                if ($DataMode -eq 2) { $settings = 'dsu_data=2 ' + $settings }
-                if ($settings.Length -gt 703) { throw 'The boot arguments exceed the DSU handoff budget.' }
-                $entry = [Text.Encoding]::ASCII.GetBytes($settings + [char]0)
-                $out.Write($bytes, $at, 16)
-                $length = [BitConverter]::GetBytes([uint32]$entry.Length)
-                $out.Write($length, 0, 4)
-                $out.Write((New-Object byte[] 4), 0, 4)
-                $out.Write($entry, 0, $entry.Length)
-                for ($i = $entry.Length; $i % 16; $i++) { $out.WriteByte(0) }
-            }
-            $at += 24 + $pad
-        }
-        if (!$seen.kernel -or !$seen.ramdisk -or !$seen.cmdline -or
-            $at -ne $bytes.Length - 24 -or $out.Length + 24 -gt 63MB) {
-            throw 'The DSU boot needs a kernel, a small ramdisk and a command line.'
-        }
-        $out.Write((New-Object byte[] 24), 0, 24)
-        $payload = $out.ToArray()
-        [BitConverter]::GetBytes([uint32]($payload.Length - 8)).CopyTo($payload, 4)
-        [IO.File]::WriteAllBytes($Destination, $payload)
-    } finally {
-        $out.Dispose()
-    }
-}
 
 $temp = $null
 $target = ''
@@ -93,6 +50,10 @@ try {
             Write-Host "PLAN: load and verify system_gsi, then list userdata_gsi claim marker and $mode before confirming KEEP."
         } else {
             Write-Host 'PLAN: load and verify system_gsi into RAM, then boot with RAM-backed /private/var.'
+            if ($DryRun -and $kitApps -and (Test-Path -LiteralPath $source -PathType Leaf)) {
+                $preview = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -Dsu -AppsToken $kitApps.Token
+                Write-Host ('  [dry run] ' + (Hide-KitBootSecrets $preview.CommandLine))
+            }
         }
         exit 0
     }
@@ -105,9 +66,9 @@ try {
         throw 'This package needs a DSU-enabled kernel and userland prebuilts for keep-data.'
     }
     if (!$UpdateDsu) {
-        $name = if ($NoJB) { 'run-payload-nojb.bin' } else { 'run-payload.bin' }
+        $payload = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -Dsu -DataMode $mode -AppsToken $kitApps.Token
         $temp = [IO.Path]::GetTempFileName()
-        New-DsuPayload (Join-Path $PSScriptRoot $name) $temp $mode
+        [IO.File]::WriteAllBytes($temp, $payload.Bytes)
     }
 
     Assert-DsuAndroid
@@ -133,6 +94,8 @@ try {
         $null = Invoke-DsuFastboot $target @('reboot') 15
     } else {
         $null = Invoke-DsuFastboot $target @('stage', $temp) 60
+        Remove-Item -LiteralPath $temp -Force
+        $temp = $null
         $hex = $size.ToString('x')
         $null = Invoke-DsuFastboot $target @('oem', 'dsu', 'load', $hex) 120
         Assert-DsuVerify $target
@@ -149,6 +112,7 @@ try {
             throw 'The kernel did not start. Check the loader log without publishing device identifiers.'
         }
         Write-Host 'The kernel started. Allow about 30-45 seconds for iOS to appear.'
+        Send-KitApps $kitApps
     }
     exit 0
 } catch {
