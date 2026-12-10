@@ -139,7 +139,9 @@ static bool bb_link_ok;
 // also waits for the X55's QRTR services: a booted baseband is one whose QMI answers.
 static bool bb_boot_image_sent, bb_hello_wanted, bb_modem_ready;
 static bool bb_state_on;
-static bool bb_state_replay;     // bb_lock held; the modem thread publishes IOKit notifications.
+// bb_lock held; the modem thread publishes IOKit notifications.
+static enum { BB_REPLAY_NONE, BB_REPLAY_OPEN, BB_REPLAY_QMUX } bb_state_replay;
+static bool bb_state_qmux_pending;
 // The X55's transport died (munch_alt_bb_modem_lost) and has not come back (munch_alt_bb_modem_ready): ABM's QMUX
 // requests are dropped without a reply so its own ATCS timer fires and CommCenter resets the baseband
 // (v29t: 25 s to "Reset requested"; with a synthetic error answer it never does). Never derived from
@@ -566,6 +568,10 @@ static void bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32
 // and the X55's service list at the first GetVersionInfo. Never TLV contents beyond those numbers.
 #define BB_CTL_LINES 96u
 static uint32_t bb_ctl_lines;
+// These totals survive console ring snapshots and the detailed trace budget.
+static struct {
+  uint32_t sync[CBQ_CHANNELS], version, releases, gets[256];
+} bb_ctl_count;
 static bool bb_ctl_tlv(const uint8_t *f, uint32_t len, uint32_t type, const uint8_t **v, uint32_t *vlen)
 {
   if (len < CBQ_HDR + CBQ_CTL_HDR) return false;
@@ -582,13 +588,27 @@ static bool bb_ctl_tlv(const uint8_t *f, uint32_t len, uint32_t type, const uint
 }
 static void bb_ctl_note(uint32_t qmux, const uint8_t *req, uint32_t req_len, const uint8_t *ans, uint32_t ans_len)
 {
-  if (req_len < CBQ_HDR + CBQ_CTL_HDR || req[4] != 0u || bb_ctl_lines >= BB_CTL_LINES) return;
+  if (req_len < CBQ_HDR + CBQ_CTL_HDR || req[4] != 0u) return;
   const uint32_t msg = (uint32_t)(req[CBQ_HDR + 2] | req[CBQ_HDR + 3] << 8);
   const uint8_t *v = nullptr;
   uint32_t vlen = 0, error = 0xffffu;
+  if (msg == CBQ_CTL_SYNC) bb_ctl_count.sync[qmux]++;
+  if (msg == CBQ_CTL_GET_VERSION_INFO) bb_ctl_count.version++;
+  if (msg == CBQ_CTL_RELEASE_CLIENT_ID) bb_ctl_count.releases++;
+  uint32_t service = 0xffffu;
+  if (msg == CBQ_CTL_GET_CLIENT_ID && bb_ctl_tlv(req, req_len, 0x01u, &v, &vlen) && vlen) {
+    service = v[0];
+    bb_ctl_count.gets[service]++;
+  }
   if (bb_ctl_tlv(ans, ans_len, 0x02u, &v, &vlen) && vlen >= 4u) error = (uint32_t)(v[2] | v[3] << 8);
+  // The first QMUX1 Sync after Sahara confirms Apple's transport has started.
+  // Replay Booted/IsReady once here, when ABM may have installed new listeners.
+  if (bb_state_qmux_pending && bb_modem_ready && qmux == 0 && msg == CBQ_CTL_SYNC && !error) {
+    bb_state_qmux_pending = false;
+    bb_state_replay = BB_REPLAY_QMUX;
+  }
+  if (bb_ctl_lines >= BB_CTL_LINES) return;
   if (msg == CBQ_CTL_GET_CLIENT_ID) {
-    const uint32_t service = bb_ctl_tlv(req, req_len, 0x01u, &v, &vlen) && vlen >= 1u ? v[0] : 0xffffu;
     const uint32_t cid = bb_ctl_tlv(ans, ans_len, 0x01u, &v, &vlen) && vlen >= 2u ? v[1] : 0xffffu;
     bb_ctl_lines++;
     BB_LOG("CTL qmux%u GetClientId svc 0x%x -> cid %u error 0x%x%s\n", qmux + 1u, service, cid, error,
@@ -722,6 +742,7 @@ static void bb_sahara_restart(void)
 {
   struct cbs_out o;
   bb_flush(CBH_SAHARA);
+  bb_state_qmux_pending = false;
   cbs_init(&bb_sahara, bb_sahara_images, sizeof bb_sahara_images / sizeof bb_sahara_images[0], 0x10000);
   cbs_start(&bb_sahara, &o);
   for (uint32_t i = 0; i < o.count; i++) bb_push(CBH_SAHARA, o.data[i], o.len[i]);
@@ -1016,6 +1037,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
              bb_sahara.state == CBS_FINISHED ? "finished" : bb_sahara.state == CBS_FAILED ? "failed" : "image read",
              bb_sahara.image_index + 1, bb_sahara.image_count, bb_sahara.images[bb_sahara.image_index], bb_sahara.host_mode,
              bb_sahara.host_status, bb_sahara.last_command, bb_sahara.requests, bb_sahara.bytes);
+    if (bb_state_on && before != CBS_FINISHED && bb_sahara.state == CBS_FINISHED)
+      bb_state_qmux_pending = true;
     return;
   }
   if (channel != CBH_QMUX1 && channel != CBH_QMUX2) return;   // counted above, nothing behind it
@@ -1393,10 +1416,10 @@ IOReturn AppleBasebandPCIUserClient::write(IOExternalMethodArguments *args)
   if (ims_ctl_wants_switch(copy, len)) ims_sample_switch();
   IOLockLock(bb_lock);
   bb_host_write(fChannel, copy, len);
-  const bool to_modem = bb_tx_count != 0;
+  const bool wake_modem = bb_tx_count != 0 || bb_state_replay;
   IOLockUnlock(bb_lock);
   IOFreeData(copy, len);
-  if (to_modem) munch_alt_modem_wake();
+  if (wake_modem) munch_alt_modem_wake();
   if (bb_async(args)) bb_reply(args, kIOReturnSuccess, 1, len);
   return kIOReturnSuccess;
 }
@@ -1720,6 +1743,8 @@ IOReturn AppleBasebandUserClient::nativeMethod(uint32_t selector, IOExternalMeth
     if (!result && (selector == CBC_RESET_MODEM || selector == CBC_POWERCYCLE || (selector == CBC_POWER && args->scalarInputCount && args->scalarInput[0]))) {
       bb_boot_image_sent = false;
       bb_hello_wanted = false;
+      bb_state_qmux_pending = false;
+      if (bb_state_replay == BB_REPLAY_QMUX) bb_state_replay = BB_REPLAY_NONE;
       bb_flush(CBH_SAHARA);
       bb_flush(CBH_QMUX1);
       bb_flush(CBH_QMUX2);
@@ -1783,7 +1808,7 @@ IOReturn AppleBaseband::openNative(task_t t, void *s, UInt32 type, OSDictionary 
     if (bb_state_on && result == kIOReturnSuccess) {
       IOLockLock(bb_lock);
       const bool ready = bb_modem_ready;
-      if (ready) bb_state_replay = true;
+      if (ready && bb_state_replay == BB_REPLAY_NONE) bb_state_replay = BB_REPLAY_OPEN;
       IOLockUnlock(bb_lock);
       if (ready) munch_alt_modem_wake();
     }
@@ -2184,8 +2209,10 @@ extern "C" void munch_alt_bb_publish(void)
   imsrtp_dev_init();
   IOService *provider = IOService::getResourceService();
   int made = 0;
+  /* bb_state=0  Publish and replay impl2 Booted/IsReady IOKit notifications. */
   int bb_state = 0;
   bb_state_on = PE_parse_boot_argn("bb_state", &bb_state, sizeof bb_state) && bb_state == 1;
+  BB_LOG("IOKit boot state publication %s\n", bb_state_on ? "enabled" : "disabled");
   /* wds_apn_local=0  1 answers iOS's attach-APN push (WDS Modify Profile, profile 255) in the bridge instead of the X55 (alioth d5ff107). */
   int apnlocal = 0;
   bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
@@ -2239,7 +2266,8 @@ extern "C" void munch_alt_bb_modem_lost(void)
   if (!bb_published) return;
   IOLockLock(bb_lock);
   bb_modem_ready = false;
-  bb_state_replay = false;
+  bb_state_replay = BB_REPLAY_NONE;
+  bb_state_qmux_pending = false;
   bb_transport_lost = true;    // from here on ABM's QMUX requests are dropped, not answered
   bb_link_ok = false;
   bb_act_known = 0;
@@ -2533,8 +2561,8 @@ extern "C" unsigned munch_alt_bb_poll(munch_alt_bb_send_t send, munch_alt_bb_rel
   // before bb_lock because the ifnet walk takes ifnet locks and may sleep (Z_WAITOK).
   if (ims_dad_ifaddr_wanted()) ims_dad_ifaddr_refresh(false);
   IOLockLock(bb_lock);
-  const bool replay_state = bb_state_replay && bb_modem_ready;
-  bb_state_replay = false;
+  const auto replay_state = bb_modem_ready ? bb_state_replay : BB_REPLAY_NONE;
+  bb_state_replay = BB_REPLAY_NONE;
   ims_apply_switch();
   /* D3 (v30 diag): IMSA stops answering 6-20 s into a VoLTE attempt, 60-95 s before the whole PCIe
    * function leaves the bus (v29t/u/v). munch_alt_ims.inc times a request out inside ims_poll; sampling the
@@ -2589,7 +2617,10 @@ extern "C" unsigned munch_alt_bb_poll(munch_alt_bb_send_t send, munch_alt_bb_rel
     }
   }
   IOLockUnlock(bb_lock);
-  if (replay_state) bb_announce_ready();
+  if (replay_state != BB_REPLAY_NONE) {
+    if (replay_state == BB_REPLAY_QMUX) BB_LOG("replaying IOKit boot state after ABM Sahara and QMUX1 Sync\n");
+    bb_announce_ready();
+  }
   for (uint32_t i = 0; i < n; i++) {
     send(batch[i].local_port, batch[i].node, batch[i].port, batch[i].data, batch[i].len);
     IOFreeData(batch[i].data, batch[i].len);
@@ -2633,6 +2664,10 @@ extern "C" void munch_alt_bb_report(unsigned second)
          bb_control.unsupported, bb_activations, bb_trace_lines, bb_trace_held, bb_vops_flips, munch_alt_modem_restarts());
   BB_LOG("%u s: requests answered by the X55 %u, by timeout %u, in flight %u, table full %u, dropped on a lost transport %u\n",
          second, bb_pending.answered, bb_pending.expired, owed, bb_pending.overflow, bb_lost_drops);
+  BB_LOG("%u s: CTL totals Sync %u/%u, GetVersionInfo %u, ReleaseClientId %u, GetClientId BSP %u WDS %u DMS %u NAS %u UIM %u\n",
+         second, bb_ctl_count.sync[0], bb_ctl_count.sync[1], bb_ctl_count.version, bb_ctl_count.releases,
+         bb_ctl_count.gets[CBD_SVC_BSP], bb_ctl_count.gets[CBD_SVC_WDS], bb_ctl_count.gets[0x02],
+         bb_ctl_count.gets[CBD_SVC_NAS], bb_ctl_count.gets[BB_SVC_UIM]);
   BB_LOG("%u s: NAS5G: mode=%d nr5g_dis=%d (set=%d/%d #%u) pref=%u sys=%u reg=%d rat=%d lte_svc=%d vops=%d nr5g_svc=%d dom=%d cap=%d endc=%d dcnr=%d\n",
          second, nas_obs.mode, nas_obs.nr5g_dis, nas_obs.set_mode, nas_obs.set_nr5g_dis, nas_obs.set_seen,
          nas_obs.pref_seen, nas_obs.sys_info_seen, nas_obs.serving_reg, nas_obs.serving_rat,
