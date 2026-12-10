@@ -72,6 +72,8 @@ __pycache__/
 !/userland/libmini/
 !/userland/var/
 !/userland/var.munch/
+!/userland/var.munch-ram/
+!/userland/com.apple.filesystems.livefileproviderd.livefs.plist
 
 /sysimage/*
 !/sysimage/unpack.sh
