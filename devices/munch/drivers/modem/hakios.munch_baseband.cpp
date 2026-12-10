@@ -142,6 +142,7 @@ static bool bb_state_on;
 // bb_lock held; the modem thread publishes IOKit notifications.
 static enum { BB_REPLAY_NONE, BB_REPLAY_OPEN, BB_REPLAY_QMUX } bb_state_replay;
 static bool bb_state_qmux_pending;
+static bool bb_state_qmux_replayed;  // Protected by bb_lock and kept across modem resets.
 // The X55's transport died (munch_alt_bb_modem_lost) and has not come back (munch_alt_bb_modem_ready): ABM's QMUX
 // requests are dropped without a reply so its own ATCS timer fires and CommCenter resets the baseband
 // (v29t: 25 s to "Reset requested"; with a synthetic error answer it never does). Never derived from
@@ -602,7 +603,7 @@ static void bb_ctl_note(uint32_t qmux, const uint8_t *req, uint32_t req_len, con
   }
   if (bb_ctl_tlv(ans, ans_len, 0x02u, &v, &vlen) && vlen >= 4u) error = (uint32_t)(v[2] | v[3] << 8);
   // The first QMUX1 Sync after Sahara confirms Apple's transport has started.
-  // Replay Booted/IsReady once here, when ABM may have installed new listeners.
+  // Queue the per-boot Booted/IsReady replay when ABM may have installed new listeners.
   if (bb_state_qmux_pending && bb_modem_ready && qmux == 0 && msg == CBQ_CTL_SYNC && !error) {
     bb_state_qmux_pending = false;
     bb_state_replay = BB_REPLAY_QMUX;
@@ -1037,7 +1038,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
              bb_sahara.state == CBS_FINISHED ? "finished" : bb_sahara.state == CBS_FAILED ? "failed" : "image read",
              bb_sahara.image_index + 1, bb_sahara.image_count, bb_sahara.images[bb_sahara.image_index], bb_sahara.host_mode,
              bb_sahara.host_status, bb_sahara.last_command, bb_sahara.requests, bb_sahara.bytes);
-    if (bb_state_on && before != CBS_FINISHED && bb_sahara.state == CBS_FINISHED)
+    if (bb_state_on && !bb_state_qmux_replayed && before != CBS_FINISHED && bb_sahara.state == CBS_FINISHED)
       bb_state_qmux_pending = true;
     return;
   }
@@ -2111,15 +2112,9 @@ static AppleBaseband *bb_nub_service;
 
 static void bb_set_bootstage(uint32_t stage)
 {
-  struct {
-    uint32_t error_type;
-    uint32_t reserved;
-    uint64_t arg1;
-    uint64_t arg2;
-  } event = {};
-  event.arg1 = stage;
+  // ABM treats PCIControl message 0xE3FF8100 as a transport error.
+  // Publish the stage in the registry and notify readiness on AppleBaseband.
   bb_ctl_service->setProperty("bootstage", stage, 32);
-  (void)bb_ctl_service->messageClients(0xE3FF8100u, &event, sizeof event);
 }
 
 static void bb_announce_ready(void)
@@ -2562,6 +2557,10 @@ extern "C" unsigned munch_alt_bb_poll(munch_alt_bb_send_t send, munch_alt_bb_rel
   if (ims_dad_ifaddr_wanted()) ims_dad_ifaddr_refresh(false);
   IOLockLock(bb_lock);
   const auto replay_state = bb_modem_ready ? bb_state_replay : BB_REPLAY_NONE;
+  if (replay_state == BB_REPLAY_QMUX) {
+    bb_state_qmux_replayed = true;
+    bb_state_qmux_pending = false;
+  }
   bb_state_replay = BB_REPLAY_NONE;
   ims_apply_switch();
   /* D3 (v30 diag): IMSA stops answering 6-20 s into a VoLTE attempt, 60-95 s before the whole PCIe

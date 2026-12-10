@@ -70,8 +70,9 @@ static const char *const labels[] = {
 enum { LABELS = sizeof(labels) / sizeof(labels[0]) };
 
 static const char *const interesting[] = {
-    "[bb", "[abm", "[bsp", "[bbu", "[ari", "[qmi", "[tu", "[boot", "[rm]", "[pwr", "[power",
+    "[bb", "[abm", "[bsp", "[bbu", "[ari", "[qmi", "[tu", "[boot", "[boot.mod", "[rm", "[radio", "[pwr", "[power",
     "Baseband", "baseband", "BBU", "ABM", "Sahara", "Mav", "AppleBaseband", "QMI", "qmi",
+    "not initialized", "correct state",
     "assert", "Assert", "error", "Error", "fail", "Fail", "timeout", "Timeout", "crash", "Crash",
 };
 
