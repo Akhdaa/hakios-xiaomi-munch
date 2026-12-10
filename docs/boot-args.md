@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **857 arguments**: 658 read by the kernel, 41 by the loader, 226 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **857 arguments**: 659 read by the kernel, 41 by the loader, 226 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -875,7 +875,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `munch_charge_typec` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGE_TYPEC` |  |
 | `munch_charger_look` | K | `hakios.munch_battery.c` | `CONFIG_MUNCH_CHARGER_LOOK` |  |
 | `munch_commcenter` | KU | `hakios.munch_x55.c`, `init.c`, `munch_commcenter_sms.m`, `munch_voice.m`, `munch_voice_phone.m` | `CONFIG_MUNCH_COMMCENTER` |  |
-| `munch_dsds` | U | `munch_commcenter_dsds.c` | `CONFIG_MUNCH_DSDS` |  |
+| `munch_dsds` | KU | `hakios.munch_x55.c`, `munch_commcenter_dsds.c` | `CONFIG_MUNCH_DSDS` |  |
 | `munch_flip` | K | `hakios.munch_flip.c` | `CONFIG_MUNCH_FLIP` |  |
 | `munch_loc_enable` | U | `loc_enable.m` | `CONFIG_MUNCH_LOC_ENABLE` |  |
 | `munch_loc_test` | U | `loc_enable.m` | `CONFIG_MUNCH_LOC_TEST` |  |

@@ -5130,11 +5130,14 @@ static bool x55_online_ready(void);
 /*
  * Airplane mode, as SpringBoard reports it (inject_sb.c: SBAirplaneModeController) or init at an airplane=1 boot:
  * -1 not reported, 0 off, 1 on. While it is on, an ONLINE target becomes LOW POWER (DMS mode 1, not kept across a modem
- * reset; never the NV-backed persistent low power) and readers see no service; off again, ONLINE returns. A target this
- * driver does not own (-1: CommCenter drives the radio) is left alone.
+ * reset; never the NV-backed persistent low power) and readers see no service; off again, ONLINE returns.
+ * With CommCenter's native clients (impl2, dms_native) the target is -1, but the transport has already put the radio
+ * ONLINE and CommCenter's own mode requests do not reach it (run 155): airplane mode drives it from here too, and
+ * after the ONLINE that ends it the target goes back to -1 (dms_airplane_restore). The two never disagree: both
+ * follow the same airplane switch. A -1 target from munch_modem_online=0 is left alone.
  */
 static int x55_airplane = -1;
-static bool dms_airplane_held;
+static bool dms_airplane_held, dms_airplane_restore, dms_native;
 
 static bool
 x55_airplane_writer(proc_t p)
@@ -5358,6 +5361,10 @@ dms_receive(void *context, uint32_t node, uint32_t port, const void *data, size_
 		}
 	} else {
 		x55_say("munch-x55: dms: SET 0x2e mode %d: result %u, error %u\n", dms_target, result, error);
+		if (dms_target == 0 && result == 0 && dms_airplane_restore && !dms_airplane_held) {
+			dms_airplane_restore = false;
+			dms_target = -1; /* back to CommCenter's (impl2) after the ONLINE that ended airplane mode */
+		}
 		if (dms_target == 0) {
 			if (result == 0) {
 				dms_again = 0; /* Confirm ONLINE before starting NAS registration. */
@@ -5434,7 +5441,8 @@ dms_tick(uint64_t now)
 {
 	int airplane = __atomic_load_n(&x55_airplane, __ATOMIC_ACQUIRE);
 
-	if (airplane == 1 && dms_target == 0) {
+	if (airplane == 1 && (dms_target == 0 || (dms_target == -1 && dms_native))) {
+		dms_airplane_restore = dms_airplane_restore || dms_target == -1;
 		dms_airplane_held = true;
 		dms_target = 1;
 		dms_set_due = dms_mode != 1;
@@ -7618,9 +7626,16 @@ x55_sim_send(struct x55_sim_endpoint *q, uint16_t message, unsigned argument, ui
 static void
 x55_sim_open(void)
 {
+	uint32_t dsds = 0;
+
 	x55_secondary_gw = 0;
 	x55_dsd_probe = 1;
-	/* munch_modem_secondary_gw=0  1 activates the second SIM's GW session (dual SIM, with munch_dsds=1); default one SIM. */
+	/* munch_dsds=0  1: dual SIM, the one switch (as alioth's dualsim=1): CommCenter's DSDS shim and the second
+	 * SIM's GW session; default one SIM. */
+	if (PE_parse_boot_argn("munch_dsds", &dsds, sizeof(dsds)) && dsds == 1) {
+		x55_secondary_gw = 1;
+	}
+	/* munch_modem_secondary_gw=0  The second SIM's GW session alone (munch_dsds=1 sets it); 0 with munch_dsds=1 leaves it off. */
 	PE_parse_boot_argn("munch_modem_secondary_gw", &x55_secondary_gw, sizeof(x55_secondary_gw));
 	/* munch_modem_dsd_probe=0  Skip DSD client bind and status probes for the two GW subscriptions. */
 	PE_parse_boot_argn("munch_modem_dsd_probe", &x55_dsd_probe, sizeof(x55_dsd_probe));
@@ -9967,6 +9982,7 @@ munch_alt_clients_online(bool published)
 	alt_clients.online = x55_up = true;
 	/* Reserve a client range disjoint from the native QMUX bridge, host services and DSDS probes. */
 	qrtr_next_port = 0x4300;
+	dms_native = alt_clients.native;
 	dms_target = alt_clients.native ? -1 : 0;
 	dms_online_prep = false; /* Transport enters this loop only after its own ONLINE preparation. */
 	dms_identity_requested = !alt_clients.native;

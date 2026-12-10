@@ -477,7 +477,7 @@ munch_charge_qc	k
 munch_charge_typec	k
 munch_charger_look	k
 munch_commcenter	ku
-munch_dsds	u
+munch_dsds	ku
 munch_flip	k
 munch_loc_enable	u
 munch_loc_test	u

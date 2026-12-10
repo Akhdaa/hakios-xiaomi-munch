@@ -459,7 +459,7 @@ MUNCH_CHARGE_QC	arg	munch_charge_qc	User space	k	hakios.munch_battery.c	Enable Q
 MUNCH_CHARGE_TYPEC	arg	munch_charge_typec	User space	k	hakios.munch_battery.c	Enable Type-C input current and JEITA charge limits on munch (default 0)
 MUNCH_CHARGER_LOOK	arg	munch_charger_look	User space	k	hakios.munch_battery.c	
 MUNCH_COMMCENTER	arg	munch_commcenter	User space	ku	hakios.munch_x55.c,init.c,munch_commcenter_sms.m,munch_voice.m,munch_voice_phone.m	Publish the 20F66 native CommCenter bridge on the RAM SIM profile
-MUNCH_DSDS	arg	munch_dsds	User space	u	munch_commcenter_dsds.c	1 turns on the dual SIM (DSDS) CommCenter shim and reports dual SIM capability; default 0, one SIM as on alioth. Pair with munch_modem_secondary_gw=1.
+MUNCH_DSDS	arg	munch_dsds	User space	ku	hakios.munch_x55.c,munch_commcenter_dsds.c	1 turns on the dual SIM (DSDS) CommCenter shim and reports dual SIM capability; default 0, one SIM as on alioth. Pair with munch_modem_secondary_gw=1.
 MUNCH_FLIP	arg	munch_flip	User space	k	hakios.munch_flip.c	
 MUNCH_LOC_ENABLE	arg	munch_loc_enable	User space	u	loc_enable.m	
 MUNCH_LOC_TEST	arg	munch_loc_test	User space	u	loc_enable.m	Permits unattended location authorization on a RAM-only test image
@@ -503,7 +503,7 @@ MUNCH_MODEM_REFGEN_100	arg	munch_modem_refgen_100	User space	k	hakios.munch_mode
 MUNCH_MODEM_RESTART_SECS	arg	munch_modem_restart_secs	User space	k	hakios.munch_x55.c	Accept a post-Sahara restart within this many seconds
 MUNCH_MODEM_SAHARA_ECHO_MODE	arg	munch_modem_sahara_echo_mode	User space	k	hakios.munch_pcie2.c,hakios.munch_x55.c	Echo modes 1 and 3 on continuation HELLO (default 0 selects image transfer)
 MUNCH_MODEM_SAHARA_SECS	arg	munch_modem_sahara_secs	User space	k	hakios.munch_modem.c	
-MUNCH_MODEM_SECONDARY_GW	arg	munch_modem_secondary_gw	User space	k	hakios.munch_x55.c	
+MUNCH_MODEM_SECONDARY_GW	arg	munch_modem_secondary_gw	User space	k	hakios.munch_x55.c	The second SIM's GW session alone (munch_dsds=1 sets it); 0 with munch_dsds=1 leaves it off
 MUNCH_MODEM_SECS	arg	munch_modem_secs	User space	k	hakios.munch_x55.c	
 MUNCH_MODEM_SIM	arg	munch_modem_sim	User space	ku	hakios.munch_x55.c,hk_telephony.m,init.c,inject_sb.c,inject_sms.m,munch_cell_settings.m,munch_voice_phone.m,net_test.m	Run SIM and signal on the X55 for the RAM boot session
 MUNCH_MODEM_SMS	arg	munch_modem_sms	User space	ku	hakios.munch_x55.c,hk_telephony.m,inject_sms.m,munch_commcenter_sms.m,munch_voice.m,munch_voice_phone.m	Enable WMS for the Messages bridge on the RAM SIM/data profile
