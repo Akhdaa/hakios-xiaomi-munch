@@ -43,6 +43,7 @@
 #include <IOKit/IOKitLib.h>
 #include <Block.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <dlfcn.h>
@@ -418,10 +419,85 @@ battery_power_source(void)
  * method list is said once in the log, for the posting to be found; and the signal item is asked
  * to update itself every few seconds while the kernel's state changes.
  */
-static void (*original_update_signal_item)(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter);
+static void (*original_update_signal_item)(id self, SEL sel, int item, void *data, id sim, void *getter, void *setter);
 static id cellular_aggregator;
 static bool munch_sim_ui;
 static int cellular_last_bars = -2, cellular_said;
+static int cellular_airplane = -1, cellular_airplane_sent = -1;
+static bool cellular_searching;
+static id cellular_airplane_controller;
+static int cellular_last_dbm;
+static time_t cellular_last_dbm_at;
+
+static void
+cellular_refresh(bool signal, bool service)
+{
+	static const char *const updaters[] = {
+		"_updateSignalStrengthItem", "_updateSecondarySignalStrengthItem",
+		"_updateServiceItem", "_updateSecondaryServiceItem"
+	};
+
+	if (cellular_aggregator == nil) return;
+	for (unsigned i = 0; i < sizeof(updaters) / sizeof(updaters[0]); i++) {
+		SEL update = sel_registerName(updaters[i]);
+		Method method = class_getInstanceMethod(object_getClass(cellular_aggregator), update);
+		if ((i < 2 ? signal : service) && method && method_getNumberOfArguments(method) == 2) {
+			((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, update);
+		}
+	}
+}
+
+static void
+cellular_sync_airplane(void)
+{
+	static int last_error;
+	int on = cellular_airplane;
+
+	if (on < 0 || cellular_airplane_sent == on) return;
+	if (sysctlbyname("kern.hakios.munch_airplane", NULL, NULL, &on, sizeof(on)) == 0) {
+		cellular_airplane_sent = on;
+		last_error = 0;
+	} else if (errno != last_error) {
+		last_error = errno;
+		say("hakios: cellular: airplane sysctl failed (%d)\n", last_error);
+	}
+}
+
+/* In 20F66, the controller's main-queue block updates its cached flag
+ * before posting SBAirplaneModeControllerAirplaneModeDidChangeNotification. */
+static void
+cellular_read_airplane(void)
+{
+	int on = ((BOOL (*)(id, SEL))objc_msgSend)(cellular_airplane_controller, sel_registerName("isInAirplaneMode"));
+	if (on == cellular_airplane) return;
+	cellular_searching = on == 0 && cellular_airplane == 1;
+	cellular_airplane = on;
+	cellular_last_bars = -2;
+	cellular_last_dbm = 0;
+	cellular_last_dbm_at = 0;
+	say("hakios: cellular: airplane %s\n", on ? "on" : cellular_searching ? "off, searching" : "off");
+	cellular_sync_airplane();
+	/* Let SpringBoard finish updating its airplane icon and telephony state. */
+	dispatch_async(dispatch_get_main_queue(), ^{ cellular_refresh(true, true); });
+}
+
+static void
+cellular_watch_airplane(void)
+{
+	Class cls = objc_getClass("SBAirplaneModeController");
+	SEL shared = sel_registerName("sharedInstance"), state = sel_registerName("isInAirplaneMode");
+
+	if (!cls || !class_getClassMethod(cls, shared) || !class_getInstanceMethod(cls, state)) return;
+	cellular_airplane_controller = ((id (*)(id, SEL))objc_msgSend)((id)cls, shared);
+	if (cellular_airplane_controller == nil) return;
+	id center = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSNotificationCenter"), sel_registerName("defaultCenter"));
+	((id (*)(id, SEL, CFStringRef, id, id, void (^)(id)))objc_msgSend)(center,
+	    sel_registerName("addObserverForName:object:queue:usingBlock:"),
+	    CFSTR("SBAirplaneModeControllerAirplaneModeDidChangeNotification"), nil, nil, ^(__unused id note) {
+		cellular_read_airplane();
+	    });
+	cellular_read_airplane();
+}
 
 /*
  * The getters and setters are blocks (their type is "@?"): called through the block's own invoke pointer, with the block first.
@@ -461,7 +537,7 @@ munch_sb_line(const struct x55_sim_status *status, long item, long pair[2])
 static long munch_sb_signal_items[2] = {-1, -1}, munch_sb_service_items[2] = {-1, -1};
 
 static void
-update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter)
+update_signal_item(id self, SEL sel, int item, void *data, id sim, void *getter, void *setter)
 {
 	int up = sysctl_int("kern.hakios.cellular_up"), registered = sysctl_int("kern.hakios.cellular_registered");
 	int bars = sysctl_int("kern.hakios.cellular_bars"), dbm = sysctl_int("kern.hakios.cellular_dbm");
@@ -471,6 +547,14 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	if (original_update_signal_item) {
 		original_update_signal_item(self, sel, item, data, sim, getter, setter);
 	}
+	if (cellular_airplane == 1) return;
+	if (cellular_searching) {
+		if ((item == 4 || sim != nil) && setter != NULL && data != NULL) {
+			BLOCK_CALL(setter, void (*)(void *, int), 0);
+			((void (*)(id, SEL, int, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+		}
+		return;
+	}
 	if (munch_sim_ui) {
 		struct x55_sim_status status;
 		const struct x55_sim_line *line = read_munch_sim_status(&status) ?
@@ -478,17 +562,17 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 
 		if (line != NULL && setter != NULL && data != NULL) {
 			BLOCK_CALL(setter, void (*)(void *, int), (int)line->bars);
-			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+			((void (*)(id, SEL, int, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 			static unsigned bars_said;
 			if (line->bars != cellular_last_bars && bars_said++ < 24) {
-				say("hakios: SIM profile: %u measured signal bars shown (item %ld)\n", line->bars, item);
+				say("hakios: SIM profile: %u measured signal bars shown (item %d)\n", line->bars, item);
 			}
 		}
 		cellular_last_bars = line != NULL ? line->bars : -1;
 		return;
 	}
 	if (cellular_said++ < 8) {
-		say("hakios: cellular: signal item %ld: data %p, SIM info %p, getter %p, setter %p; the kernel says up %d registered %d bars %d dbm %d\n",
+		say("hakios: cellular: signal item %d: data %p, SIM info %p, getter %p, setter %p; the kernel says up %d registered %d bars %d dbm %d\n",
 		    item, data, (void *)sim, getter, setter, up, registered, bars, dbm);
 	}
 	/*
@@ -505,15 +589,13 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	 * real reading (within a minute) stands in for it.
 	 */
 	{
-		static int last_dbm;
-		static time_t last_dbm_at;
 		time_t now = time(NULL);
 
 		if (dbm < 0) {
-			last_dbm = dbm;
-			last_dbm_at = now;
-		} else if (last_dbm < 0 && now - last_dbm_at < 60) {
-			dbm = last_dbm;
+			cellular_last_dbm = dbm;
+			cellular_last_dbm_at = now;
+		} else if (cellular_last_dbm < 0 && now - cellular_last_dbm_at < 60) {
+			dbm = cellular_last_dbm;
 		}
 	}
 	shown = bars;
@@ -528,15 +610,15 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	}
 	if ((up > 0 || registered > 0) && shown > 0 && setter != NULL && data != NULL) {
 		BLOCK_CALL(setter, void (*)(void *, int), shown);
-		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+		((void (*)(id, SEL, int, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 		if (shown != cellular_last_bars) {
-			say("hakios: cellular: %d bars shown (item %ld; kernel bars %d, %d dBm, registered %d)\n", shown, item, bars, dbm, registered);
+			say("hakios: cellular: %d bars shown (item %d; kernel bars %d, %d dBm, registered %d)\n", shown, item, bars, dbm, registered);
 		}
 	}
 	cellular_last_bars = shown;
 }
 
-static void (*original_update_service_item)(id self, SEL sel, long item, void *data, id sim, id other, void *g1, void *s1, void *g2, void *s2,
+static void (*original_update_service_item)(id self, SEL sel, int item, void *data, id sim, id other, void *g1, void *s1, void *g2, void *s2,
     void *g3, void *s3, void *g4, void *s4);
 
 /*
@@ -545,7 +627,7 @@ static void (*original_update_service_item)(id self, SEL sel, long item, void *d
  * and the item is switched on.
  */
 static void
-update_service_item(id self, SEL sel, long item, void *data, id sim, id other, void *g1, void *s1, void *g2, void *s2, void *g3, void *s3,
+update_service_item(id self, SEL sel, int item, void *data, id sim, id other, void *g1, void *s1, void *g2, void *s2, void *g3, void *s3,
     void *g4, void *s4)
 {
 	static int said;
@@ -556,6 +638,15 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 
 	if (original_update_service_item) {
 		original_update_service_item(self, sel, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
+	}
+	if (cellular_airplane == 1) return;
+	if (cellular_searching) {
+		if ((item == 6 || sim != nil) && s1 != NULL && data != NULL) {
+			BLOCK_CALL(s1, void (*)(void *, CFStringRef), CFSTR("Searching"));
+			if (s2 != NULL) BLOCK_CALL(s2, void (*)(void *, CFStringRef), CFSTR(""));
+			((void (*)(id, SEL, int, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+		}
+		return;
 	}
 	if (munch_sim_ui) {
 		struct x55_sim_status status;
@@ -568,18 +659,18 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 		(void)sysctlbyname("kern.hakios.cellular_operator", name, &size, NULL, 0);
 	}
 	if (said++ < 4) {
-		say("hakios: cellular: service item %ld operator %s\n", item, name[0] ? "present" : "unavailable");
+		say("hakios: cellular: service item %d operator %s\n", item, name[0] ? "present" : "unavailable");
 	}
 	if (registered > 0 && name[0] != 0 && s1 != NULL && data != NULL) {
 		CFStringRef string = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
 
 		if (string != NULL) {
 			BLOCK_CALL(s1, void (*)(void *, CFStringRef), string);
-			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
+			((void (*)(id, SEL, int, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 			char *last = shown[item & 1];
 			if (strcmp(last, name) != 0) {
 				snprintf(last, sizeof(shown[0]), "%s", name);
-				say("hakios: cellular: operator \"%.40s\" shown (item %ld)\n", name, item);
+				say("hakios: cellular: operator shown (item %d)\n", item);
 			}
 			CFRelease(string);
 		}
@@ -604,11 +695,13 @@ set_signal_mode(id self, SEL sel, long mode)
 	bool cellular = name != NULL && strstr(name, "Cellular") != NULL;
 	long wanted = mode;
 
-	if (cellular && mode < 8 && !(said_modes & (1u << mode))) {
+	if (cellular && mode >= 0 && mode < 8 && !(said_modes & (1u << mode))) {
 		said_modes |= 1u << mode;
 		say("hakios: cellular: %s asked for signal mode %ld\n", name, mode);
 	}
-	if (cellular && mode != cellular_active_mode) {
+	if (cellular && cellular_searching) {
+		wanted = 1;
+	} else if (cellular && cellular_airplane != 1 && mode != cellular_active_mode) {
 		struct x55_sim_status status;
 		bool registered = munch_sim_ui ? read_munch_sim_status(&status) && munch_sim_selected(&status) != NULL :
 		    sysctl_int("kern.hakios.cellular_registered") > 0;
@@ -643,8 +736,10 @@ cellular_hook(void)
 {
 	char args[4096] = {0};
 	size_t size = sizeof(args) - 1;
-	munch_sim_ui = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
-	    boot_arg_number(args, "munch_modem_sim=") == 1 && boot_arg_number_default(args, "munch_modem=", 0) >= 7;
+	bool munch_modem = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+	    boot_arg_number_default(args, "munch_modem=", 0) >= 7;
+	munch_sim_ui = munch_modem && boot_arg_number(args, "munch_modem_sim=") == 1;
+	if (munch_modem) dispatch_async(dispatch_get_main_queue(), ^{ cellular_watch_airplane(); });
 	signal_view_hook();
 	{
 		const char *service_selector = "_updateServiceItem:withData:SIMInfo:otherSIMInfo:serviceStringGetter:serviceStringSetter:"
@@ -656,7 +751,7 @@ cellular_hook(void)
 		if (method) {
 			say("hakios: cellular: -[SBStatusBarStateAggregator %s] at %#lx, types \"%s\": looked at\n", service_selector,
 			    (uintptr_t)method_getImplementation(method) - slide, method_getTypeEncoding(method));
-			original_update_service_item = (void (*)(id, SEL, long, void *, id, id, void *, void *, void *, void *, void *, void *, void *,
+			original_update_service_item = (void (*)(id, SEL, int, void *, id, id, void *, void *, void *, void *, void *, void *, void *,
 			    void *))method_getImplementation(method);
 			method_setImplementation(method, (IMP)update_service_item);
 		}
@@ -671,7 +766,7 @@ cellular_hook(void)
 	}
 	say("hakios: cellular: -[SBStatusBarStateAggregator %s] at %#lx, types \"%s\": replaced\n", selector,
 	    (uintptr_t)method_getImplementation(method) - slide, method_getTypeEncoding(method));
-	original_update_signal_item = (void (*)(id, SEL, long, void *, id, void *, void *))method_getImplementation(method);
+	original_update_signal_item = (void (*)(id, SEL, int, void *, id, void *, void *))method_getImplementation(method);
 	method_setImplementation(method, (IMP)update_signal_item);
 	/* sb_reflect=1: dump aggregator method names for startup diagnostics (default 0). */
 	if (boot_arg_number(args, "sb_reflect=") == 1) {
@@ -713,6 +808,7 @@ cellular_hook(void)
 		int registered, bars;
 		char name[sizeof(last_operator)] = "";
 
+		cellular_sync_airplane();
 		if (munch_sim_ui) {
 			/* Both lines: a change on the secondary SIM refreshes the status bar too. */
 			struct x55_sim_status status;
@@ -729,23 +825,22 @@ cellular_hook(void)
 		} else {
 			registered = sysctl_int("kern.hakios.cellular_registered");
 			bars = sysctl_int("kern.hakios.cellular_bars");
+			size_t length = sizeof(name) - 1;
+			(void)sysctlbyname("kern.hakios.cellular_operator", name, &length, NULL, 0);
 		}
-		bool signal_changed = registered != last_registered || bars != last_bars;
-		bool service_changed = munch_sim_ui && (registered != last_registered || strcmp(name, last_operator) != 0);
-		if (cellular_aggregator == nil || (!signal_changed && !service_changed)) return;
+		bool found = cellular_searching && cellular_airplane_sent == 0 && registered > 0;
+		bool signal_changed = found || registered != last_registered || bars != last_bars;
+		bool service_changed = found || registered != last_registered || strcmp(name, last_operator) != 0;
+		if (cellular_aggregator == nil) return;
 
+		if (found) {
+			cellular_searching = false;
+			say("hakios: cellular: registered after airplane mode\n");
+		}
 		last_registered = registered;
 		last_bars = bars;
 		strlcpy(last_operator, name, sizeof(last_operator));
-		const char *updaters[] = {"_updateSignalStrengthItem", "_updateServiceItem"};
-		bool changed[] = {signal_changed, service_changed};
-		for (unsigned i = 0; i < sizeof(updaters) / sizeof(updaters[0]); i++) {
-			SEL update = sel_registerName(updaters[i]);
-			Method method = class_getInstanceMethod(object_getClass(cellular_aggregator), update);
-			if (changed[i] && method != NULL && method_getNumberOfArguments(method) == 2) {
-				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, update);
-			}
-		}
+		cellular_refresh(signal_changed, service_changed);
 	});
 	dispatch_resume(timer);
 }

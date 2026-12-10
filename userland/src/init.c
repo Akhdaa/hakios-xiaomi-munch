@@ -1837,8 +1837,11 @@ system_airplane(void)
 	made += airplane_file("/private/var/root/Library/Preferences/com.apple.preferences.network.plist",
 	                      "\t<key>AirplaneModeEnabled</key>\n\t<true/>\n\t<key>original-network-state</key>\n\t<dict>\n"
 	                      "\t\t<key>wifi-network</key>\n\t\t<integer>1</integer>\n\t</dict>\n", 0, 0, 0600);
-	printf("  airplane=1: iOS starts in airplane mode with Wi-Fi kept on (%d of 3 settings made; Control Center's "
-	       "airplane button switches the cellular radio)\n", made);
+	/* The X55 driver keeps the radio in LOW POWER until SpringBoard reports airplane mode off (munch). */
+	int air = 1;
+	int radio = sysctlbyname("kern.hakios.munch_airplane", NULL, NULL, &air, sizeof(air)) == 0;
+	printf("  airplane=1: iOS starts in airplane mode with Wi-Fi kept on (%d of 3 settings made%s; Control Center's "
+	       "airplane button switches the cellular radio)\n", made, radio ? ", the radio held in low power" : "");
 }
 
 /* Seed mobile preferences before launchd, only on the RAM data volume.

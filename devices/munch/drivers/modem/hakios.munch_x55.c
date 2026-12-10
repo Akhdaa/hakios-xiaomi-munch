@@ -4683,6 +4683,7 @@ down:
 #include <sys/hakios.munch_call.h>
 #include <sys/hakios.audio.h>
 #include <sys/proc.h>
+#include <sys/vnode.h>
 #include <IOKit/IOBSD.h>
 #include <sys/sysctl.h>
 #include "hakios.nas.c"
@@ -5126,6 +5127,44 @@ static bool dms_set_due, dms_online_prep, dms_online_sent;
 static int x55_commcenter_online;
 static bool x55_online_ready(void);
 
+/*
+ * Airplane mode, as SpringBoard reports it (inject_sb.c: SBAirplaneModeController) or init at an airplane=1 boot:
+ * -1 not reported, 0 off, 1 on. While it is on, an ONLINE target becomes LOW POWER (DMS mode 1, not kept across a modem
+ * reset; never the NV-backed persistent low power) and readers see no service; off again, ONLINE returns. A target this
+ * driver does not own (-1: CommCenter drives the radio) is left alone.
+ */
+static int x55_airplane = -1;
+static bool dms_airplane_held;
+
+static bool
+x55_airplane_writer(proc_t p)
+{
+	char path[128];
+	int length = sizeof(path);
+	vnode_t vp;
+
+	if (kauth_cred_issuser(kauth_cred_get())) return true;
+	if (proc_ppid(p) != 1 || (vp = proc_getexecutablevnode(p)) == NULLVP) return false;
+	if (vn_getpath(vp, path, &length) != 0) path[0] = 0;
+	vnode_put(vp);
+	return strcmp(path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
+}
+
+static int
+x55_airplane_sysctl(struct sysctl_oid *oid, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = __atomic_load_n(&x55_airplane, __ATOMIC_ACQUIRE), error;
+
+	error = sysctl_handle_int(oid, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) return error;
+	if (!x55_airplane_writer(req->p)) return EPERM;
+	if (value != 0 && value != 1) return EINVAL;
+	__atomic_store_n(&x55_airplane, value, __ATOMIC_RELEASE);
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_airplane, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, x55_airplane_sysctl, "I", "airplane mode: -1 not reported, 0 off, 1 on (the X55 in LOW POWER)");
+
 /* DMS replies consumed by the telephony daemon. */
 #define DMS_IMEI_DIGITS 15
 static LCK_MTX_DECLARE(dms_identity_lock, &x55_lck_grp);
@@ -5393,6 +5432,26 @@ dms_request(uint16_t message, const uint8_t *tlv, uint16_t tlv_length, uint64_t 
 static void
 dms_tick(uint64_t now)
 {
+	int airplane = __atomic_load_n(&x55_airplane, __ATOMIC_ACQUIRE);
+
+	if (airplane == 1 && dms_target == 0) {
+		dms_airplane_held = true;
+		dms_target = 1;
+		dms_set_due = dms_mode != 1;
+		cellular_registered = 0;
+		cellular_bars = 0;
+		cellular_dbm = 0;
+		cellular_operator[0] = 0;
+		x55_say("munch-x55: dms: airplane mode on: LOW POWER (mode now %d)\n", dms_mode);
+	} else if (airplane != 1 && dms_airplane_held) {
+		dms_airplane_held = false;
+		if (dms_target == 1) {
+			dms_target = 0;
+			dms_online_sent = false;
+			dms_set_due = dms_mode != 0;
+			x55_say("munch-x55: dms: airplane mode off: ONLINE (mode now %d)\n", dms_mode);
+		}
+	}
 	if (dms_port_number == 0 || (dms_waiting != 0 && now < dms_deadline)) {
 		return;
 	}
@@ -6836,12 +6895,14 @@ static struct hakios_nas_client x55_nas;
 static void
 x55_nas_changed(void *context, const struct hakios_nas_state *state)
 {
+	bool shown = !dms_airplane_held; /* airplane mode: no service to readers, whatever NAS still reports */
+
 	(void)context;
 	cellular_up = 1;
-	cellular_registered = state->registered;
-	snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->registered ? state->operator_name : "");
-	cellular_bars = state->bars;
-	cellular_dbm = state->has_signal ? state->dbm : 0;
+	cellular_registered = shown && state->registered;
+	snprintf(cellular_operator, sizeof(cellular_operator), "%s", shown && state->registered ? state->operator_name : "");
+	cellular_bars = shown ? state->bars : 0;
+	cellular_dbm = shown && state->has_signal ? state->dbm : 0;
 	cellular_radio = state->has_signal ? state->radio_interface : 0;
 	x55_say("munch-x55: nas: %s (%u-%u); signal %s%d dBm (radio %u): %u BARS\n",
 	    state->registered ? "registered" : "not registered", state->mcc, state->mnc,
@@ -6905,6 +6966,16 @@ x55_sim_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1, __unused in
 	lck_mtx_lock(&x55_sim_lock);
 	status = x55_sim_status;
 	lck_mtx_unlock(&x55_sim_lock);
+	if (dms_airplane_held) {
+		/* Airplane mode: the cards stay, no line has service. */
+		for (unsigned i = 0; i < X55_SIM_LINES; i++) {
+			status.line[i].registered = 0;
+			status.line[i].bars = 0;
+			status.line[i].operator_name[0] = 0;
+			bzero(&status.line[i].lte, sizeof(status.line[i].lte));
+			bzero(&status.line[i].nr, sizeof(status.line[i].nr));
+		}
+	}
 	return SYSCTL_OUT(req, &status, sizeof(status));
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_sim_status, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
