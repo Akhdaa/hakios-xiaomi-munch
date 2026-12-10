@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Based on xiongnemo/hakios-alioth bcd1819 and 6753306 (Windows IPA push and XNUP command line).
+# Based on xiongnemo/hakios-alioth bcd1819, 6753306 and 82b96e5 (Windows IPA push, XNUP command line, package settings).
 
 function New-AppsPush {
     param([string]$Root)
@@ -17,8 +17,35 @@ function Hide-KitBootSecrets([string]$Text) {
     $Text -replace '(?i)(?<!\S)(apps_token|wifi_mac)=\S*', '$1=<hidden>' -replace ' {2,}', ' '
 }
 
+# settings.txt (made by assemble, changed later with settings.bat): boot-args put on the kernel's line at every start,
+# KEY=VALUE separated by spaces or lines, # starts a comment; a key there replaces the package's own value of it, and
+# the last of a key in the file counts. The launcher sets epoch and apps_token itself; storage and passcode modes are
+# chosen by the launcher's own switches (DSU, keep-data), never here.
+function Read-KitSettings([string]$Root) {
+    $file = Join-Path $Root 'settings.txt'
+    $out = [Collections.Generic.List[string]]::new()
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { return ,$out.ToArray() }
+    foreach ($raw in [IO.File]::ReadAllLines($file, [Text.Encoding]::UTF8)) {
+        $text = ($raw -replace '#.*$', '').Trim()
+        foreach ($word in ($text -split '\s+' | Where-Object { $_ })) {
+            if ($word -cnotmatch '^[A-Za-z0-9_.]+=[\x21-\x7e]*$') {
+                Write-Host "settings.txt: '$word' is not KEY=VALUE (letters, digits and signs, no spaces): not used" -ForegroundColor Yellow
+                continue
+            }
+            $key = ($word -split '=', 2)[0]
+            if ($key -match '^(?:epoch|apps_token|apps_url|wifi_mac|dsu_\w+|ufs(?:_\w+)?|root_apfs|var_store|var_hfs(?:_new)?|rd|munch_passcode)$') {
+                Write-Host "settings.txt: $key is set by the launcher itself: not used" -ForegroundColor Yellow
+                continue
+            }
+            for ($i = $out.Count - 1; $i -ge 0; $i--) { if (($out[$i] -split '=', 2)[0] -ceq $key) { $out.RemoveAt($i) } }
+            $out.Add($word)
+        }
+    }
+    return ,$out.ToArray()
+}
+
 function Update-KitPayload {
-    param([byte[]]$Bytes, [string]$AppsToken, [switch]$Dsu, [int]$DataMode)
+    param([byte[]]$Bytes, [string]$AppsToken, [switch]$Dsu, [int]$DataMode, [string[]]$BootSettings = @())
 
     if ($Bytes.Length -lt 32 -or $Bytes.Length -gt 63MB -or
         [BitConverter]::ToUInt32($Bytes, 0) -ne 0x50554e58 -or
@@ -60,6 +87,15 @@ function Update-KitPayload {
                     if ($DataMode -eq 2) { $settings = 'dsu_data=2 ' + $settings }
                 }
                 $settings = ($settings -replace '(?<!\S)(?:apps_token|apps_url)=\S*', '').TrimEnd()
+                foreach ($word in $BootSettings) {
+                    # The kernel takes a key's first value: the package's own one goes, the setting's comes at the end.
+                    $key = ($word -split '=', 2)[0]
+                    if ($Dsu -and $DataMode -and $word -match '^(?:usb|usb_gadget|otg|usbmsc)=[1-9]') {
+                        throw "settings.txt: $word cannot be used with DSU data."
+                    }
+                    $settings = ([regex]::Replace($settings, '(?<!\S)' + [regex]::Escape($key) + '=\S*', '') -replace '\s+', ' ').Trim()
+                    $settings = "$settings $word".Trim()
+                }
                 if ($AppsToken) {
                     # The loader prints its fixed 607-byte boot_args copy. Keep the token in the
                     # extended /chosen line read by kern.bootargs, beyond that diagnostic copy.
@@ -81,8 +117,8 @@ function Update-KitPayload {
             throw 'The boot needs a kernel, a small ramdisk and a command line.'
         }
         if ($Dsu -and $settings.Length -gt 703) { throw 'The boot arguments exceed the DSU handoff budget.' }
-        if ($AppsToken -and 160 + $versionLength + $settings.Length -gt 1022) {
-            throw 'The boot arguments exceed the loader handoff budget.'
+        if (($AppsToken -or $BootSettings.Count) -and 160 + $versionLength + $settings.Length -gt 1022) {
+            throw 'The boot arguments exceed the loader handoff budget: remove some of settings.txt.'
         }
 
         $out.Write((New-Object byte[] 24), 0, 24)

@@ -1262,6 +1262,80 @@ zip_add(int fd, uint64_t *at, NSMutableData *cd, unsigned *count, NSString *name
 static NSString *boot_arg(const char *name);
 
 /*
+ * The newest BOOTS boots' console logs, as logsave keeps them -- /private/var/log/hakios/console-YYYYMMDD-HHMMSS.log,
+ * its segments (-pNNN) and their .gz -- into the zip file OUT: the whole console, kernel and programs. On munch logsave
+ * writes them on every boot unless logsave=0 (on the RAM data volume unless the data is kept), so a running RAM boot
+ * has this boot's. A .part (a .gz being made) is left out; the live file is read as it stands.
+ * From xiongnemo/hakios-alioth 6753306 (MIT).
+ */
+static BOOL
+save_logs(NSString *out, unsigned boots)
+{
+	NSString *dir = @"/private/var/log/hakios";
+	NSArray<NSString *> *names = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:NULL]
+	    sortedArrayUsingSelector:@selector(compare:)];
+	NSMutableOrderedSet<NSString *> *stamps = [NSMutableOrderedSet orderedSet];
+	NSMutableArray<NSString *> *files = [NSMutableArray array];
+
+	for (NSString *n in names) {
+		if ([n hasPrefix:@"console-"] && n.length >= 8 + 15 && ![n hasSuffix:@".part"]) {
+			[stamps addObject:[n substringWithRange:NSMakeRange(8, 15)]];       /* YYYYMMDD-HHMMSS: one boot */
+		}
+	}
+	if (stamps.count == 0) {
+		say("ipainstall: no console logs in %s (logsave=0?)\n", dir.UTF8String);
+		return NO;
+	}
+	NSArray<NSString *> *want = stamps.array;
+	if (boots > 0 && want.count > boots) {
+		want = [want subarrayWithRange:NSMakeRange(want.count - boots, boots)];
+	}
+	for (NSString *n in names) {
+		for (NSString *s in want) {
+			if ([n hasPrefix:[@"console-" stringByAppendingString:s]] && ![n hasSuffix:@".part"]) {
+				[files addObject:n];
+			}
+		}
+	}
+	int fd = open(out.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	NSMutableData *cd = [NSMutableData data];
+	uint64_t at = 0, bytes = 0;
+	unsigned count = 0;
+	BOOL ok = fd >= 0;
+
+	for (NSString *n in files) {
+		if (!ok) {
+			break;
+		}
+		@autoreleasepool {
+			NSData *data = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:n]
+			    options:NSDataReadingMappedIfSafe error:NULL];
+
+			ok = data != nil && zip_add(fd, &at, cd, &count, n, data);
+			bytes += data.length;
+		}
+	}
+	if (ok) {
+		NSMutableData *end = [NSMutableData data];
+
+		put32(end, 0x06054b50), put16(end, 0), put16(end, 0), put16(end, (uint16_t)MIN(count, 0xffffu));
+		put16(end, (uint16_t)MIN(count, 0xffffu)), put32(end, (uint32_t)cd.length), put32(end, (uint32_t)at);
+		put16(end, 0);
+		ok = count < 0xffff && write(fd, cd.bytes, cd.length) == (ssize_t)cd.length &&
+		    write(fd, end.bytes, end.length) == (ssize_t)end.length;
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+	say("ipainstall: console logs of %lu boot(s): %u files, %.1f MB -- %s\n", (unsigned long)want.count, count,
+	    bytes / 1e6, ok ? "done" : "FAILED");
+	if (!ok) {
+		unlink(out.fileSystemRepresentation);
+	}
+	return ok;
+}
+
+/*
  * The application's state into the zip file OUT: data/... (its data container) and group/<GROUP-ID>/... (each of its
  * app group containers), regular files only, none whose name in the zip has one of SKIP in it (caches: they come
  * back by themselves) -- and never data/Library/Caches/, data/Library/SplashBoard/ (the screenshots of its last
@@ -1423,6 +1497,8 @@ static NSString *installed_list;
 //             application's saved state put back (after its FILE: the application is there already)
 //   computer: "SAVE BUNDLE-ID [SKIP ...]"       phone: "| ..." lines, then "ZIP SIZE" and SIZE bytes, or "DONE 0"
 //             (SKIP: pieces of names in the zip to leave out -- a messenger's media cache, say: /postbox/media/)
+//   computer: "LOGS [N]"                        phone: "| ..." lines, then "ZIP SIZE" and SIZE bytes (the newest N
+//             boots' console logs logsave kept, default 2; fetch-phone-log.ps1), or "DONE 0" (none here)
 //   computer: "END"
 #define APPS_PORT 48620
 static NSString *apps_token;
@@ -1657,6 +1733,25 @@ push_session(int fd)
 			NSArray *skip = words.count > 1 ? [words subarrayWithRange:NSMakeRange(1, words.count - 1)] : @[];
 			BOOL ok = said_to(fd, ^BOOL {
 				return save_state(bundle_id, tmp, skip);
+			});
+
+			if (ok) {
+				unsigned long long size = [NSFileManager.defaultManager attributesOfItemAtPath:tmp error:NULL].fileSize;
+
+				send_text(fd, [NSString stringWithFormat:@"ZIP %llu\n", size].UTF8String);
+				ok = send_file(fd, tmp);
+				unlink(tmp.fileSystemRepresentation);
+				if (!ok) {
+					return;
+				}
+			} else {
+				send_text(fd, "DONE 0\n");
+			}
+		} else if (strncmp(line, "LOGS", 4) == 0 && (line[4] == 0 || line[4] == ' ')) {
+			/* "LOGS [N]": the newest N boots' console logs (default 2), as SAVE sends a state (alioth 6753306) */
+			unsigned boots = line[4] == ' ' ? (unsigned)strtoul(line + 5, NULL, 10) : 2;
+			BOOL ok = said_to(fd, ^BOOL {
+				return save_logs(tmp, boots);
 			});
 
 			if (ok) {

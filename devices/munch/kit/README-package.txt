@@ -7,6 +7,12 @@ iOS 16.5 on the POCO F4 (munch), in RAM
 
 Logs: get-log.bat saves the phone's log into logs\ (while iOS runs, or after it returned to the loader;
 not after a reboot to Android). The Wi-Fi address, serial number and app session token are blanked out in it.
+fetch-phone-log.bat fetches the phone's whole console log (kernel and programs) over Wi-Fi while iOS runs,
+as logs\phone-console-<time>.zip; the PC and the phone must be on the same network. It may hold your Wi-Fi
+network's name: look before you share it.
+
+Settings: settings.bat opens settings.txt, boot arguments start.bat adds at every start (lang=zh-Hans, ...);
+a key there replaces the package's own value. Storage and passcode modes are not taken from it.
 
 This folder holds Apple's files (from the IPSW), your phone's firmware and your Wi-Fi password: keep it to yourself.
 

@@ -11,8 +11,15 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'apps-push.ps1')
 
 $kitApps = $null
+$kitSettings = @()
 if (!$Check -and !$Persist -and !$UpdateDsu -and !$Archive -and !$Storage) {
     $kitApps = New-AppsPush -Root $PSScriptRoot
+    $kitSettings = Read-KitSettings $PSScriptRoot
+    if ($kitSettings.Count) { Write-Host "Settings (settings.txt): $($kitSettings -join ' ')" }
+    if (!$DryRun) {
+        # This boot's session token, for fetch-phone-log.ps1 (alioth 6753306); the next start replaces it.
+        Set-Content -LiteralPath (Join-Path $PSScriptRoot 'session-token.txt') -Value $kitApps.Token -Encoding ascii
+    }
 }
 $name = if ($NoJB) { 'run-payload-nojb.bin' } else { 'run-payload.bin' }
 $source = Join-Path $PSScriptRoot $name
@@ -21,7 +28,7 @@ if (!$Dsu -and !$Persist -and !$UpdateDsu -and !$Archive) {
     if ($DryRun) {
         Write-Host 'PLAN: boot the existing RAM loader, upload system.apfs and run the kernel in RAM.'
         if ($kitApps -and (Test-Path -LiteralPath $source -PathType Leaf)) {
-            $preview = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -AppsToken $kitApps.Token
+            $preview = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -AppsToken $kitApps.Token -BootSettings $kitSettings
             Write-Host ('  [dry run] ' + (Hide-KitBootSecrets $preview.CommandLine))
         }
         exit 0
@@ -51,7 +58,7 @@ try {
         } else {
             Write-Host 'PLAN: load and verify system_gsi into RAM, then boot with RAM-backed /private/var.'
             if ($DryRun -and $kitApps -and (Test-Path -LiteralPath $source -PathType Leaf)) {
-                $preview = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -Dsu -AppsToken $kitApps.Token
+                $preview = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -Dsu -AppsToken $kitApps.Token -BootSettings $kitSettings
                 Write-Host ('  [dry run] ' + (Hide-KitBootSecrets $preview.CommandLine))
             }
         }
@@ -66,7 +73,7 @@ try {
         throw 'This package needs a DSU-enabled kernel and userland prebuilts for keep-data.'
     }
     if (!$UpdateDsu) {
-        $payload = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -Dsu -DataMode $mode -AppsToken $kitApps.Token
+        $payload = Update-KitPayload -Bytes ([IO.File]::ReadAllBytes($source)) -Dsu -DataMode $mode -AppsToken $kitApps.Token -BootSettings $kitSettings
         $temp = [IO.Path]::GetTempFileName()
         [IO.File]::WriteAllBytes($temp, $payload.Bytes)
     }

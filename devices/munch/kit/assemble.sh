@@ -24,6 +24,7 @@
 #   SYSIMAGE_FROM=DIR  use an IPSW extraction already made (another tree's sysimage/)
 #   BT_AUDIO=0        leave out the stock Bluetooth audio plug-in
 #   PANEL_HZ=60|90    the panel at 60 or 90 Hz instead of 120 Hz
+#   KIT_LANG=en|zh-Hans|zh-Hant  KIT_ARGS="KEY=VALUE ..."   the package's settings (settings.txt), without asking
 # Matched panel and framebuffer rates adapted from printlndarling/hakios-thyme ff33411.
 #
 # The structure follows xiongnemo/hakios-alioth's kit (assemble.sh, kit-v1.4) for the Redmi K40.
@@ -105,6 +106,10 @@ if [ -t 0 ]; then
 			question_total=$((question_total + 1))
 		fi
 	done
+	if [ ! -f "$OUT/settings.txt" ] || [ -n "${KIT_LANG:-}${KIT_ARGS:-}" ]; then
+		if [ -z "${KIT_LANG:-}" ]; then question_total=$((question_total + 1)); fi
+		if [ -z "${KIT_ARGS+x}" ]; then question_total=$((question_total + 1)); fi
+	fi
 	if [ "$WIFI_SETUP" = preconfigured ] &&
 	   { { [ -z "${SSID:-}" ] && [ ! -f "$wifi_dir/network" ]; } ||
 	     { [ -n "${SSID:-}" ] && [ -z "${PSK:-}" ]; }; }; then
@@ -140,6 +145,45 @@ if [ -z "${JB:-}" ] && [ -t 0 ]; then
 		"  Rootless jailbreak prefix, about 130 MB. start.bat asks at each boot" \
 		"  whether to use it."
 	ask_yes_no JB 0 "  Include it? [y/N]"
+fi
+
+# The package's settings, settings.txt: boot-args start.bat puts on the kernel's line at every start, in place of the
+# same keys' values. Asked once here, changed later in the file itself (settings.bat). A package made again keeps its
+# file unless KIT_LANG or KIT_ARGS is given. Based on xiongnemo/hakios-alioth 82b96e5.
+SETTINGS_KEEP=0
+SETTINGS_WORDS=()
+if [ -f "$OUT/settings.txt" ] && [ -z "${KIT_LANG:-}${KIT_ARGS:-}" ]; then
+	SETTINGS_KEEP=1
+else
+	if [ -z "${KIT_LANG:-}" ] && [ -t 0 ]; then
+		question "Language"
+		printf '%s
+' "  1) English   2) Simplified Chinese (lang=zh-Hans)   3) Traditional Chinese (lang=zh-Hant)"
+		read -r -p "  System language [1]: " answer || { answer=; printf '\n'; }
+		case "$answer" in 2) KIT_LANG=zh-Hans ;; 3) KIT_LANG=zh-Hant ;; *) KIT_LANG=en ;; esac
+	fi
+	if [ -z "${KIT_ARGS+x}" ] && [ -t 0 ]; then
+		question "Other boot arguments"
+		printf '%s
+' "  Advanced: KEY=VALUE separated by spaces (docs/boot-args.md). Enter for none."
+		read -r -p "  > " KIT_ARGS || { KIT_ARGS=; printf '\n'; }
+	fi
+	case "${KIT_LANG:-en}" in
+		en) ;;
+		zh-Hans|zh-Hant) SETTINGS_WORDS+=("lang=$KIT_LANG") ;;
+		*) die "KIT_LANG must be en, zh-Hans or zh-Hant" ;;
+	esac
+	# (an array, never a plain $KIT_ARGS: a value such as metal_apps=* would be a file-name pattern)
+	read -r -a extra_words <<< "${KIT_ARGS:-}" || true
+	for word in "${extra_words[@]}"; do
+		LC_ALL=C bash -c '[[ "$1" =~ ^[A-Za-z0-9_.]+=[[:graph:]]*$ ]]' _ "$word" ||
+			die "\"$word\" is not KEY=VALUE (letters, digits and signs, no spaces)"
+		case "${word%%=*}" in
+			epoch|apps_token|apps_url|wifi_mac|dsu_*|ufs|ufs_*|root_apfs|var_store|var_hfs|var_hfs_new|rd|munch_passcode)
+				die "${word%%=*} is set by the launcher itself, not in the package's settings" ;;
+		esac
+		SETTINGS_WORDS+=("$word")
+	done
 fi
 
 if [ "$WIFI_SETUP" = preconfigured ] && { [ ! -f "$wifi_dir/network" ] || [ -n "${SSID:-}" ]; }; then
@@ -410,14 +454,14 @@ replace_once(
     "    $payload = Prepare-Payload $source",
     "    $payload = Prepare-Payload $source\n"
     "    if ($kitApps -and !$InstallIPA) {\n"
-    "        $payload = (Update-KitPayload -Bytes $payload -AppsToken $kitApps.Token).Bytes\n"
+    "        $payload = (Update-KitPayload -Bytes $payload -AppsToken $kitApps.Token -BootSettings $kitSettings).Bytes\n"
     "    }",
 )
 replace_once(
     "        [IO.File]::WriteAllBytes($temporaryPayload, (Prepare-Payload $temporaryPayload))",
     "        $ipaPayload = Prepare-Payload $temporaryPayload\n"
     "        if ($kitApps) {\n"
-    "            $ipaPayload = (Update-KitPayload -Bytes $ipaPayload -AppsToken $kitApps.Token).Bytes\n"
+    "            $ipaPayload = (Update-KitPayload -Bytes $ipaPayload -AppsToken $kitApps.Token -BootSettings $kitSettings).Bytes\n"
     "        }\n"
     "        [IO.File]::WriteAllBytes($temporaryPayload, $ipaPayload)",
 )
@@ -473,11 +517,28 @@ cp "$U/system.apfs" "$OUT/system.apfs"
 cp "$ROOT/devices/munch/kit/start.bat" "$ROOT/devices/munch/kit/get-log.bat" \
 	"$ROOT/devices/munch/kit/README-package.txt" "$OUT/"
 cp "$ROOT/docs/porting/munch-dsu.md" "$OUT/DSU.md"
-for launcher in boot-ios.ps1 apps-push.ps1 dsu-common.ps1 dsu.ps1 install-dsu.bat dsu-status.bat remove-dsu.bat \
+for launcher in boot-ios.ps1 apps-push.ps1 fetch-phone-log.ps1 fetch-phone-log.bat dsu-common.ps1 dsu.ps1 install-dsu.bat \
+	dsu-status.bat remove-dsu.bat \
 	reset-dsu-data.bat update-dsu.bat start-keep-data.bat; do
 	cp "$ROOT/devices/munch/kit/$launcher" "$OUT/"
 done
 rm -f "$OUT/dsu-data-ready.txt"
+cp "$ROOT/devices/munch/kit/settings.bat" "$OUT/"
+if [ "$SETTINGS_KEEP" = 0 ]; then
+	{
+		echo "# Settings added to the kernel's arguments at every start (start.bat reads this file). Save, and the next"
+		echo "# start uses them; a key here wins over the same key in the package's own line."
+		echo "# KEY=VALUE, one per line or separated by spaces; # starts a comment."
+		echo "#"
+		echo "#   lang=zh-Hans    Simplified Chinese (lang=zh-Hant: Traditional Chinese; no lang=: English)"
+		echo "#   more: docs/boot-args.md in the source"
+		echo "#"
+		for word in "${SETTINGS_WORDS[@]}"; do echo "$word"; done
+	} > "$OUT/settings.txt"
+	echo "settings.txt: ${SETTINGS_WORDS[*]:-(none)}"
+else
+	echo "settings.txt kept: $(grep -v '^[[:space:]]*#' "$OUT/settings.txt" | tr -s ' \n' ' ' | sed 's/^ *$/(none)/')"
+fi
 if [ -f "$ROOT/sysimage/rootfs/System/Library/Filesystems/hfs.fs/newfs_hfs" ] &&
    [ -f "$U/root/bin/ipainstall" ] &&
    strings -a "$KIT/prebuilt/kernel-munch.bin" | grep -F 'invalid DSU data handoff' >/dev/null &&
