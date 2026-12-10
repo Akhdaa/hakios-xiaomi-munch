@@ -2,23 +2,32 @@
  * SPDX-License-Identifier: MIT
  * Based on xiongnemo/hakios-alioth 39af317 (ABM console diagnostics).
  *
- * Preserve launchd's PID for Mach check-in. A separate process drains the
- * daemon's diagnostic stream, emits fixed boot milestones, and forwards each
- * line to the console with identifiers masked: every run of 6 or more digits
+ * The baseband daemons keep their stock launchd jobs (program, PID, user);
+ * only their stderr goes to a RAM file, /private/var/log/abm/<label>.log.
+ * This job (munch_abm_log --follow DIR) tails those files, emits fixed boot
+ * milestones, and forwards each line to the console with identifiers masked: every run of 6 or more digits
  * (spaces, dashes, dots and a leading + between digits count as part of the
  * run, so phone numbers are caught), every MAC-like xx:xx:xx:xx:xx:xx, and
- * every run of 12 or more hex digits. Lines are cut at 400 bytes and each
- * label forwards at most 6000 lines.
+ * every run of 12 or more hex digits. Lines are cut at 400 bytes, each
+ * label forwards at most 6000 lines and at most 20 lines per 250 ms poll.
+ * Every line is read for the milestones; with MUNCH_ABM_LOG_ALL unset only
+ * lines that name the baseband path are forwarded (the console keeps only
+ * its first 256 KB and last 1 MB, so the rest of a debug stream would push
+ * the boot out of it).
+ *
+ * run146 wrapped each daemon in this program (exec in place, stderr piped,
+ * os_log in debug mode); every boot then ended at launchd's start.
  */
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
-#include <spawn.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
-
-extern char **environ;
 
 static const struct {
     const char *pattern;
@@ -53,15 +62,26 @@ static const struct {
     { "ABM Helper Exit", "ABM helper: exiting" },
 };
 
-static bool valid_label(const char *label)
+static const char *const labels[] = {
+    "com.apple.CommCenter", "com.apple.CommCenterRootHelper",
+    "com.apple.CommCenterMobileHelper", "com.apple.abm-helper",
+    "com.apple.WirelessRadioManager",
+};
+enum { LABELS = sizeof(labels) / sizeof(labels[0]) };
+
+static const char *const interesting[] = {
+    "[bb", "[abm", "[bsp", "[bbu", "[ari", "[qmi", "[tu", "[boot", "[rm]", "[pwr", "[power",
+    "Baseband", "baseband", "BBU", "ABM", "Sahara", "Mav", "AppleBaseband", "QMI", "qmi",
+    "assert", "Assert", "error", "Error", "fail", "Fail", "timeout", "Timeout", "crash", "Crash",
+};
+
+static bool forward_all;
+
+static bool wanted(const char *line)
 {
-    static const char *const labels[] = {
-        "com.apple.CommCenter", "com.apple.CommCenterRootHelper",
-        "com.apple.CommCenterMobileHelper", "com.apple.abm-helper",
-        "com.apple.WirelessRadioManager",
-    };
-    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
-        if (strcmp(label, labels[i]) == 0) return true;
+    if (forward_all) return true;
+    for (size_t i = 0; i < sizeof(interesting) / sizeof(interesting[0]); i++) {
+        if (strstr(line, interesting[i]) != NULL) return true;
     }
     return false;
 }
@@ -71,7 +91,7 @@ static void report(const char *label, const char *message)
     dprintf(STDOUT_FILENO, "Munch ABM os_log [%s]: %s\n", label, message);
 }
 
-enum { LINE_MAX_OUT = 400, LINES_MAX = 6000 };
+enum { LINE_MAX_OUT = 400, LINES_MAX = 6000, LINES_PER_POLL = 20, POLL_US = 250000 };
 
 static bool digit_sep(char c)
 {
@@ -151,87 +171,94 @@ static void report_event(const char *label, const char *line, bool *seen)
     }
 }
 
-static int relay(const char *label)
-{
+struct source {
+    off_t offset;
     char line[8192];
-    char buffer[1024];
-    size_t length = 0;
-    bool seen[sizeof(events) / sizeof(events[0])] = {false};
-    bool received = false;
-    unsigned lines = 0;
+    size_t length;
+    bool seen[sizeof(events) / sizeof(events[0])];
+    bool opened;
+    unsigned lines;
+    unsigned dropped;
+};
 
-    report(label, "console relay attached");
-    for (;;) {
-        ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) break;
-        if (!received) {
-            received = true;
-            report(label, "first diagnostic bytes received");
-        }
+static void take_line(const char *label, struct source *src, unsigned *budget)
+{
+    size_t length = src->length < sizeof(src->line) ? src->length : sizeof(src->line) - 1;
 
-        for (ssize_t i = 0; i < count; i++) {
-            if (buffer[i] != '\n') {
-                if (length < sizeof(line)) line[length++] = buffer[i];
-                continue;
-            }
-            if (length < sizeof(line)) {
-                line[length] = '\0';
-                report_event(label, line, seen);
-            }
-            forward(label, line, length, &lines);
-            length = 0;
+    src->line[length] = '\0';
+    report_event(label, src->line, src->seen);
+    if (wanted(src->line)) {
+        if (*budget > 0) {
+            (*budget)--;
+            forward(label, src->line, length, &src->lines);
+        } else {
+            src->dropped++;
         }
     }
-    if (length > 0 && length < sizeof(line)) {
-        line[length] = '\0';
-        report_event(label, line, seen);
-        forward(label, line, length, &lines);
-    }
-    report(label, "diagnostic stream closed");
-    return 0;
+    src->length = 0;
 }
 
-static int relay_pipe(const char *path, char *label)
+/*
+ * Each poll reads everything new (up to 1 MB) for the milestones, and forwards
+ * at most LINES_PER_POLL of the wanted lines; the rest is counted.
+ */
+static void poll_source(const char *dir, const char *label, struct source *src)
 {
-    int channel[2];
-    if (pipe(channel) != 0) return -1;
+    char path[PATH_MAX];
+    char buffer[16384];
+    unsigned budget = LINES_PER_POLL;
+    struct stat st;
 
-    posix_spawn_file_actions_t actions;
-    int error = posix_spawn_file_actions_init(&actions);
-    if (error == 0) {
-        error = posix_spawn_file_actions_adddup2(&actions, channel[0], STDIN_FILENO);
-        if (error == 0) error = posix_spawn_file_actions_addclose(&actions, channel[0]);
-        if (error == 0) error = posix_spawn_file_actions_addclose(&actions, channel[1]);
-        if (error == 0) {
-            char *args[] = { (char *)path, "--relay", label, NULL };
-            pid_t pid;
-            error = posix_spawn(&pid, path, &actions, NULL, args, environ);
+    if (snprintf(path, sizeof(path), "%s/%s.log", dir, label) >= (int)sizeof(path)) return;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    if (!src->opened) {
+        src->opened = true;
+        report(label, "log file found");
+    }
+    if (fstat(fd, &st) == 0 && st.st_size < src->offset) {
+        src->offset = 0;            /* the file was cut back: start again */
+        src->length = 0;
+    }
+    for (int round = 0; round < 64; round++) {
+        ssize_t count = pread(fd, buffer, sizeof(buffer), src->offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        src->offset += count;
+        for (ssize_t i = 0; i < count; i++) {
+            if (buffer[i] == '\n') {
+                take_line(label, src, &budget);
+            } else if (src->length < sizeof(src->line) - 1) {
+                src->line[src->length++] = buffer[i];
+            }
         }
-        posix_spawn_file_actions_destroy(&actions);
     }
-    close(channel[0]);
-    if (error != 0) {
-        close(channel[1]);
-        return -1;
+    close(fd);
+    if (src->dropped >= 200 || (src->dropped > 0 && budget > 0)) {
+        char note[96];
+        snprintf(note, sizeof(note), "%u wanted lines not forwarded (rate limit)", src->dropped);
+        report(label, note);
+        src->dropped = 0;
     }
-    return channel[1];
+}
+
+static __attribute__((noreturn)) void follow(const char *dir)
+{
+    static struct source sources[LABELS];
+
+    dprintf(STDOUT_FILENO, "Munch ABM os_log: following %s\n", dir);
+    for (;;) {
+        for (size_t i = 0; i < LABELS; i++) poll_source(dir, labels[i], &sources[i]);
+        usleep(POLL_US);
+    }
 }
 
 int main(int argc, char **argv)
 {
-    if (argc == 3 && strcmp(argv[1], "--relay") == 0 && valid_label(argv[2]))
-        return relay(argv[2]);
-    if (argc < 4 || !valid_label(argv[1]) || argv[2][0] != '/') return 64;
-
-    int fd = relay_pipe(argv[0], argv[1]);
-    if (fd < 0) {
-        report(argv[1], "console relay unavailable");
-        if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 74;
-    } else {
-        if (dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0) return 74;
-        close(fd);
+    if (argc == 3 && strcmp(argv[1], "--follow") == 0 && argv[2][0] == '/') {
+        const char *all = getenv("MUNCH_ABM_LOG_ALL");
+        forward_all = all != NULL && strcmp(all, "1") == 0;
+        follow(argv[2]);
     }
-    execv(argv[2], &argv[3]);
-    return 71;
+    return 64;
 }

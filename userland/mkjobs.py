@@ -39,8 +39,9 @@ all 490 of them being started at boot. Left out: jobs without Mach services (not
 ever start them), jobs whose program will not be there at run time, and those in DENY, which
 drive hardware that is not there or do things nobody wants here.
 
-With --munch-commcenter, stage the native baseband job set with the filtered
-console relay for labels enabled through OSLOG or OSLOG_DEBUG.
+With --munch-commcenter, stage the native baseband job set; labels enabled
+through OSLOG or OSLOG_DEBUG write os_log to /private/var/log/abm, which the
+com.hakios.abm-log job masks and forwards to the console.
 """
 import os
 import plistlib
@@ -280,17 +281,21 @@ def present(program):
 
 
 # Based on xiongnemo/hakios-alioth 39af317 (baseband helper os_log).
-# Keep the stock program, launchd label and bootstrap namespace. The relay
-# execs the program in the same PID and prints only recognized boot events.
+# The daemons keep their stock program, label, PID and user; only stderr
+# goes to a RAM file, which com.hakios.abm-log tails, masks and forwards.
+# (run146 exec'd each daemon from the relay with os_log in debug mode, and
+# every boot ended at launchd's start.)
 munch_phone_jobs = (
     'com.apple.CommCenter', 'com.apple.CommCenterRootHelper',
     'com.apple.CommCenterMobileHelper', 'com.apple.abm-helper',
     'com.apple.WirelessRadioManager',
 )
 munch_log_relay = '/redwood/bin/munch_abm_log'
+munch_log_dir = '/private/var/log/abm'          # made by init from var.skel (build.sh)
 
 
 def stage_munch_commcenter():
+    logged = 0
     for label in munch_phone_jobs:
         name = f'{label}.plist'
         with open(f'{src}/{name}', 'rb') as f:
@@ -307,25 +312,38 @@ def stage_munch_commcenter():
             # These were on-demand jobs in the base --rest job set.
             for key in demand_keys:
                 job.pop(key, None)
+            job['StandardErrorPath'] = '/dev/console'
 
         if 'all' in oslog or label in oslog or label in oslog_debug:
-            arguments = job.get('ProgramArguments') or [job['Program']]
-            program = job.get('Program') or arguments[0]
+            program = job.get('Program') or job['ProgramArguments'][0]
             if not present(program):
                 raise SystemExit(f'mkjobs.py: {label}: {program} missing from system image')
             environment = job.setdefault('EnvironmentVariables', {})
             environment['OS_ACTIVITY_DT_MODE'] = 'YES'
             if label in oslog_debug:
                 environment['OS_ACTIVITY_MODE'] = 'debug'
-            job['Program'] = munch_log_relay
-            job['ProgramArguments'] = [munch_log_relay, label, program, *arguments]
-            job['StandardOutPath'] = '/dev/console'
-            job['StandardErrorPath'] = '/dev/null'
+            job['StandardErrorPath'] = f'{munch_log_dir}/{label}.log'
+            logged += 1
 
         # The alternate directory may share hard links with the base set.
         target = f'{dest}/{name}'
         if os.path.lexists(target):
             os.unlink(target)
+        with open(target, 'wb') as f:
+            plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
+        os.chmod(target, 0o644)
+
+    if logged:
+        job = {
+            'Label': 'com.hakios.abm-log',
+            'ProgramArguments': [munch_log_relay, '--follow', munch_log_dir],
+            'RunAtLoad': True,
+            'KeepAlive': True,
+            'ThrottleInterval': 10,
+            'StandardOutPath': '/dev/console',
+            'StandardErrorPath': '/dev/console',
+        }
+        target = f'{dest}/com.hakios.abm-log.plist'
         with open(target, 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
         os.chmod(target, 0o644)

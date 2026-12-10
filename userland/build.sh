@@ -83,8 +83,8 @@
 #                                   the kernel. adsp=1 needs none of it: the system image has the firmware in /fw.
 #                      USB_IPHONE=1 build USB serial and iPhone pairing support for RAM boots.
 #                      MUNCH_BT_AUDIO=1  stage the stock Bluetooth HAL for munch_bt_audio=1 in RAM boots.
-#                      MUNCH_ABM_LOG=1   with MUNCH_COMMCENTER=1, relay CommCenter/ABM os_log to the console. Off by default:
-#                                   with it on, run146 never got past launchd.
+#                      MUNCH_ABM_LOG=1   with MUNCH_COMMCENTER=1, CommCenter/ABM os_log to the console, masked
+#                                   (com.hakios.abm-log tails /private/var/log/abm). Off by default.
 #                      MODEM=1      stage checked local MPSS firmware in system.apfs /fw on Redwood.
 #                                   This does not start the modem; the XNU MPSS driver is still required.
 #   system.apfs      the system image, the root filesystem (the resident RAM disk, /dev/md0), an
@@ -1282,11 +1282,17 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	[ "${MUNCH_VOICE:-0}" != 1 ] || rm -f "root/LaunchDaemons/$voice_job.plist"
 	# Based on xiongnemo/hakios-alioth 39af317. Scope the boot logs to the native
 	# job set. Munch stages Mav17 independently of the MODEM build option.
-	# MUNCH_ABM_LOG=1 only: with the relay on by default, every run146 boot (impl1 and impl2)
-	# ended at launchd's start, back in the loader. Off, the jobs are staged as run141 had them.
+	# MUNCH_ABM_LOG=1 only. The daemons keep their stock jobs; their os_log goes to
+	# /private/var/log/abm (RAM), and com.hakios.abm-log forwards it masked and rate
+	# limited, baseband lines only; CommCenter and abm-helper at debug level, into the
+	# file and never straight to the console. (run146 wrapped the daemons in the relay
+	# with debug on and the console as output; every boot ended at launchd's start.)
+	# Off, the jobs are staged as run141 had them.
 	if [ "${MUNCH_ABM_LOG:-0}" = 1 ]; then
 		cc_oslog="com.apple.CommCenter com.apple.abm-helper com.apple.CommCenterRootHelper com.apple.WirelessRadioManager"
-		OSLOG=${OSLOG-"$cc_oslog"} OSLOG_DEBUG=${OSLOG_DEBUG-${OSLOG-"$cc_oslog"}} \
+		printf 'd\t1777\t0\t0\t/private/var/log/abm\n' >> root/etc/var.skel
+		# CommCenter's and abm-helper's baseband boot is logged at info/debug only.
+		OSLOG=${OSLOG-"$cc_oslog"} OSLOG_DEBUG=${OSLOG_DEBUG-"com.apple.CommCenter com.apple.abm-helper"} \
 		    ./mkjobs.py --munch-commcenter "$DARWIN/rootfs" root/LaunchDaemons.munch-commcenter
 	else
 		install -m 0644 "$DARWIN/rootfs/$commcenter_job" root/LaunchDaemons.munch-commcenter/
