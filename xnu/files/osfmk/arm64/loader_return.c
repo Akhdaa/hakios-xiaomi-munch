@@ -126,14 +126,16 @@ static bool loader_log_lock_broken;
 #define LOADER_LOG_TEE (4 * 1024 * 1024) /* kern.hakios.conslog, alioth 950e868 */
 char loader_log_tee[LOADER_LOG_TEE];
 volatile uint64_t loader_log_tee_total;
-static bool loader_log_tee_enabled;
 
 void loader_log_usb_enable(void);
 
+/*
+ * The tee is always filled, as on alioth: logsave (kern.hakios.conslog) reads it on every boot, and a kit boot has no
+ * usb=2 (the console's files stayed empty when only usb=2 turned the tee on). Kept for hakios.usb.c's call.
+ */
 void
 loader_log_usb_enable(void)
 {
-	os_atomic_store(&loader_log_tee_enabled, true, release);
 }
 
 
@@ -212,10 +214,8 @@ loader_log_line(const char *line)
 static void
 loader_log_put_locked(char c)
 {
-	if (os_atomic_load(&loader_log_tee_enabled, acquire)) {
-		loader_log_tee[loader_log_tee_total % LOADER_LOG_TEE] = c;
-		os_atomic_store(&loader_log_tee_total, loader_log_tee_total + 1, release);
-	}
+	loader_log_tee[loader_log_tee_total % LOADER_LOG_TEE] = c;
+	os_atomic_store(&loader_log_tee_total, loader_log_tee_total + 1, release);
 
 	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
 		if (loader_log_len < LOADER_LOG_SIZE) {
