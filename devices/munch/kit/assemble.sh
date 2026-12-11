@@ -513,10 +513,17 @@ U=$ROOT/userland
 [ -f "$U/root.apfs" ] && [ -f "$U/system.apfs" ] || die "no root.apfs / system.apfs (log: $KIT/userland.log)"
 
 mac=$(head -1 "$ROOT/fw-wifi/mac" | tr -d '\r ')
-# The loader adds hw=munch. The framebuffer follows the panel rate when fb_hz is absent.
-args="loader_return_after=86400 epoch=$(date +%s) fb_backlight=1 gpu_recover=1 munch_bt=4 mic=4 munch_charge=1 wifi_mac=$mac $panel_arg$profile sb_delay=8"
-# run156's tested set: CPU governor, smoother Metal completion, proximity, NFC reader
-args="$args cpugov=1 gov_idle=100 metal_wait_qos=1 prox=1 nfc=2"
+# The loader adds hw=munch. The kernel's arguments with fixed values (CPU, touch, sound, GPU, panel, Bluetooth,
+# charging ... and alioth's daily set) are the munch kernel's own defaults (pexpert/gen/bootargs.c munch_defaults,
+# as alioth's k40_defaults): the line keeps what the loader and user space read, the panel rate and this phone's own.
+kernel_defaults=" cpufreq cpugov gov_idle touchscreen touch_sync haptic socinfo thermal pmic battery_stop munch_charge adsp sound mic munch_bt gpu gpu_recover gpu_push_ms fb_color fb_hole panel panel_level "
+line=
+for word in $profile; do
+	case "$kernel_defaults" in *" ${word%%=*} "*) ;; *) line="$line $word" ;; esac
+done
+args="loader_return_after=86400 epoch=$(date +%s) wifi_mac=$mac ${panel_arg}fb_backlight=1${line} sb_delay=8"
+# run156's tested user-space set: smoother Metal completion, proximity, NFC reader
+args="$args metal_wait_qos=1 prox=1 nfc=2"
 if [ "$CELLULAR" = 1 ]; then
 	args="$args munch_cell=1"
 fi

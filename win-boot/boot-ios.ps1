@@ -107,7 +107,7 @@ function Prepare-Payload([string]$Path) {
                 @($keys | Sort-Object -Unique).Count -ne $keys.Count) {
                 throw 'The payload has options outside the tested POCO F4 configuration.'
             }
-            foreach ($required in @('cpus=8','gpu=1','wifi=1','fb_backlight=1','battery_stop=15','cam=5','munch_torch=3')) {
+            foreach ($required in @('cpus=8','wifi=1','fb_backlight=1','cam=5','munch_torch=3')) {
                 if ($required -notin $arguments) { throw "$required is missing from the payload." }
             }
             $clock = [regex]::Match($settings, '(?:^|\s)epoch=(\d{10})(?=\s|$)')
