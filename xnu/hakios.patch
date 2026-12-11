@@ -3930,10 +3930,10 @@ index caec20c..990050c 100644
  		kcd_exit_on_error(kcdata_push_data(stackshot_kcdata_p, KCDATA_TYPE_TIMEBASE, sizeof(timebase), &timebase));
  	} else {
 diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
-index c94c0eb..3b83cf6 100644
+index c94c0eb..d55989f 100644
 --- a/pexpert/gen/bootargs.c
 +++ b/pexpert/gen/bootargs.c
-@@ -187,13 +187,87 @@ gotit:
+@@ -187,13 +187,112 @@ gotit:
  	return arg_found;
  }
  
@@ -3947,6 +3947,27 @@ index c94c0eb..3b83cf6 100644
 +    "munch_modem=7 munch_modem_sim=1 munch_commcenter=1 munch_modem_data=1 munch_modem_sms=1 munch_modem_voice=1 "
 +    "munch_modem_impl=2 baseband=1 airplane=1 munch_cell_page=0 munch_modem_voice_audio=1 munch_modem_cold=2 "
 +    "wds_apn_local=1 bb_state=1 munch_abm_nv_guard=1 munch_bb_dt=1";
++
++/*
++ * The POCO F4's daily defaults, as xiongnemo/hakios-alioth's pe_bootargs.c k40_defaults are the K40's (2026-12-02, the
++ * alioth owner: the settled values of the most complete boot are the kernel's defaults). An argument the line does
++ * not give at all takes its value from here, so "KEY=0" on the line still turns a thing off; the line keeps its room
++ * for what the loader and user space read. Kernel arguments only: kern.bootargs does not show these.
++ * idle_set=0 and amp_lead_ms=0 are what every POCO F4 run was tested with: the sm8250 idle preset (hakios.idle.h)
++ * turns on bt_idle, and the QCA6390 then never acknowledges the first in-band wake, so Bluetooth stays unavailable.
++ */
++static const char munch_defaults[] =
++    "gpugov=1 gpugov_idle=1 gpu_irq=1 gpu_sleep=1 panel_sleep=1 refresh_idle=1 bl_auto_pct=40 "
++    "exec_env=CA_FRAME_RATE_POLICY=2,CA_ACCEL_BACKING=0 munch_wifi_irq=2 wifi_idle=50 wifi_mon_ms=100 "
++    "wifi_rssi_event=1 mdm_irq=1 glink_irq=1 bt_irq=1 sound_pause=10 idle_set=0 amp_lead_ms=0";
++
++static boolean_t
++munch_board(void)
++{
++	char hw[16] = "";
++
++	return PE_parse_boot_argn_internal(PE_boot_args(), "hw", hw, sizeof(hw), TRUE) && strcmp(hw, "munch") == 0;
++}
 +
 +static boolean_t
 +munch_cell_requested(void)
@@ -4017,12 +4038,16 @@ index c94c0eb..3b83cf6 100644
 +	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE)) {
 +		return TRUE;
 +	}
-+	return munch_cell_requested() &&
-+	       PE_parse_boot_argn_internal(__DECONST(char *, munch_cell_profile), arg_string, arg_ptr, max_len, FALSE);
++	if (munch_cell_requested() &&
++	    PE_parse_boot_argn_internal(__DECONST(char *, munch_cell_profile), arg_string, arg_ptr, max_len, FALSE)) {
++		return TRUE;
++	}
++	return munch_board() &&
++	       PE_parse_boot_argn_internal(__DECONST(char *, munch_defaults), arg_string, arg_ptr, max_len, FALSE);
  }
  
  boolean_t
-@@ -202,7 +276,11 @@ PE_parse_boot_arg_str(
+@@ -202,7 +301,15 @@ PE_parse_boot_arg_str(
  	char            *arg_ptr,
  	int                     strlen)
  {
@@ -4030,12 +4055,16 @@ index c94c0eb..3b83cf6 100644
 +	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE)) {
 +		return TRUE;
 +	}
-+	return munch_cell_requested() &&
-+	       PE_parse_boot_argn_internal(__DECONST(char *, munch_cell_profile), arg_string, arg_ptr, strlen, TRUE);
++	if (munch_cell_requested() &&
++	    PE_parse_boot_argn_internal(__DECONST(char *, munch_cell_profile), arg_string, arg_ptr, strlen, TRUE)) {
++		return TRUE;
++	}
++	return munch_board() &&
++	       PE_parse_boot_argn_internal(__DECONST(char *, munch_defaults), arg_string, arg_ptr, strlen, TRUE);
  }
  
  #if defined(CONFIG_XNUPOST)
-@@ -315,6 +393,28 @@ isargsep(char c)
+@@ -315,6 +422,28 @@ isargsep(char c)
  	}
  }
  
