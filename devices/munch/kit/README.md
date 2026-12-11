@@ -63,8 +63,9 @@ Set `WIFI_RSSI_EVENT=0` during assembly to use the kernel's original RSSI delive
 - The boot line holds only what the loader and iOS read, the panel rate and this phone's Wi-Fi address: the kernel's
   fixed settings (CPU governor, touch, sound, GPU, panel, Bluetooth, charging and alioth's daily set) are the munch
   kernel's own defaults, as alioth's are. A `KEY=0` in `settings.txt` still turns one off.
-- `CELLULAR=1` boots with `munch_cell=1`: one SIM (as on alioth; add `munch_dsds=1` to settings.txt for both), signal, SMS, calls and airplane mode through the X55 and iOS's own
-  CommCenter, as tested in RAM (mobile data is not working yet). The X55 restarts before it registers without its own
+- `CELLULAR=1` boots with `munch_cell=1`: one SIM (as on alioth; `munch_dsds=1` in settings.txt asks for both, not tested with
+  the kernel's data path), signal and mobile data through the X55. The kernel runs the data session itself
+  (`munch_commcenter=0`); calls and SMS do not work yet, and the Control Center cellular switch stays grey. The X55 restarts before it registers without its own
   EFS, so assembly reads the phone's `mdm1m9kefs1`-`3` partitions with root, read only, into `source/fw-efs`; the
   RAM boot hands that copy to the modem and drops the modem's writes to it. The copy holds your IMEI: it never
   leaves your computer, and the package that holds it is private. The baseband firmware CommCenter expects (Mav17)
@@ -114,5 +115,6 @@ calibration. On a Windows drive under WSL, restrict access to your account with 
   kernel stops early on another version, say which one in an issue.
 - A boot that resets back to Android in its first seconds has not been seen since kit 1.2 (the likely cause, in the camera's SMMU code, is
   fixed). If it happens, say so in an issue with what you were doing.
-- The modem is not started by the kit: no calls, SMS or mobile data.
+- Cellular (`CELLULAR=1`) carries mobile data only: no calls or SMS yet. The modem needs a cold start (power the phone
+  fully off first) and its first start still fails now and then.
 - iOS runs from RAM: settings and data are gone after a reboot.

@@ -58,7 +58,7 @@ Experimental and not tested, outside the kit: booting the system from storage in
 | Battery | works | level and charging (`munch_charge=1`); slow from a computer's port |
 | Auto-Lock | works | follows the Settings timeout; no dimming before the lock |
 | Thermal | partial | the prime core and the GPU slow down when hot; the stop at 105 °C is not yet seen |
-| Cellular | partial | X55, dual SIM: both SIMs register, each with its own operator name and signal bars in the status bar; mobile data works over the SIM. Settings > Cellular shows one SIM so far; calls and *#06# are being worked on. The modem needs a cold start (power the phone fully off first) and its first start still fails now and then. The kit does not start it |
+| Cellular | partial | X55, one SIM: registers on LTE with signal bars, and mobile data works (the kernel runs the data session itself, `munch_commcenter=0`). Calls and SMS do not work yet; the Control Center cellular switch stays grey. Dual SIM (`munch_dsds=1`) is off by default and not tested with this data path. The modem needs a cold start (power the phone fully off first) and its first start still fails now and then |
 | IPA Installer | works | installs an app from a file picked with Choose File |
 | Sileo | works | with the `JB=1` image (Procursus bootstrap) |
 | Deep sleep | no | idle cores wait; no system suspend |
