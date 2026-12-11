@@ -439,6 +439,17 @@ if [ "$bt_audio" = 1 ] && [ ! -s "$rootfs_dmg" ]; then
 	echo "Bluetooth audio: continuing without it (sysimage/rootfs.dmg was not kept)"
 	bt_audio=0
 fi
+# The Metal translation seed: iOS's own shaders (SceneKit, Core Image ...) translated here, from this IPSW, by the
+# kit's translator, so apps do not wait for (or draw before) their translation on the phone. Without it the phone
+# translates them as they come. The translator wants glibc 2.38 (Ubuntu 24.04).
+seed_flags=()
+seed_tool=$KIT/prebuilt/tools/air_metal_seed
+if [ -x "$seed_tool" ] && { "$seed_tool" 2>&1 || true; } | grep -q "^Usage:"; then
+	seed_flags=(METAL_SEED=1 AIR_METAL_SEED_TOOL="$seed_tool")
+	echo "Metal: iOS's shaders are translated into the image"
+elif [ -f "$seed_tool" ]; then
+	echo "Metal: the shader translator does not run here (glibc 2.38 or newer needed); the phone translates them"
+fi
 # Cellular: the iPhone's own baseband firmware (Mav17, from the IPSW) for the stock CommCenter, the phone's EFS
 # (fw-efs, pulled above) for the X55, and the telephony programs of the prebuilt set.
 cell_flags=()
@@ -495,7 +506,7 @@ fi
 	# The system image cache does not track apps/ or SLPI firmware as inputs.
 	cd "$ROOT/userland" && env HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 INCLUDE_WIFI_NETWORK="$wifi_file" \
 		MUNCH_BT_AUDIO="$bt_audio" MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 WIFI_AUTOJOIN="$wifi_file" WEATHER=1 \
-		${cell_flags[@]+"${cell_flags[@]}"} bash build.sh
+		${seed_flags[@]+"${seed_flags[@]}"} ${cell_flags[@]+"${cell_flags[@]}"} bash build.sh
 ) > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }
 U=$ROOT/userland

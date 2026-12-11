@@ -19,8 +19,13 @@ for lib in "$frameworks"/{SpriteKit,CoreImage,MetalPerformanceShaders}.framework
 	[ ! -f "$lib" ] || libs+=("$lib")
 done
 
-bash "$ROOT/tools/mk-mesa-metal.sh" --seed-tool
-tool=$ROOT/xnu-deps/build/mesa-metal/build-seed/src/freedreno/ir3/air_metal_seed
+# AIR_METAL_SEED_TOOL: a translator already built (a kit's prebuilt/tools/air_metal_seed), else built here
+if [ -n "${AIR_METAL_SEED_TOOL:-}" ]; then
+	tool=$AIR_METAL_SEED_TOOL
+else
+	bash "$ROOT/tools/mk-mesa-metal.sh" --seed-tool
+	tool=$ROOT/xnu-deps/build/mesa-metal/build-seed/src/freedreno/ir3/air_metal_seed
+fi
 mkdir -p "$(dirname "$2")"
 work=$(mktemp -d "${2}.tmp.XXXXXX")
 trap 'rm -rf "$work"' EXIT

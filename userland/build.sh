@@ -108,7 +108,8 @@
 #                    feature blocks compile ($DYN, the RAM build's telephony, logsave, Wi-Fi join ...)
 #                    comes from ../prebuilt/userland-files, the signed copies a build from source keeps
 #                    in obj/kit-files (tools/make-kit.sh ships them)
-#   METAL_SEED=1   include a host-generated AIR translation seed in a Munch METAL=1 RAM build.
+#   METAL_SEED=1   include a host-generated AIR translation seed in a Munch METAL=1 RAM build (made from
+#                    this extraction; with PREBUILT=1 by AIR_METAL_SEED_TOOL, the kit's prebuilt translator).
 #   CHECK=1          check every image (every container) as it is made: apfsck has to find it clean and
 #                    the kernel's apfs_lib has to read every volume back as the directory it was made of
 #                    (../tools/apfs/check-image.sh; the system image takes a few minutes more)
@@ -1296,8 +1297,7 @@ fi
 # 64 MB the loader takes for both (with them it grew from 6.6 to 26 MB).
 rm -rf big
 if [ "${METAL_SEED:-0}" = 1 ] && [ "${METAL:-0}" = 1 ] && [ -z "$FLASHBOOT" ] &&
-    [ -f root/lib/libhakios.air.dylib ] && [ -z "$PREBUILT" ] &&
-    grep -qx 'CONFIG_DEVICE="munch"' ../.config; then
+    [ -f root/lib/libhakios.air.dylib ] && { [ -z "$PREBUILT" ] || [ -n "${AIR_METAL_SEED_TOOL:-}" ]; } && is_munch; then
 	bash ../tools/mk-metal-seed.sh "$DARWIN/rootfs" big/share/hakios-metal-seed
 	ln -s /usr/local/redwood/share/hakios-metal-seed root/share/hakios-metal-seed
 fi
