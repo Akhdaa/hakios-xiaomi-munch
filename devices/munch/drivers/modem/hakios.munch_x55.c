@@ -6944,6 +6944,7 @@ static struct x55_sim_dsd {
 } x55_sim_dsd[X55_SIM_LINES];
 
 static uint32_t x55_secondary_gw, x55_dsd_probe;
+static bool x55_one_sim = true;        /* munch_dsds off: iOS is shown SIM 1 only, as alioth without dualsim=1 */
 
 static struct x55_sim_nas {
 	struct x55_sim_endpoint endpoint;
@@ -7031,13 +7032,23 @@ x55_sim_publish(bool active)
 				status.present_mask |= 1u << i;
 		}
 	}
+	/*
+	 * One SIM (no munch_dsds): the X55 may still register the second card from its own settings, but iOS is shown the
+	 * first card alone -- one signal, one operator -- as alioth shows without dualsim=1. A phone whose only card is
+	 * in the second slot keeps it.
+	 */
+	unsigned hidden_slot = x55_one_sim && (status.present_mask & 1u) ? 1 : X55_SIM_LINES;
+	if (hidden_slot < X55_SIM_LINES) {
+		status.present_mask &= ~(1u << hidden_slot);
+		status.card[hidden_slot] = X55_SIM_ABSENT;
+	}
 	for (unsigned i = 0; active && i < X55_SIM_LINES; i++) {
 		struct x55_sim_nas *nas = &x55_sim_nas[i];
 		struct x55_sim_line *line = &status.line[i];
 		const struct sdx55_gw_app *app = &x55_uim.cards.gw[i];
 		bool mapped = x55_uim.sampled && app->slot < X55_SIM_LINES &&
 		    app->slot != x55_uim.cards.gw[1 - i].slot &&
-		    app->card_state == 1 && (app->app_type == 1 || app->app_type == 2);
+		    app->card_state == 1 && (app->app_type == 1 || app->app_type == 2) && app->slot != hidden_slot;
 		bool nr = nas->nr_full && (nas->nr_domain == 2 || nas->nr_domain == 3);
 		bool lte = nas->lte_full && nas->lte_domain >= 1 && nas->lte_domain <= 3;
 
@@ -7635,6 +7646,7 @@ x55_sim_open(void)
 	if (PE_parse_boot_argn("munch_dsds", &dsds, sizeof(dsds)) && (dsds == 1 || dsds == 2)) {
 		x55_secondary_gw = 1;
 	}
+	x55_one_sim = dsds != 1 && dsds != 2;
 	/* munch_modem_secondary_gw=0  The second SIM's GW session alone (munch_dsds=1 sets it); 0 with munch_dsds=1 leaves it off. */
 	PE_parse_boot_argn("munch_modem_secondary_gw", &x55_secondary_gw, sizeof(x55_secondary_gw));
 	/* munch_modem_dsd_probe=0  Skip DSD client bind and status probes for the two GW subscriptions. */
