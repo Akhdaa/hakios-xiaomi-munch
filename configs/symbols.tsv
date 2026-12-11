@@ -506,7 +506,7 @@ MUNCH_MODEM_SAHARA_ECHO_MODE	arg	munch_modem_sahara_echo_mode	User space	k	hakio
 MUNCH_MODEM_SAHARA_SECS	arg	munch_modem_sahara_secs	User space	k	hakios.munch_modem.c	
 MUNCH_MODEM_SECONDARY_GW	arg	munch_modem_secondary_gw	User space	k	hakios.munch_x55.c	The second SIM's GW session alone (munch_dsds=1 sets it); 0 with munch_dsds=1 leaves it off
 MUNCH_MODEM_SECS	arg	munch_modem_secs	User space	k	hakios.munch_x55.c	
-MUNCH_MODEM_SIM	arg	munch_modem_sim	User space	ku	hakios.munch_x55.c,hk_telephony.m,init.c,inject_sb.c,inject_sms.m,munch_cell_settings.m,munch_voice_phone.m,net_test.m	Run SIM and signal on the X55 for the RAM boot session
+MUNCH_MODEM_SIM	arg	munch_modem_sim	User space	ku	hakios.munch_x55.c,hk_telephony.m,init.c,inject_sb.c,inject_sms.m,munch_cell_settings.m,munch_voice_phone.m,net_test.m	Run SIM and signal on the X55 for the RAM boot session (2: the bridge only, stock CommCenter alone)
 MUNCH_MODEM_SMS	arg	munch_modem_sms	User space	ku	hakios.munch_x55.c,hk_telephony.m,inject_sms.m,munch_commcenter_sms.m,munch_voice.m,munch_voice_phone.m	Enable WMS for the Messages bridge on the RAM SIM/data profile
 MUNCH_MODEM_SOCRESET	arg	munch_modem_socreset	User space	k	hakios.munch_modem.c	a fresh boot ROM first. Android warm-resets the X55 through its PMIC's power-on block before the boot loader goes over BHI; that block's channel at
 MUNCH_MODEM_TBU	arg	munch_modem_tbu	User space	k	hakios.munch_modem.c	

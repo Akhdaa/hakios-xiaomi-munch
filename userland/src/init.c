@@ -147,8 +147,8 @@ select_ram_commcenter_jobs(int passcode)
 	if (value == NULL || strcmp(value, "1") != 0) return;
 	value = boot_arg("munch_modem");
 	if (value == NULL || strcmp(value, "7") != 0) return;
-	value = boot_arg("munch_modem_sim");
-	if (value == NULL || strcmp(value, "1") != 0) return;
+	value = boot_arg("munch_modem_sim");   /* 1: with munch's own X55 clients; 2: the bridge only (alioth) */
+	if (value == NULL || (strcmp(value, "1") != 0 && strcmp(value, "2") != 0)) return;
 	value = boot_arg("baseband");
 	if (value == NULL || strcmp(value, "1") != 0) return;
 	value = boot_arg("var_store");

@@ -84,6 +84,10 @@ static bool x55_mission_cycle_enabled;
 static bool x55_mission_l0;
 static uint32_t x55_sahara_echo_mode;
 static bool x55_sim_profile;
+/* munch_modem_sim=2: the bridge only, as alioth runs its SDX55M -- the X55 starts as with munch_modem_sim=1 (manifest,
+ * read-only EFS, mission), but stock CommCenter owns DMS, UIM, NAS, data, SMS and voice through the impl2 QMUX bridge;
+ * the kernel opens none of its own X55 clients. */
+static bool x55_bb_only;
 #ifndef HAKIOS_MODEM
 static bool x55_cellular_running, x55_stop_requested;
 #endif
@@ -2176,11 +2180,12 @@ hakios_munch_x55_sim_init(void)
 	uint32_t enabled = 0;
 	char flash_root[32];
 
-	/* munch_modem_sim=1  Run SIM and signal on the X55 for the RAM boot session. */
+	/* munch_modem_sim=1  Run SIM and signal on the X55 for the RAM boot session (2: the bridge only, stock CommCenter alone). */
 	PE_parse_boot_argn("munch_modem_sim", &enabled, sizeof(enabled));
-	x55_sim_profile = enabled == 1;
+	x55_sim_profile = enabled == 1 || enabled == 2;
+	x55_bb_only = enabled == 2;
 	if (x55_sim_profile && PE_parse_boot_arg_str("root_apfs", flash_root, sizeof(flash_root))) {
-		x55_sim_profile = false;
+		x55_sim_profile = x55_bb_only = false;
 		x55_say("munch-x55: SIM profile requires a RAM system image\n");
 	}
 	return x55_sim_profile;
@@ -9992,6 +9997,10 @@ munch_alt_clients_online(bool published)
 	__atomic_store_n(&x55_commcenter_online, published && alt_clients.native, __ATOMIC_RELEASE);
 	if (!x55_sim_profile || alt_clients.online) return;
 	alt_clients.online = x55_up = true;
+	if (x55_bb_only) {
+		x55_say("munch-x55: bridge only (munch_modem_sim=2): stock CommCenter owns DMS, SIM, data, SMS and voice\n");
+		return;
+	}
 	/* Reserve a client range disjoint from the native QMUX bridge, host services and DSDS probes. */
 	qrtr_next_port = 0x4300;
 	dms_native = alt_clients.native;
