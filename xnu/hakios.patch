@@ -3930,7 +3930,7 @@ index caec20c..990050c 100644
  		kcd_exit_on_error(kcdata_push_data(stackshot_kcdata_p, KCDATA_TYPE_TIMEBASE, sizeof(timebase), &timebase));
  	} else {
 diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
-index c94c0eb..d5d95d9 100644
+index c94c0eb..ea731cb 100644
 --- a/pexpert/gen/bootargs.c
 +++ b/pexpert/gen/bootargs.c
 @@ -187,13 +187,117 @@ gotit:
@@ -3945,7 +3945,7 @@ index c94c0eb..d5d95d9 100644
 + */
 +static const char munch_cell_profile[] =
 +    "munch_modem=7 munch_modem_sim=1 munch_commcenter=1 munch_modem_data=1 munch_modem_sms=1 munch_modem_voice=1 "
-+    "munch_modem_impl=2 baseband=1 airplane=1 munch_cell_page=0 munch_modem_voice_audio=1 munch_modem_cold=2 "
++    "munch_modem_impl=2 baseband=1 airplane=1 munch_modem_voice_audio=1 munch_modem_cold=2 "
 +    "wds_apn_local=1 bb_state=1 munch_abm_nv_guard=1 munch_bb_dt=1";
 +
 +/*

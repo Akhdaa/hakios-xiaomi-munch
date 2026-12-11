@@ -451,7 +451,7 @@ MUNCH_BT_AUDIO	arg	munch_bt_audio	User space	u	init.c	Exposes the staged Bluetoo
 MUNCH_BT_RFR	arg	munch_bt_rfr	User space	k	hakios.munch_bt.c	Enables UART RX flow control for the iOS bridge
 MUNCH_CAM	arg	munch_cam	User space	k	hakios.munch_camera.c	read IDs from the three Camera.app sensors
 MUNCH_CC_TRACE	arg	munch_cc_trace	User space	u	munch_commcenter_trace.m	1 logs which CommCenter XPC requests each client sends and the shape of each answer (class or nil, error code; never a value), for the first few calls of each. Default 0.
-MUNCH_CELL	arg	munch_cell	Loader	l	loader.c	1 turns on the tested cellular profile in one switch (as alioth's dualsim=1): SIM (one SIM, as on alioth; munch_dsds=1 adds the second), the stock Cellular page, signal, SMS, calls and airplane mode through the X55 and the stock CommCenter (impl2), modem NV writes guarded; an argument also given on the line keeps its own value. Default 0.
+MUNCH_CELL	arg	munch_cell	Loader	l	loader.c	1 turns on the tested cellular profile in one switch (as alioth's dualsim=1): SIM (one SIM, as on alioth; munch_dsds=1 adds the second), signal, SMS, calls and airplane mode through the X55 and the stock CommCenter (impl2), modem NV writes guarded; an argument also given on the line keeps its own value. Default 0.
 MUNCH_CELL_PAGE	arg	munch_cell_page	User space	u	munch_cell_settings.m	Use the X55 Cellular Data page (default with native CommCenter)
 MUNCH_CHARGE	arg	munch_charge	User space	k	hakios.munch_battery.c	
 MUNCH_CHARGE_LIMIT	arg	munch_charge_limit	User space	k	hakios.munch_battery.c	
