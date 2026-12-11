@@ -517,16 +517,24 @@ struct block_layout {
  * service items 6 and 7 both named after the selected SIM. One ready SIM keeps the selected line.
  */
 static const struct x55_sim_line *
-munch_sb_line(const struct x55_sim_status *status, long item, long pair[2])
+munch_sb_line(const struct x55_sim_status *status, long item, long pair[2], bool *hide)
 {
 	struct munch_cc_slots slots = munch_cc_slots(status, true);
 
-	if (!slots.physical[0] || !slots.physical[1]) return munch_sim_selected(status);
+	*hide = false;
 	if (pair[0] < 0 || item < pair[0]) {
 		if (pair[0] >= 0 && pair[0] != item) pair[1] = pair[0];
 		pair[0] = item;
 	} else if (item != pair[0] && (pair[1] < 0 || item < pair[1])) {
 		pair[1] = item;
+	}
+	/*
+	 * One SIM shown (the kernel hides the second card without munch_dsds): CommCenter may still ask for a second
+	 * line's item; it is switched off instead of showing the same SIM twice.
+	 */
+	if (!slots.physical[0] || !slots.physical[1]) {
+		*hide = item == pair[1];
+		return *hide ? NULL : munch_sim_selected(status);
 	}
 	unsigned logical = item == pair[1] ? 2 : 1;
 	int index = munch_cc_nas_index(status, slots.physical[logical - 1]);
@@ -557,8 +565,14 @@ update_signal_item(id self, SEL sel, int item, void *data, id sim, void *getter,
 	}
 	if (munch_sim_ui) {
 		struct x55_sim_status status;
+		bool hide = false;
 		const struct x55_sim_line *line = read_munch_sim_status(&status) ?
-		    munch_sb_line(&status, item, munch_sb_signal_items) : NULL;
+		    munch_sb_line(&status, item, munch_sb_signal_items, &hide) : NULL;
+
+		if (hide) {
+			((void (*)(id, SEL, int, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
+			return;
+		}
 
 		if (line != NULL && setter != NULL && data != NULL) {
 			BLOCK_CALL(setter, void (*)(void *, int), (int)line->bars);
@@ -650,8 +664,14 @@ update_service_item(id self, SEL sel, int item, void *data, id sim, id other, vo
 	}
 	if (munch_sim_ui) {
 		struct x55_sim_status status;
+		bool hide = false;
 		const struct x55_sim_line *line = read_munch_sim_status(&status) ?
-		    munch_sb_line(&status, item, munch_sb_service_items) : NULL;
+		    munch_sb_line(&status, item, munch_sb_service_items, &hide) : NULL;
+
+		if (hide) {
+			((void (*)(id, SEL, int, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
+			return;
+		}
 
 		registered = line != NULL;
 		if (line != NULL) strlcpy(name, line->operator_name, sizeof(name));
