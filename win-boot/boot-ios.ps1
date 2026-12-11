@@ -99,7 +99,8 @@ function Prepare-Payload([string]$Path) {
                 'wifi','haptic','socinfo','thermal','battery_stop','pmic','battery','fb_hole',
                 'gpu_push_ms','munch_torch','panel','panel_level','wifi_mac','fb_backlight','fb_hz',
                 'gpu_recover','loader_return_after','cam','epoch','mic','slpi','hw','munch_charge','munch_bt','jb','touch_exit',
-                'panel_hz','fb_back','metal','fb_direct','touch_sync','fb_color','metal_apps','appgl_lazy','pb_store','munch_bt_audio')
+                'panel_hz','fb_back','metal','fb_direct','touch_sync','fb_color','metal_apps','appgl_lazy','pb_store','munch_bt_audio',
+                'cpugov','gov_idle','metal_wait_qos','prox','nfc','munch_cell')
             $keys = @($arguments | ForEach-Object { ($_ -split '=', 2)[0] })
             if ($Bluetooth) { $allowedKeys += 'munch_bt' }
             if (@($keys | Where-Object { $_ -notin $allowedKeys }).Count -or

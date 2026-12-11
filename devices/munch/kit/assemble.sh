@@ -5,7 +5,8 @@
 # 3. Make the boot image with the IPSW's device tree, the loader, and the kit's prebuilt Mu-Silicium UEFI.
 #    Nothing is compiled from EDK2.
 # 4. Make the system image, root disk and payload.
-# Keep ios-munch/ private: it holds Apple's files, the vendor's firmware and your Wi-Fi password.
+# Keep ios-munch/ private: it holds Apple's files, the vendor's firmware, your Wi-Fi password and, with cellular,
+# your modem's EFS (your IMEI).
 #
 # usage: assemble.sh [OUT_DIR]           (default: ios-munch beside the kit)
 #   ADB=...            the adb to use (on WSL the kit fetches Google's Windows platform tools and uses their adb.exe)
@@ -22,6 +23,8 @@
 #   SYSTEM_CHECK=1/0   include the System Check IPA (default 1; asked when run in a terminal)
 #   SENSORS=1/0        include SLPI firmware and calibration for working sensors (default 1; asked in a terminal)
 #   PERSIST_IMG=FILE   with SENSORS=1, take calibration from an offline dump of your persist partition
+#   CELLULAR=1/0       SIM, signal, SMS and calls (munch_cell=1). Reads your phone's modem EFS partitions (read only)
+#                      into fw-efs: it holds your IMEI, so the package stays private (default 1; asked in a terminal)
 #   SYSIMAGE_FROM=DIR  use an IPSW extraction already made (another tree's sysimage/)
 #   BT_AUDIO=0        leave out the stock Bluetooth audio plug-in
 #   PANEL_HZ=60|90    the panel at 60 or 90 Hz instead of 120 Hz
@@ -129,7 +132,7 @@ if [ -n "${FW_FROM:-}" ] && [ -d "$FW_FROM/fw-wifi" ]; then wifi_dir=$FW_FROM/fw
 question_number=0
 question_total=0
 if [ -t 0 ]; then
-	for option in BACKUP SENSORS SYSTEM_CHECK JB; do
+	for option in BACKUP SENSORS CELLULAR SYSTEM_CHECK JB; do
 		if [ -z "${!option:-}" ]; then
 			question_total=$((question_total + 1))
 		fi
@@ -161,6 +164,14 @@ if [ -z "${SENSORS:-}" ] && [ -t 0 ]; then
 		"  Light, motion, rotation and compass. Reads the calibration from the" \
 		"  persist partition (read only); it stays on this computer."
 	ask_yes_no SENSORS 1 "  Include the sensors? [Y/n]"
+fi
+if [ -z "${CELLULAR:-}" ] && [ -t 0 ]; then
+	question "Cellular"
+	printf '%s\n' \
+		"  SIM, signal, SMS and calls through the X55 modem. Reads the modem's own EFS" \
+		"  partitions from Android (root, read only; nothing is written to the phone)." \
+		"  The copy holds your IMEI: it stays on this computer, so keep the package private."
+	ask_yes_no CELLULAR 1 "  Include cellular? [Y/n]"
 fi
 if [ -z "${SYSTEM_CHECK:-}" ] && [ -t 0 ]; then
 	question "System Check"
@@ -232,11 +243,13 @@ fi
 
 SYSTEM_CHECK=${SYSTEM_CHECK:-1}
 SENSORS=${SENSORS:-1}
+CELLULAR=${CELLULAR:-1}
 BACKUP=${BACKUP:-0}
 case "$SYSTEM_CHECK" in 0|1) ;; *) die "SYSTEM_CHECK must be 0 or 1" ;; esac
 case "$SENSORS" in 0|1) ;; *) die "SENSORS must be 0 or 1" ;; esac
+case "$CELLULAR" in 0|1) ;; *) die "CELLULAR must be 0 or 1" ;; esac
 case "$BACKUP" in 0|1) ;; *) die "BACKUP must be 0 or 1" ;; esac
-export SENSORS
+export SENSORS CELLULAR
 
 wifi_status=settings
 if [ "$WIFI_SETUP" = preconfigured ] && [ -n "${SSID:-}" ]; then
@@ -248,6 +261,7 @@ printf '\n'
 heading "Your choices"
 choice_row "Partition backup" "$BACKUP"
 choice_row "Sensors" "$SENSORS"
+choice_row "Cellular" "$CELLULAR"
 choice_row "System Check" "$SYSTEM_CHECK"
 choice_row "Sileo" "${JB:-0}"
 printf '  %-16s   %s\n' "Wi-Fi" "$wifi_status"
@@ -364,6 +378,22 @@ if [ -n "${SYSIMAGE_FROM:-}" ]; then
 	cp -p "$SYSIMAGE_FROM"/{system.manifest,system.files,var.skel,rootfs.slt,DeviceTree.d22ap.im4p,cryptex-app.dmg} "$ROOT/sysimage/" 2> /dev/null || true
 	cp -p "$SYSIMAGE_FROM"/.done-* "$ROOT/sysimage/" 2> /dev/null || true
 	touch "$ROOT"/sysimage/.done-* "$ROOT/sysimage/system.manifest" 2> /dev/null || true
+	# This kit chooses fewer of Apple's files than the older one (Xcode Previews left out, say): choose again
+	# from the same listing and drop what is no longer chosen. Anything newly chosen means a fresh extraction.
+	if [ -f "$ROOT/sysimage/rootfs.slt" ] && ! cmp -s "$SYSIMAGE_FROM/select-system.py" "$ROOT/sysimage/select-system.py"; then
+		(cd "$ROOT/sysimage" && python3 select-system.py rootfs.slt system.files.new system.manifest.new > /dev/null) ||
+			die "the system's file choice failed"
+		if [ -z "$(comm -13 <(sort "$ROOT/sysimage/system.files") <(sort "$ROOT/sysimage/system.files.new"))" ]; then
+			comm -23 <(sort "$ROOT/sysimage/system.files") <(sort "$ROOT/sysimage/system.files.new") |
+				while IFS= read -r f; do rm -f -- "$ROOT/sysimage/rootfs/$f"; done
+			mv "$ROOT/sysimage/system.files.new" "$ROOT/sysimage/system.files"
+			mv "$ROOT/sysimage/system.manifest.new" "$ROOT/sysimage/system.manifest"
+			touch "$ROOT/sysimage/.done-rootfs"
+			echo "Reusing the IPSW extraction with this kit's file choice"
+		else
+			rm -f "$ROOT/sysimage/system.files.new" "$ROOT/sysimage/system.manifest.new" "$ROOT/sysimage/.done-rootfs"
+		fi
+	fi
 fi
 if [ ! -f "$ROOT/sysimage/.done-rootfs" ] || [ ! -f "$ROOT/sysimage/DeviceTree.d22ap.im4p" ]; then
 	if [ -z "${IPSW:-}" ]; then
@@ -397,16 +427,56 @@ if [ "${JB:-0}" = 1 ]; then
 else
 	rm -rf "$ROOT/jb"
 fi
-rm -rf "$ROOT/prebuilt/userland" && mkdir -p "$ROOT/prebuilt" && cp -r "$KIT/prebuilt/userland" "$ROOT/prebuilt/userland"
+rm -rf "$ROOT/prebuilt/userland" "$ROOT/prebuilt/userland-files" && mkdir -p "$ROOT/prebuilt" &&
+	cp -r "$KIT/prebuilt/userland" "$KIT/prebuilt/userland-files" "$ROOT/prebuilt/"
 # Remove the baked copy left by an older assembly. SYSTEM=1 below rebuilds the image.
 rm -rf "$ROOT/apps/SystemCheck.app"
 rootfs_dmg=$ROOT/sysimage/rootfs.dmg
+if [ ! -s "$rootfs_dmg" ] && [ -n "${SYSIMAGE_FROM:-}" ] && [ -s "$SYSIMAGE_FROM/rootfs.dmg" ]; then
+	rootfs_dmg=$(realpath -- "$SYSIMAGE_FROM/rootfs.dmg")
+fi
 if [ "$bt_audio" = 1 ] && [ ! -s "$rootfs_dmg" ]; then
-	if [ -n "${SYSIMAGE_FROM:-}" ] && [ -s "$SYSIMAGE_FROM/rootfs.dmg" ]; then
-		rootfs_dmg=$(realpath -- "$SYSIMAGE_FROM/rootfs.dmg")
+	echo "Bluetooth audio: continuing without it (sysimage/rootfs.dmg was not kept)"
+	bt_audio=0
+fi
+# Cellular: the iPhone's own baseband firmware (Mav17, from the IPSW) for the stock CommCenter, the phone's EFS
+# (fw-efs, pulled above) for the X55, and the telephony programs of the prebuilt set.
+cell_flags=()
+if [ "$CELLULAR" = 1 ]; then
+	mav17=$ROOT/fw-baseband/Mav17
+	if [ ! -s "$mav17/Info.plist" ]; then
+		if [ -n "${FW_FROM:-}" ] && [ -s "$FW_FROM/fw-baseband/Mav17/Info.plist" ]; then
+			mkdir -p "$mav17" && cp -R "$FW_FROM/fw-baseband/Mav17/." "$mav17/"
+		else
+			ipsw_file=${IPSW:-$KIT/$IPSW_NAME}
+			[ -s "$ipsw_file" ] || die "cellular needs the IPSW for its baseband firmware: give IPSW=... or CELLULAR=0"
+			python3 - "$ipsw_file" "$mav17" <<'EOF' || die "the baseband firmware (Mav17) was not taken from the IPSW"
+import io, sys, zipfile
+from pathlib import Path
+
+ipsw, out = sys.argv[1], Path(sys.argv[2])
+name = "Mav17-8.50.04.Release"
+out.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(ipsw) as z:
+    bbfw = z.read(f"Firmware/{name}.bbfw")
+    (out / f"{name}.plist").write_bytes(z.read(f"Firmware/{name}.plist"))
+(out / f"{name}.bbfw").write_bytes(bbfw)
+with zipfile.ZipFile(io.BytesIO(bbfw)) as z:
+    z.extractall(out)
+if not (out / "Info.plist").is_file():
+    sys.exit("no Info.plist in the baseband firmware")
+EOF
+		fi
+		echo "Cellular: the baseband firmware (Mav17) staged"
+	fi
+	[ -s "$ROOT/fw-efs/efs1.bin" ] && [ -s "$ROOT/fw-efs/efs2.bin" ] || die "cellular needs fw-efs (pulled from the phone above)"
+	cell_flags=(MUNCH_COMMCENTER=1 MUNCH_DATA=1 MUNCH_SMS=1 MUNCH_EFS=1 MUNCH_EFS_DIR=../fw-efs)
+	# calls need the stock callservicesd, which only the root filesystem image holds whole
+	if [ -s "$rootfs_dmg" ]; then
+		[ -s "$ROOT/sysimage/rootfs.dmg" ] || ln -sf "$rootfs_dmg" "$ROOT/sysimage/rootfs.dmg"
+		cell_flags+=(MUNCH_VOICE=1)
 	else
-		echo "Bluetooth audio: continuing without it (sysimage/rootfs.dmg was not kept)"
-		bt_audio=0
+		echo "Cellular: calls left out (sysimage/rootfs.dmg was not kept); SIM, signal and SMS stay"
 	fi
 fi
 (
@@ -423,8 +493,9 @@ fi
 		mv -- "$ROOT/fw-sensors" "$sensor_cache/" || exit 1
 	fi
 	# The system image cache does not track apps/ or SLPI firmware as inputs.
-	cd "$ROOT/userland" && HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 INCLUDE_WIFI_NETWORK="$wifi_file" MUNCH_BT_AUDIO="$bt_audio" \
-		MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 bash build.sh
+	cd "$ROOT/userland" && env HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 INCLUDE_WIFI_NETWORK="$wifi_file" \
+		MUNCH_BT_AUDIO="$bt_audio" MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 WIFI_AUTOJOIN="$wifi_file" WEATHER=1 \
+		${cell_flags[@]+"${cell_flags[@]}"} bash build.sh
 ) > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }
 U=$ROOT/userland
@@ -433,6 +504,11 @@ U=$ROOT/userland
 mac=$(head -1 "$ROOT/fw-wifi/mac" | tr -d '\r ')
 # The loader adds hw=munch. The framebuffer follows the panel rate when fb_hz is absent.
 args="loader_return_after=86400 epoch=$(date +%s) fb_backlight=1 gpu_recover=1 munch_bt=4 mic=4 munch_charge=1 wifi_mac=$mac $panel_arg$profile sb_delay=8"
+# run156's tested set: CPU governor, smoother Metal completion, proximity, NFC reader
+args="$args cpugov=1 gov_idle=100 metal_wait_qos=1 prox=1 nfc=2"
+if [ "$CELLULAR" = 1 ]; then
+	args="$args munch_cell=1"
+fi
 sensors_status=off
 if [ "$SENSORS" = 1 ]; then
 	args="$args slpi=1"

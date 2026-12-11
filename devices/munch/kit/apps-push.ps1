@@ -120,6 +120,19 @@ function Update-KitPayload {
         if (($AppsToken -or $BootSettings.Count) -and 160 + $versionLength + $settings.Length -gt 1022) {
             throw 'The boot arguments exceed the loader handoff budget: remove some of settings.txt.'
         }
+        if ($settings -match '(?<!\S)munch_cell=1(?=\s|$)') {
+            # kern.bootargs shows user space the cellular profile after the line while there is room
+            # (pexpert/gen/bootargs.c): the arguments user space reads have to fit in it.
+            $shown = ($settings -replace '\s+', ' ').Trim()
+            foreach ($word in @('munch_modem=7', 'munch_modem_sim=1', 'munch_commcenter=1', 'munch_modem_data=1',
+                    'munch_modem_sms=1', 'munch_modem_voice=1', 'munch_modem_impl=2', 'baseband=1', 'airplane=1')) {
+                $key = ($word -split '=', 2)[0]
+                if ($shown -notmatch ('(?<!\S)' + [regex]::Escape($key) + '=')) { $shown += " $word" }
+            }
+            if (160 + $versionLength + $shown.Length -gt 1022) {
+                throw 'munch_cell=1 needs room on the boot line for its profile: remove some of settings.txt.'
+            }
+        }
 
         $out.Write((New-Object byte[] 24), 0, 24)
         $payload = $out.ToArray()

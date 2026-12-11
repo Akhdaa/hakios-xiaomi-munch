@@ -17,14 +17,15 @@ Modelled on [xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth
 ## What you need
 
 - A POCO F4 (`munch`) with its bootloader unlocked, USB debugging on, and **root** in Android (Magisk, KernelSU): the
-  audio and sensor DSPs' firmware and the sensors' calibration are readable by root only. Nothing on the phone is written.
+  audio and sensor DSPs' firmware, the sensors' calibration and the modem's EFS are readable by root only. Nothing on
+  the phone is written.
 - Windows 10 or 11 with WSL (`wsl --install` in an administrator PowerShell), or Linux.
 - About 20 GB of free space and an Internet connection.
 
 ## Making the package
 
-Run `assemble.bat` on Windows or `bash assemble.sh` on Linux. Assembly asks about backup, sensors, System Check,
-Sileo, language, other boot arguments and Wi-Fi before any downloads. A kit unpacked beside an older `munch-kit-*`
+Run `assemble.bat` on Windows or `bash assemble.sh` on Linux. Assembly asks about backup, sensors, cellular,
+System Check, Sileo, language, other boot arguments and Wi-Fi before any downloads. A kit unpacked beside an older `munch-kit-*`
 reuses that kit's IPSW, IPSW extraction and firmware (and its Wi-Fi network) instead of downloading or pulling them
 again. Connect the phone in Android and allow root if a backup or firmware pull is
 needed. Then assembly
@@ -44,8 +45,8 @@ and app session token blanked out. The five-finger hold that ended a test run is
 
 The panel runs at 120 Hz; `PANEL_HZ=60` before `assemble.sh` selects 60 Hz.
 
-System Check and sensors default to on. Backup, Sileo and a new saved Wi-Fi network are optional.
-Preset choices with `BACKUP=1/0`, `SENSORS=1/0`, `SYSTEM_CHECK=1/0`, `JB=1/0` and `SSID=...` with
+System Check, sensors and cellular default to on. Backup, Sileo and a new saved Wi-Fi network are optional.
+Preset choices with `BACKUP=1/0`, `SENSORS=1/0`, `CELLULAR=1/0`, `SYSTEM_CHECK=1/0`, `JB=1/0` and `SSID=...` with
 `PSK=...`. By default, assembly reuses a saved network or asks for one and sets `wifi_file=1`.
 An empty name at the prompt or `WIFI_SETUP=settings` omits the saved network and sets `wifi_file=0`.
 Choose a network in Settings > Wi-Fi. Settings selections last for the RAM boot.
@@ -59,6 +60,12 @@ Set `WIFI_RSSI_EVENT=0` during assembly to use the kernel's original RSSI delive
   image instead. `SENSORS=0` skips reading persist and pulling SLPI firmware, and leaves both out of the package.
   Ambient-light readings, Auto-Brightness, motion, automatic rotation and compass readings are unavailable.
   The manual brightness slider still works.
+- `CELLULAR=1` boots with `munch_cell=1`: SIM, signal, SMS, calls and airplane mode through the X55 and iOS's own
+  CommCenter, as tested in RAM (mobile data is not working yet). The X55 restarts before it registers without its own
+  EFS, so assembly reads the phone's `mdm1m9kefs1`-`3` partitions with root, read only, into `source/fw-efs`; the
+  RAM boot hands that copy to the modem and drops the modem's writes to it. The copy holds your IMEI: it never
+  leaves your computer, and the package that holds it is private. The baseband firmware CommCenter expects (Mav17)
+  comes from the IPSW. `CELLULAR=0` leaves all of it out.
 
 Assembly checks GPU, audio, Wi-Fi, Bluetooth, camera, haptic, sensors and modem separately. It logs each
 complete group it skips. `FW_PULL=1` refreshes every enabled group. `FW_FROM=DIR` reuses another

@@ -3,19 +3,23 @@
 # All phone access is read only via adb. --needed lists the groups requiring the phone and does not contact it.
 # ADB=... selects adb, FW_PULL=1 refreshes all enabled groups, FW_FROM=DIR imports another cache,
 # SENSORS=0 skips the sensor DSP, and PERSIST_IMG=FILE supplies calibration from an ext4 image.
+# CELLULAR=1 also reads the phone's own modem EFS partitions (mdm1m9kefs1-3) into fw-efs: read only, never written
+# back; the copy holds this phone's IMEI and stays private in this computer's kit source and package.
 set -euo pipefail
 ROOT=${1:?the kit source directory}
 mode=${2:-}
 A=${ADB:-adb}
 SENSORS=${SENSORS:-1}
+CELLULAR=${CELLULAR:-0}
 FW_FROM=${FW_FROM:-}
 die() { echo "pull-firmware: $*" >&2; exit 1; }
 case "$SENSORS" in 0|1) ;; *) die "SENSORS must be 0 or 1" ;; esac
+case "$CELLULAR" in 0|1) ;; *) die "CELLULAR must be 0 or 1" ;; esac
 case "$mode" in ''|--needed) ;; *) die "unknown option: $mode" ;; esac
 sensor_pull=$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")/../pull-sensors.sh
 if [ -n "$FW_FROM" ]; then FW_FROM=$(realpath -m -- "$FW_FROM"); fi
 cd "$ROOT"
-groups=(fw-gpu fw-audio fw-wifi fw-bluetooth fw-camera fw-haptic fw-sensors fw-modem)
+groups=(fw-gpu fw-audio fw-wifi fw-bluetooth fw-camera fw-haptic fw-sensors fw-modem fw-efs)
 
 any_file() {
 	local path
@@ -42,6 +46,7 @@ has_required_files() {
 		fw-bluetooth) [ -s "$dir/htbtfw20.tlv" ] && [ -s "$dir/htnv20.bin" ] ;;
 		fw-sensors) has_sensor_firmware "$dir" ;;
 		fw-modem) has_files "$dir/sdx55m" ;;
+		fw-efs) [ -s "$dir/efs1.bin" ] && [ -s "$dir/efs2.bin" ] ;;
 		fw-haptic|fw-camera) return 0 ;; # some Android builds omit optional blobs
 	esac
 }
@@ -80,6 +85,15 @@ plan_firmware() {
 	skips=()
 	for group in "${groups[@]}"; do
 		if [ "$group" = fw-sensors ] && [ "$SENSORS" = 0 ]; then continue; fi
+		if [ "$group" = fw-efs ] && [ "$CELLULAR" = 0 ]; then continue; fi
+		if [ "$group" = fw-efs ]; then
+			# this phone's own: from an older kit of the same computer when it has one, else read from the phone
+			if [ "${FW_PULL:-}" != 1 ] && group_complete . "$group"; then skips+=("$group")
+			elif [ -n "$FW_FROM" ] && has_required_files "$group" "$FW_FROM/$group" && ! [ "$FW_FROM/$group" -ef "$group" ]; then
+				imports+=("$group")
+			else needed+=("$group"); fi
+			continue
+		fi
 		if [ -n "$FW_FROM" ]; then
 			# An explicit source remains authoritative for the non-sensor groups; sensors can fall back to adb.
 			if { [ "$group" != fw-sensors ] && [ -d "$FW_FROM/$group" ]; } ||
@@ -112,6 +126,7 @@ for group in "${skips[@]}"; do
 	else echo "pull-firmware: $group not supplied by FW_FROM; skipped"; fi
 done
 if [ "$SENSORS" = 0 ]; then echo "pull-firmware: fw-sensors disabled"; fi
+if [ "$CELLULAR" = 0 ]; then echo "pull-firmware: fw-efs disabled (no cellular)"; fi
 if [ "${#needed[@]}" -gt 0 ]; then
 	[ "$("$A" get-state 2>/dev/null | tr -d '\r')" = device ] || die "no phone in Android on adb (USB debugging on, this PC allowed)"
 	dev=$("$A" shell getprop ro.product.device | tr -d '\r')
@@ -137,7 +152,7 @@ optional_rtar() {
 	fi
 }
 pull_group() {
-	local group=$1 stage=$2 persist=${PERSIST_IMG:-} name
+	local group=$1 stage=$2 persist=${PERSIST_IMG:-} name size
 	mkdir -p "$stage"
 	case "$group" in
 		fw-gpu) rtar /vendor/firmware "$stage" 'a650_gmu.bin a650_sqe.fw a650_zap.*' ;;
@@ -157,6 +172,18 @@ pull_group() {
 			done
 			;;
 		fw-bluetooth) rtar /vendor/bt_firmware/image "$stage" 'htbtfw20.tlv htnv20.bin' ;;
+		fw-efs)
+			# Read only: each partition is read with cat and nothing is written to the phone. The X55 restarts
+			# before it registers without its own EFS; the RAM boot hands it this copy, and the modem's own
+			# writes to it are dropped.
+			chmod 0700 "$stage"
+			for name in 1 2 3; do
+				(umask 077; "$A" exec-out "su -c 'p=/dev/block/bootdevice/by-name/mdm1m9kefs$name; [ -e \$p ] || p=/dev/block/by-name/mdm1m9kefs$name; [ -e \$p ] && cat \$p'" > "$stage/efs$name.bin")
+				if [ ! -s "$stage/efs$name.bin" ]; then rm -f "$stage/efs$name.bin"; continue; fi
+				size=$(stat -c %s "$stage/efs$name.bin")
+				[ "$size" -ge 512 ] && [ "$size" -le $((8 << 20)) ] || die "mdm1m9kefs$name read back $size bytes"
+			done
+			;;
 		fw-camera) optional_rtar /vendor/lib64/camera "$stage" 'com.qti.sensormodule.munch_*.bin com.qti.tuned.munch_*.bin' ;;
 		fw-haptic) optional_rtar /vendor/firmware "$stage" 'aw8697_haptic.bin' ;;
 		fw-sensors)
@@ -211,7 +238,8 @@ if [ "${#needed[@]}" -gt 0 ] || [ "${#imports[@]}" -gt 0 ]; then
 			-type l -printf 'l%P\0' -o -type f -empty -printf 'e%P\0' -o -type f -printf 'f%P\0' \)
 		) > "$tmp/$group.files"
 		# Keep the Wi-Fi credentials private when setting permissions on firmware.
-		find "$stage" ! -type l ! -path "$stage/network" -exec chmod u+rw,go+r {} +
+		if [ "$group" = fw-efs ]; then chmod -R u+rw,go-rwx "$stage"
+		else find "$stage" ! -type l ! -path "$stage/network" -exec chmod u+rw,go+r {} +; fi
 		publish_group "$group"
 	done
 fi
