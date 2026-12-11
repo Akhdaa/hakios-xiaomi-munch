@@ -469,6 +469,7 @@ munch_bt_audio	u
 munch_bt_rfr	k
 munch_cam	k
 munch_cc_trace	u
+munch_cell	l
 munch_cell_page	u
 munch_charge	k
 munch_charge_limit	k

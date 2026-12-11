@@ -3497,6 +3497,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 	int baseband_arm_io = 0;
 	int buttons_off = 0;
 	int modem_impl = 0;
+	/* munch_cell=1: the kernel's cellular profile (pexpert/gen/bootargs.c); here its three loader arguments */
+	int cell_requested = 0, baseband_given = 0, bb_dt_given = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -3599,6 +3601,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 		baseband_requested |= starts_with(c, "baseband=1") && (c == pi.cmdline || c[-1] == ' ') && (c[10] == 0 || c[10] == ' ');
 		baseband_arm_io |= starts_with(c, "munch_bb_dt=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[13] == 0 || c[13] == ' ');
+		cell_requested |= starts_with(c, "munch_cell=1") && (c == pi.cmdline || c[-1] == ' ') &&
+		    (c[12] == 0 || c[12] == ' ');
+		baseband_given |= starts_with(c, "baseband=") && (c == pi.cmdline || c[-1] == ' ');
+		bb_dt_given |= starts_with(c, "munch_bb_dt=") && (c == pi.cmdline || c[-1] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
@@ -3609,6 +3615,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint, int from_usb)
 		    (c[11] == 0 || c[11] == ' ');
 		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
 		    c[11] <= '9';
+	}
+	/* an argument the line gives keeps the line's value, as in the kernel */
+	if (cell_requested && PLAT == &platform_munch) {
+		if (!modem_impl) {
+			modem_impl = 2;
+		}
+		if (!baseband_given) {
+			baseband_requested = 1;
+		}
+		if (!bb_dt_given) {
+			baseband_arm_io = 1;
+		}
 	}
 	if (passcode_requested && passcode_args != 1) {
 		print("passcode: use one munch_passcode argument\n");

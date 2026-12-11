@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **857 arguments**: 659 read by the kernel, 41 by the loader, 226 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **858 arguments**: 659 read by the kernel, 42 by the loader, 226 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -43,6 +43,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `mad_fast` | 0 disables the immediate unactivated identity reply to apsd. Default 1. |
 | `metal_memoryless` | 0 disables the Metal memoryless render-target capability. Default 1. |
 | `munch_cc_trace` | 1 logs which CommCenter XPC requests each client sends and the shape of each answer (class or nil, error code; never a value), for the first few calls of each. Default 0. |
+| `munch_cell` | 1 turns on the tested cellular profile in one switch (as alioth's dualsim=1): SIM, signal, SMS, calls and airplane mode through the X55 and the stock CommCenter (impl2), modem NV writes guarded; an argument also given on the line keeps its own value. Default 0. |
 | `munch_dsds` | 1 turns on dual SIM (as alioth's dualsim=1): the CommCenter DSDS shim, dual SIM capability, a stable label per slot and the second SIM's GW session; 2 also logs CommCenter's label probes; default 0, one SIM. |
 | `nfc` | 0 disables NFC, 1 runs the NCI handshake, and 2 starts the reader. Default 0 on Munch. |
 | `nfc_poll_v` | 1 adds diagnostic NFC-V polling with nfc=2. Default 0. |
@@ -711,7 +712,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ustacks_threads` | K | `user_exception_trace.c` | `CONFIG_USTACKS_THREADS` |  |
 | `ustacks_tname` | K | `user_exception_trace.c` | `CONFIG_USTACKS_TNAME` |  |
 
-## Loader (15)
+## Loader (16)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -724,6 +725,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `dt_buttons` | LU | `inject_prefs.c`, `loader.c` | `CONFIG_DT_BUTTONS` |  |
 | `gamut` | L | `loader.c` | `CONFIG_GAMUT` |  |
 | `munch_bb_dt` | L | `loader.c` | `CONFIG_MUNCH_BB_DT` |  |
+| `munch_cell` | L | `loader.c` | `CONFIG_MUNCH_CELL` |  |
 | `munch_modem_impl` | KLU | `hakios.munch_modem.c`, `loader.c`, `munch_commcenter_sms.m`, `munch_voice.m`, `munch_voice_phone.m` | `CONFIG_MUNCH_MODEM_IMPL` |  |
 | `munch_torch` | KL | `hakios.munch_torch.c`, `loader.c` | `CONFIG_MUNCH_TORCH` |  |
 | `serial` | L | `loader.c` | `CONFIG_SERIAL` |  |

@@ -1145,24 +1145,32 @@ index ae4a5f33df1e..986b517dfd18 100644
  
  	target_act = (thread_t)port_name_to_thread(uap->thread_port,
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
-index 9ba4ffb..44e92f7 100644
+index 9ba4ffb..edf37ec 100644
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -2163,12 +2163,8 @@ STATIC int
+@@ -2163,11 +2163,19 @@ STATIC int
  sysctl_sysctl_bootargs
  (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
  {
--	int error;
++	/* The loader may supply an extended immutable line through /chosen. */
++	char *line = kalloc_data(PE_BOOT_ARGS_MAX + 1, Z_WAITOK);
+ 	int error;
 -	char buf[BOOT_LINE_LENGTH];
--
+ 
 -	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
 -	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
--	return error;
-+	/* The loader may supply an extended immutable line through /chosen. */
-+	return sysctl_io_string(req, PE_boot_args(), 0, 0, NULL);
++	/* munch_cell=1: the profile's arguments too, the way the kernel itself reads them (pexpert/gen/bootargs.c) */
++	if (line != NULL && PE_boot_args_profile(line, PE_BOOT_ARGS_MAX + 1)) {
++		error = sysctl_io_string(req, line, 0, 0, NULL);
++	} else {
++		error = sysctl_io_string(req, PE_boot_args(), 0, 0, NULL);
++	}
++	if (line != NULL) {
++		kfree_data(line, PE_BOOT_ARGS_MAX + 1);
++	}
+ 	return error;
  }
  
- SYSCTL_PROC(_kern, OID_AUTO, bootargs,
 diff --git a/bsd/kern/kpi_socket.c b/bsd/kern/kpi_socket.c
 index 003cfb074a99..c597065f24f1 100644
 --- a/bsd/kern/kpi_socket.c
@@ -3922,10 +3930,112 @@ index caec20c..990050c 100644
  		kcd_exit_on_error(kcdata_push_data(stackshot_kcdata_p, KCDATA_TYPE_TIMEBASE, sizeof(timebase), &timebase));
  	} else {
 diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
-index c94c0eb..e65a8d9 100644
+index c94c0eb..d50e49e 100644
 --- a/pexpert/gen/bootargs.c
 +++ b/pexpert/gen/bootargs.c
-@@ -315,6 +315,28 @@ isargsep(char c)
+@@ -187,13 +187,87 @@ gotit:
+ 	return arg_found;
+ }
+ 
++/*
++ * munch_cell=1: the tested cellular profile in one switch, as xiongnemo/hakios-alioth's dualsim=1 is one. An
++ * argument the line does not give takes its value from here; one the line gives keeps the line's value. The
++ * arguments user space reads come first: kern.bootargs appends the profile while the line has room
++ * (PE_boot_args_profile), and the loader reads its own three itself (xnuloader/loader.c).
++ */
++static const char munch_cell_profile[] =
++    "munch_modem=7 munch_modem_sim=1 munch_commcenter=1 munch_modem_data=1 munch_modem_sms=1 munch_modem_voice=1 "
++    "munch_modem_impl=2 baseband=1 airplane=1 munch_modem_voice_audio=1 munch_modem_cold=2 wds_apn_local=1 "
++    "bb_state=1 munch_abm_nv_guard=1 munch_bb_dt=1";
++
++static boolean_t
++munch_cell_requested(void)
++{
++	int cell = 0;
++
++	return PE_parse_boot_argn_internal(PE_boot_args(), "munch_cell", &cell, sizeof(cell), FALSE) && cell == 1;
++}
++
++/* The line, and after it each profile argument the line lacks, while they fit; FALSE when nothing was added. */
++boolean_t
++PE_boot_args_profile(char *buffer, vm_size_t capacity)
++{
++	const char *line = PE_boot_args();
++	const char *word;
++	vm_size_t n = 0;
++	boolean_t added = FALSE;
++
++	if (capacity == 0 || !munch_cell_requested()) {
++		return FALSE;
++	}
++	/* the line with its runs of blanks made one (the apps token's padding is blanks) */
++	for (const char *c = line; *c != '\0' && n + 1 < capacity; c++) {
++		if (isargsep(*c) && (n == 0 || buffer[n - 1] == ' ')) {
++			continue;
++		}
++		buffer[n++] = isargsep(*c) ? ' ' : *c;
++	}
++	while (n > 0 && buffer[n - 1] == ' ') {
++		n--;
++	}
++	buffer[n] = '\0';
++	for (word = munch_cell_profile; *word != '\0';) {
++		const char *end = word, *equals;
++		char key[32];
++
++		while (*end != '\0' && *end != ' ') {
++			end++;
++		}
++		for (equals = word; equals < end && *equals != '='; equals++) {
++		}
++		if ((vm_size_t)(equals - word) < sizeof(key)) {
++			memcpy(key, word, equals - word);
++			key[equals - word] = '\0';
++			if (!PE_parse_boot_argn_internal(__DECONST(char *, line), key, NULL, 0, FALSE)) {
++				if (n + 1 + (vm_size_t)(end - word) >= capacity) {
++					break;  /* the rest is read by the kernel and the loader only */
++				}
++				buffer[n++] = ' ';
++				memcpy(buffer + n, word, end - word);
++				n += end - word;
++				buffer[n] = '\0';
++				added = TRUE;
++			}
++		}
++		word = *end == ' ' ? end + 1 : end;
++	}
++	return added;
++}
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE)) {
++		return TRUE;
++	}
++	return munch_cell_requested() &&
++	       PE_parse_boot_argn_internal(__DECONST(char *, munch_cell_profile), arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+ boolean_t
+@@ -202,7 +276,11 @@ PE_parse_boot_arg_str(
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE)) {
++		return TRUE;
++	}
++	return munch_cell_requested() &&
++	       PE_parse_boot_argn_internal(__DECONST(char *, munch_cell_profile), arg_string, arg_ptr, strlen, TRUE);
+ }
+ 
+ #if defined(CONFIG_XNUPOST)
+@@ -315,6 +393,28 @@ isargsep(char c)
  	}
  }
  
@@ -3955,16 +4065,17 @@ index c94c0eb..e65a8d9 100644
  israngesep(char c)
  {
 diff --git a/pexpert/pexpert/pexpert.h b/pexpert/pexpert/pexpert.h
-index 769a733..b8c8088 100644
+index 769a733..d4418b1 100644
 --- a/pexpert/pexpert/pexpert.h
 +++ b/pexpert/pexpert/pexpert.h
-@@ -334,6 +334,11 @@ extern PE_state_t PE_state;
+@@ -334,6 +334,12 @@ extern PE_state_t PE_state;
  extern char * PE_boot_args(
  	void);
  
 +#if XNU_KERNEL_PRIVATE
 +#define PE_BOOT_ARGS_MAX 1023u
 +extern char * PE_boot_args_for_log(char *buffer, vm_size_t capacity);
++extern boolean_t PE_boot_args_profile(char *buffer, vm_size_t capacity);
 +#endif
 +
  extern boolean_t PE_parse_boot_argn(
