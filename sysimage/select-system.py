@@ -117,7 +117,9 @@ BIG_FRAMEWORK_FILES = {
 HEALTH = 'System/Library/Health/'
 SKIP_PREFIX = ('usr/share/tokenizer/', 'usr/share/firmware/', 'usr/share/mecabra/',
                'usr/standalone/', 'Library/Audio/',
-               HEALTH + 'Assets/FitnessUIAssets.bundle/') + \
+               HEALTH + 'Assets/FitnessUIAssets.bundle/',
+               # Xcode Previews: a home screen icon for Xcode's live previews, of no use without a Mac's Xcode
+               'Applications/Xcode Previews.app/') + \
     tuple(f'System/Library/{name}/' for name in SKIP_SYSTEM_LIBRARY)
 BIG_PROGRAM = 10 << 20           # big daemons are omitted unless a supported feature needs them
 BIG_PROGRAMS_USED = {'usr/libexec/locationd'}  # the GNSS=1 image's opted-in launch job
