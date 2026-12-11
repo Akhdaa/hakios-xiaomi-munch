@@ -104,7 +104,10 @@
 #
 #   PREBUILT=1       do not compile anything: take our programs from ../prebuilt/userland (this is also
 #                    what happens when the cross toolchain is not set up, see ../xnu-deps/setup.sh);
-#                    the images are then made of them and of the Darwin files alone (python3)
+#                    the images are then made of them and of the Darwin files alone (python3). What the
+#                    feature blocks compile ($DYN, the RAM build's telephony, logsave, Wi-Fi join ...)
+#                    comes from ../prebuilt/userland-files, the signed copies a build from source keeps
+#                    in obj/kit-files (tools/make-kit.sh ships them)
 #   METAL_SEED=1   include a host-generated AIR translation seed in a Munch METAL=1 RAM build.
 #   CHECK=1          check every image (every container) as it is made: apfsck has to find it clean and
 #                    the kernel's apfs_lib has to read every volume back as the directory it was made of
@@ -117,7 +120,31 @@ source ../xnu-env.sh
 
 CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
 LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
-DYN="xnu-clang -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1"
+DYN_CC="xnu-clang -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1"
+# $DYN ... -o OUT: compiled, and OUT noted for the kit (obj/kit-files.list); with PREBUILT=1 OUT is the kit's
+# prebuilt copy instead. Signing a prebuilt copy is skipped: it was signed when it was kept.
+dyn() {
+	local out= prev= arg
+	for arg in "$@"; do
+		if [ "$prev" = -o ]; then out=$arg; fi
+		prev=$arg
+	done
+	if [ -n "$PREBUILT" ]; then
+		local copy="../prebuilt/userland-files/$out"
+		# obj/'s programs are prebuilt/userland's own (tools/make-kit.sh leaves the same file out of the other)
+		case "$out" in obj/*) [ -f "$copy" ] || copy="../prebuilt/userland/${out#obj/}" ;; esac
+		if [ -z "$out" ] || [ ! -f "$copy" ]; then
+			echo "build.sh: the kit has no prebuilt ${out:-output} for this option" >&2
+			return 1
+		fi
+		mkdir -p "$(dirname "$out")"
+		cmp -s "$copy" "$out" || cp "$copy" "$out"
+		return 0
+	fi
+	$DYN_CC "$@" || return
+	if [ -n "$out" ]; then echo "$out" >> obj/kit-files.list; fi
+}
+DYN=dyn
 DARWIN=../sysimage
 CACHE=$DARWIN/20F66__iPhone10,3_6
 # sysimage/rootfs and sysimage/cryptex must be this copy's own directories of hard links, the way
@@ -194,7 +221,7 @@ if [ -z "$INJECT_SET" ] && [ -z "$FLASHBOOT" ]; then
 /redwood/lib/libhakios.lsd.dylib lsd"
 fi
 # Ported from xiongnemo/hakios-alioth 687ed2d, 309861a and 803ca79 overlays/userland/build.sh.
-if is_munch && [ -z "$FLASHBOOT" ] && [ -z "$PREBUILT" ] && [ -d "$DARWIN/rootfs/usr/lib" ]; then
+if is_munch && [ -z "$FLASHBOOT" ] && [ -d "$DARWIN/rootfs/usr/lib" ]; then
 	DARWIN_JOBS="$DARWIN_JOBS com.apple.apsd com.apple.FileProvider"
 	if [ "${LIVEFS:-0}" = 1 ]; then
 		DARWIN_JOBS="$DARWIN_JOBS com.apple.filesystems.userfsd com.apple.filesystems.userfs_helper com.apple.filesystems.livefileproviderd"
@@ -210,6 +237,7 @@ if is_munch && [ -z "$FLASHBOOT" ] && [ -z "$PREBUILT" ] && [ -d "$DARWIN/rootfs
 	fi
 fi
 mkdir -p obj
+rm -f obj/kit-files.list
 
 USB_IPHONE=${USB_IPHONE:-0}
 if [ "$USB_IPHONE" = 1 ]; then
@@ -224,6 +252,8 @@ if [ "$USB_IPHONE" = 1 ]; then
 fi
 
 if [ -z "$PREBUILT" ] && ! command -v ld64 >/dev/null; then PREBUILT=1; fi
+# the prebuilt copies are signed already (and a kit has no ldid)
+if [ -n "$PREBUILT" ]; then LDID=true; fi
 if [ "${MUNCH_PASSCODE:-0}" = 1 ]; then
 	if ! is_munch || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
 	    [ ! -x "$DARWIN/rootfs/usr/libexec/keybagd" ] ||
@@ -293,7 +323,7 @@ if [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 	commcenter=System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter
 	commcenter_job=System/Library/LaunchDaemons/com.apple.CommCenter.plist
 	commcenter_helpers=(MobileHelper RootHelper)
-	if ! is_munch || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
+	if ! is_munch || [ -n "$FLASHBOOT" ] ||
 	    [ "${TELEPHONY:-0}" = 1 ] || [ "${MUNCH_TEL_OLD:-0}" = 1 ] ||
 	    [ ! -x "$DARWIN/rootfs/$commcenter" ] || [ ! -f "$DARWIN/rootfs/$commcenter_job" ]; then
 		echo "build.sh: MUNCH_COMMCENTER=1 requires a Munch RAM SDK build with the stock 20F66 daemon and job, and TELEPHONY=0" >&2
@@ -323,7 +353,7 @@ fi
 # The Settings and Control Center clients use the UMI data-control design (MIT).
 if [ "${MUNCH_DATA:-0}" = 1 ]; then
 	if { [ "${TELEPHONY:-0}" != 1 ] && [ "${MUNCH_COMMCENTER:-0}" != 1 ]; } ||
-	    [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] || ! is_munch; then
+	    [ -n "$FLASHBOOT" ] || ! is_munch; then
 		echo "build.sh: MUNCH_DATA=1 requires HAKIOS_DEVICE=munch, a telephony profile and a RAM SDK build" >&2
 		exit 1
 	fi
@@ -331,7 +361,7 @@ fi
 
 MUNCH_CELL_CONTROLS=0
 if { [ "${TELEPHONY:-0}" = 1 ] || [ "${MUNCH_COMMCENTER:-0}" = 1 ]; } &&
-    [ -z "$FLASHBOOT" ] && [ -z "$PREBUILT" ] && is_munch; then
+    [ -z "$FLASHBOOT" ] && is_munch; then
 	MUNCH_CELL_CONTROLS=1
 	if [ -z "$INJECT_SET" ] || [ "${MUNCH_COMMCENTER:-0}" = 1 ]; then
 		INJECT="$INJECT
@@ -341,7 +371,7 @@ fi
 
 if [ "${MUNCH_SMS:-0}" = 1 ]; then
 	sms_job=com.apple.imagent
-	if [ "${MUNCH_DATA:-0}" != 1 ] || { [ "${TELEPHONY:-0}" != 1 ] && [ "${MUNCH_COMMCENTER:-0}" != 1 ]; } || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
+	if [ "${MUNCH_DATA:-0}" != 1 ] || { [ "${TELEPHONY:-0}" != 1 ] && [ "${MUNCH_COMMCENTER:-0}" != 1 ]; } || [ -n "$FLASHBOOT" ] ||
 	    [ ! -f "$DARWIN/rootfs/System/Library/LaunchDaemons/$sms_job.plist" ] ||
 	    [ ! -x "$DARWIN/rootfs/System/Library/PrivateFrameworks/IMCore.framework/imagent.app/imagent" ]; then
 		echo "build.sh: MUNCH_SMS=1 requires MUNCH_DATA=1, a telephony profile, the SDK and the stock imagent job and executable" >&2
@@ -369,7 +399,7 @@ if [ "${MUNCH_VOICE:-0}" = 1 ]; then
 	voice_job=com.apple.telephonyutilities.callservicesd
 	callservicesd=System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd
 	if [ "${MUNCH_SMS:-0}" != 1 ] ||
-	    { [ "${TELEPHONY:-0}" != 1 ] && [ "${MUNCH_COMMCENTER:-0}" != 1 ]; } || [ -n "$FLASHBOOT" ] || [ -n "$PREBUILT" ] ||
+	    { [ "${TELEPHONY:-0}" != 1 ] && [ "${MUNCH_COMMCENTER:-0}" != 1 ]; } || [ -n "$FLASHBOOT" ] ||
 	    [ ! -f "$DARWIN/rootfs/System/Library/LaunchDaemons/$voice_job.plist" ] ||
 	    { [ ! -x "$DARWIN/rootfs/$callservicesd" ] && [ ! -s "$DARWIN/rootfs.dmg" ]; } ||
 	    [ ! -s "$DARWIN/system.manifest" ] || [ ! -s "$CACHE/dyld_shared_cache_arm64" ]; then
@@ -479,7 +509,7 @@ if [ "${MUNCH_PASSCODE:-0}" = 1 ]; then
 	    -install_name /redwood/lib/libhakios.munch-passcode.dylib \
 	    -o root/lib/libhakios.munch-passcode.dylib src/munch_passcode_relock.c
 fi
-if is_munch && [ -z "$FLASHBOOT" ] && [ -z "$PREBUILT" ] && [ -d "$DARWIN/rootfs/usr/lib" ]; then
+if is_munch && [ -z "$FLASHBOOT" ] && [ -d "$DARWIN/rootfs/usr/lib" ]; then
 	$DYN -o obj/logsave src/logsave.c -lz
 	install -m 0755 obj/logsave root/bin/
 	install -m 0644 com.hakios.logsave.plist root/LaunchDaemons/
@@ -753,7 +783,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			if [ -n "${M2V:-}" ]; then
 				V=../xnu-deps/build/m2v/out
 				[ -f $V/frontend.o ] || ../tools/mk-m2v.sh
-				${DYN/xnu-clang/xnu-clang++} -fobjc-arc -o obj/m2v_test src/m2v_test.m $V/frontend.o $V/libadreno_metal_bridge.a \
+				${DYN_CC/xnu-clang/xnu-clang++} -fobjc-arc -o obj/m2v_test src/m2v_test.m $V/frontend.o $V/libadreno_metal_bridge.a \
 					-framework Foundation -framework Metal -framework IOSurface -framework CoreFoundation -lc++ -lobjc
 			fi
 		fi
@@ -790,7 +820,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		done
 	fi
 	if [ "${WIFI_AUTOJOIN:-0}" = 1 ]; then
-		if [ -n "$PREBUILT" ] || [ "${WIFID-1}" = 0 ]; then
+		if [ "${WIFID-1}" = 0 ]; then
 			echo "build.sh: WIFI_AUTOJOIN=1 requires the iOS 16.5 SDK build and wifid" >&2
 			exit 1
 		fi
@@ -800,10 +830,6 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 		install -m 0644 com.hakios.wifijoin.plist root/LaunchDaemons/
 	fi
 	if [ "${WEATHER:-0}" = 1 ]; then
-		if [ -n "$PREBUILT" ]; then
-			echo "build.sh: WEATHER=1 requires the iOS 16.5 SDK build" >&2
-			exit 1
-		fi
 		mkdir -p root/lib
 		$DYN -dynamiclib -fobjc-arc -framework Foundation -install_name /redwood/lib/libhakios.weather.dylib 		    -o root/lib/libhakios.weather.dylib src/weather_standin.m
 	fi
@@ -1254,6 +1280,17 @@ if [ "${MUNCH_BT_AUDIO:-0}" = 1 ]; then
 		echo "build.sh: continuing without Bluetooth audio" >&2
 	fi
 fi
+# The kit's copies of what $DYN compiled, signed as they are now (tools/make-kit.sh: prebuilt/userland-files)
+if [ -z "$PREBUILT" ] && [ -f obj/kit-files.list ]; then
+	rm -rf obj/kit-files
+	sort -u obj/kit-files.list | while read -r f; do
+		case "$f" in root/*|obj/*) ;; *) continue ;; esac
+		if [ -f "$f" ] && [ ! -L "$f" ]; then
+			mkdir -p "obj/kit-files/$(dirname "$f")"
+			cp -p "$f" "obj/kit-files/$f"
+		fi
+	done
+fi
 # Programs and libraries of more than 4 MB (Turnip, UniXNU's Metal on Vulkan: TURNIP=1, M2V=1) live in the system
 # image, in /usr/local/redwood, with a link in their place here: the small image is loaded with the kernel, in the
 # 64 MB the loader takes for both (with them it grew from 6.6 to 26 MB).
@@ -1437,7 +1474,7 @@ if [ -n "$FLASHBOOT" ] && [ -f $CACHE/dyld_shared_cache_arm64 ]; then
 fi
 
 # --- the system image -----------------------------------------------------------------------------
-x55_efs_source=../fw-modem/efs-dump
+x55_efs_source=${MUNCH_EFS_DIR:-../fw-modem/efs-dump}   # the kit: ../fw-efs
 x55_efs_args=()
 mav17_source=
 if [ "${MUNCH_COMMCENTER:-0}" = 1 ] && is_munch && [ -z "$FLASHBOOT" ] && [ -d ../fw-baseband/Mav17 ]; then
