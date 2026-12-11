@@ -208,7 +208,7 @@ static void poll_source(const char *dir, const char *label, struct source *src)
 {
     char path[PATH_MAX];
     char buffer[16384];
-    unsigned budget = forward_all ? 20u * LINES_PER_POLL : LINES_PER_POLL;   /* every line: no rate limit to speak of */
+    unsigned budget = forward_all ? UINT_MAX : LINES_PER_POLL;   /* every line: only the line cap */
     struct stat st;
 
     if (snprintf(path, sizeof(path), "%s/%s.log", dir, label) >= (int)sizeof(path)) return;
