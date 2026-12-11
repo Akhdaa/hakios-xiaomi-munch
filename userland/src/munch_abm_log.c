@@ -147,8 +147,9 @@ static size_t mask_line(char *s, size_t n)
 
 static void forward(const char *label, char *line, size_t length, unsigned *lines)
 {
-    if (*lines >= LINES_MAX) return;
-    if (++*lines == LINES_MAX) {
+    const unsigned lines_max = forward_all ? 10u * LINES_MAX : LINES_MAX;
+    if (*lines >= lines_max) return;
+    if (++*lines == lines_max) {
         report(label, "line limit reached; further lines dropped");
         return;
     }
@@ -207,7 +208,7 @@ static void poll_source(const char *dir, const char *label, struct source *src)
 {
     char path[PATH_MAX];
     char buffer[16384];
-    unsigned budget = LINES_PER_POLL;
+    unsigned budget = forward_all ? 20u * LINES_PER_POLL : LINES_PER_POLL;   /* every line: no rate limit to speak of */
     struct stat st;
 
     if (snprintf(path, sizeof(path), "%s/%s.log", dir, label) >= (int)sizeof(path)) return;
