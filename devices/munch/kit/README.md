@@ -60,7 +60,7 @@ Set `WIFI_RSSI_EVENT=0` during assembly to use the kernel's original RSSI delive
   image instead. `SENSORS=0` skips reading persist and pulling SLPI firmware, and leaves both out of the package.
   Ambient-light readings, Auto-Brightness, motion, automatic rotation and compass readings are unavailable.
   The manual brightness slider still works.
-- `CELLULAR=1` boots with `munch_cell=1`: SIM, signal, SMS, calls and airplane mode through the X55 and iOS's own
+- `CELLULAR=1` boots with `munch_cell=1`: one SIM (as on alioth; add `munch_dsds=1` to settings.txt for both), signal, SMS, calls and airplane mode through the X55 and iOS's own
   CommCenter, as tested in RAM (mobile data is not working yet). The X55 restarts before it registers without its own
   EFS, so assembly reads the phone's `mdm1m9kefs1`-`3` partitions with root, read only, into `source/fw-efs`; the
   RAM boot hands that copy to the modem and drops the modem's writes to it. The copy holds your IMEI: it never

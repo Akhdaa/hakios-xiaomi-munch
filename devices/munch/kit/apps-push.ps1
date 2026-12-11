@@ -125,7 +125,7 @@ function Update-KitPayload {
             # (pexpert/gen/bootargs.c): the arguments user space reads have to fit in it.
             $shown = ($settings -replace '\s+', ' ').Trim()
             foreach ($word in @('munch_modem=7', 'munch_modem_sim=1', 'munch_commcenter=1', 'munch_modem_data=1',
-                    'munch_modem_sms=1', 'munch_modem_voice=1', 'munch_modem_impl=2', 'baseband=1', 'airplane=1')) {
+                    'munch_modem_sms=1', 'munch_modem_voice=1', 'munch_modem_impl=2', 'baseband=1', 'airplane=1', 'munch_cell_page=0')) {
                 $key = ($word -split '=', 2)[0]
                 if ($shown -notmatch ('(?<!\S)' + [regex]::Escape($key) + '=')) { $shown += " $word" }
             }

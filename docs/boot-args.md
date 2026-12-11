@@ -43,7 +43,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `mad_fast` | 0 disables the immediate unactivated identity reply to apsd. Default 1. |
 | `metal_memoryless` | 0 disables the Metal memoryless render-target capability. Default 1. |
 | `munch_cc_trace` | 1 logs which CommCenter XPC requests each client sends and the shape of each answer (class or nil, error code; never a value), for the first few calls of each. Default 0. |
-| `munch_cell` | 1 turns on the tested cellular profile in one switch (as alioth's dualsim=1): SIM, signal, SMS, calls and airplane mode through the X55 and the stock CommCenter (impl2), modem NV writes guarded; an argument also given on the line keeps its own value. Default 0. |
+| `munch_cell` | 1 turns on the tested cellular profile in one switch (as alioth's dualsim=1): SIM (one SIM, as on alioth; munch_dsds=1 adds the second), the stock Cellular page, signal, SMS, calls and airplane mode through the X55 and the stock CommCenter (impl2), modem NV writes guarded; an argument also given on the line keeps its own value. Default 0. |
 | `munch_dsds` | 1 turns on dual SIM (as alioth's dualsim=1): the CommCenter DSDS shim, dual SIM capability, a stable label per slot and the second SIM's GW session; 2 also logs CommCenter's label probes; default 0, one SIM. |
 | `nfc` | 0 disables NFC, 1 runs the NCI handshake, and 2 starts the reader. Default 0 on Munch. |
 | `nfc_poll_v` | 1 adds diagnostic NFC-V polling with nfc=2. Default 0. |
