@@ -85,6 +85,7 @@
 #                      MUNCH_BT_AUDIO=1  stage the stock Bluetooth HAL for munch_bt_audio=1 in RAM boots.
 #                      MUNCH_ABM_LOG=1   with MUNCH_COMMCENTER=1, CommCenter/ABM os_log to the console, masked
 #                                   (com.hakios.abm-log tails /private/var/log/abm). Off by default.
+#                      MUNCH_ABM_LOG_ALL=1  with MUNCH_ABM_LOG=1, every line of it, not only the baseband ones
 #                      MODEM=1      stage checked local MPSS firmware in system.apfs /fw on Redwood.
 #                                   This does not start the modem; the XNU MPSS driver is still required.
 #   system.apfs      the system image, the root filesystem (the resident RAM disk, /dev/md0), an

@@ -343,6 +343,9 @@ def stage_munch_commcenter():
             'StandardOutPath': '/dev/console',
             'StandardErrorPath': '/dev/console',
         }
+        # MUNCH_ABM_LOG_ALL=1 (build): forward every line of the daemons' logs, masked, not only the baseband ones
+        if os.environ.get('MUNCH_ABM_LOG_ALL') == '1':
+            job['EnvironmentVariables'] = {'MUNCH_ABM_LOG_ALL': '1'}
         target = f'{dest}/com.hakios.abm-log.plist'
         with open(target, 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
