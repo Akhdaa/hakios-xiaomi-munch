@@ -2293,13 +2293,16 @@ display_link_rates(void)
  * set. Reduce Transparency puts plain colours where CoreAnimation would blur what is behind (the dock, folders, an
  * application opening over the home screen): the blurs are what the GPU spends most of an application's opening on.
  */
-/* Ported from xiongnemo/hakios-alioth 6578686 overlays/userland/src/inject_sb.c. */
+/* Ported from xiongnemo/hakios-alioth 6578686 overlays/userland/src/inject_sb.c.
+ * Munch: Settings' Tap to Wake is on by default (the kernel's touch_wake=3 follows it); tap_to_wake=0 seeds it off,
+ * tap_to_wake=1 leaves iOS's own value. A value already saved is kept. */
 static void
 tap_to_wake_default(void)
 {
 	char args[2048] = "";
 	size_t size = sizeof(args) - 1;
 	CFPropertyListRef value;
+	Boolean on;
 
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (!boot_arg(args, "hw=munch") || boot_arg(args, "tap_to_wake=1"))) {
 		return;
@@ -2309,10 +2312,11 @@ tap_to_wake_default(void)
 		CFRelease(value);
 		return;
 	}
-	CFPreferencesSetAppValue(CFSTR("SBSupportTapToWake"), kCFBooleanFalse, CFSTR("com.apple.springboard"));
+	on = !boot_arg(args, "tap_to_wake=0");
+	CFPreferencesSetAppValue(CFSTR("SBSupportTapToWake"), on ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("com.apple.springboard"));
 	CFPreferencesAppSynchronize(CFSTR("com.apple.springboard"));
-	say("hakios: Tap to Wake off by default (SBSupportTapToWake was not set: written false; tap_to_wake=1 keeps "
-	    "iOS's own)\n");
+	say("hakios: Tap to Wake %s by default (SBSupportTapToWake was not set: written %s; tap_to_wake=0 off, "
+	    "tap_to_wake=1 keeps iOS's own)\n", on ? "on" : "off", on ? "true" : "false");
 }
 
 static void

@@ -51,7 +51,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `prox` | 1 looks up SEE proximity and enables HID proximity if the service is available. Default 0. |
 | `sensor_dark` | 1 samples orientation and light once per second while blanked. Default 0. |
 | `surf_events` | 1 enables MiniIOSurface shared events and listener delivery. Default 0. |
-| `tap_to_wake` | 1 retains the iOS initial setting. By default Munch seeds the switch off if it has no saved value. |
+| `tap_to_wake` | 0 seeds the switch off, 1 retains the iOS initial setting. By default Munch seeds the switch on if it has no saved value. |
 | `touch_crc0` | 1 accepts complete zero-CRC FT3658U frames. 2 also tries shifted or idle-tail frames. Default 0. |
 | `touch_dark_stop` | 1 pauses FT3658U reports while blanked and touch detection is disabled. Default 0. |
 | `touch_dummy` | Override the number of SPI dummy bytes in FT3658U report reads. Default 3. |

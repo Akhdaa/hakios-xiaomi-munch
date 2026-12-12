@@ -676,7 +676,7 @@ SWITCHER_WALLPAPER	arg	switcher_wallpaper	User space	u	inject_sb.c
 SYSSLEEP	arg	syssleep	Touch and buttons	k	(patch),GenericARMPE.cpp,hakios.buttons.c,hakios.cpufreq.c	
 SYSTRACE	arg	systrace	CPU, memory and boot	k	(patch),user_exception_trace.c	
 SYSTRACE_NAME	arg	systrace_name	CPU, memory and boot	k	(patch)	
-TAP_TO_WAKE	arg	tap_to_wake	User space	u	inject_sb.c	1 retains the iOS initial setting. By default Munch seeds the switch off if it has no saved value.
+TAP_TO_WAKE	arg	tap_to_wake	User space	u	inject_sb.c	0 seeds the switch off, 1 retains the iOS initial setting. By default Munch seeds the switch on if it has no saved value.
 TCP_LOG	arg	tcp_log	CPU, memory and boot	k	loader_return.c	
 TEL_OLD	arg	tel_old	User space	u	hk_telephony.m	
 TEST_HANG	arg	test_hang	CPU, memory and boot	k	loader_return.c	
