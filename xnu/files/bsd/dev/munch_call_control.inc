@@ -119,22 +119,35 @@ mca_worker(__unused void *arg, __unused wait_result_t result)
 	const unsigned volume = options.volume;
 
 
-	struct mca_reply mailbox;
-	int error = ENXIO;
-	for (unsigned try = 0; try < 5 && !__atomic_load_n(&mca_stop, __ATOMIC_ACQUIRE); try++) {
-		error = munch_call_apr(9, MCA_MAILBOX_PORT, 0, 0x1333b, &voice_mailbox_config,
-		    sizeof(voice_mailbox_config), &mailbox);
-		if (error == 0) break;
-		delay_for_interval(200, NSEC_PER_MSEC);
-	}
-	MCA_LOG("mailbox rc=%d stage=%u\n", error, stage);
-	fault = error != 0;
+	/* The mailbox is set up as soon as the link is (alioth's voice_mailbox_early=1, which call audio needs). The DSP may
+	 * not answer yet: as alioth's full8, try again about once a second, up to 60 attempts, and once more when a call
+	 * starts; a failed attempt no longer leaves the worker idle until reboot. */
+	bool mailbox_ready = false;
+	unsigned mailbox_attempts = 0;
+	uint64_t mailbox_next = 0;
+	uint32_t mailbox_call = 0;
+	int error = 0;
 	while (!__atomic_load_n(&mca_stop, __ATOMIC_ACQUIRE)) {
 		lck_mtx_lock(&mca_lock);
 		typeof(mca_call) call = mca_call;
 		lck_mtx_unlock(&mca_lock);
 		error = 0;
-		if (stage >= 2 && !fault && call.generation != attempted) {
+		const bool call_try = stage >= 2 && call.generation && call.generation != attempted && call.generation != mailbox_call;
+		if (!mailbox_ready && (call_try || (mailbox_attempts < 60 && mach_absolute_time() >= mailbox_next))) {
+			if (call_try) mailbox_call = call.generation;
+			struct mca_reply mailbox;
+			error = munch_call_apr(9, MCA_MAILBOX_PORT, 0, 0x1333b, &voice_mailbox_config,
+			    sizeof(voice_mailbox_config), &mailbox);
+			mailbox_attempts++;
+			mailbox_ready = error == 0;
+			if (mailbox_ready || mailbox_attempts <= 3 || mailbox_attempts % 10 == 0 || mailbox_attempts == 60) {
+				MCA_LOG("mailbox attempt %u rc=%d stage=%u\n", mailbox_attempts, error, stage);
+			}
+			nanoseconds_to_absolutetime(NSEC_PER_SEC, &mailbox_next);
+			mailbox_next += mach_absolute_time();
+			error = 0;
+		}
+		if (stage >= 2 && !fault && mailbox_ready && call.generation != attempted) {
 			if (mca_session.route) munch_call_route_quiet();
 			error = mca_session_stop();
 			attempted = call.generation;
