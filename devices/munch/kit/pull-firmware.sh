@@ -136,16 +136,30 @@ if [ "${#needed[@]}" -gt 0 ]; then
 	echo "pull-firmware: $("$A" shell getprop ro.build.version.incremental | tr -d '\r') on a munch"
 fi
 
+# A root tar stream from the phone into FILE. exec-out carries the bytes raw (adb shell, even with -T, has
+# mangled them on Windows: "tar: Skipping to next header"), and the phone's own tar messages stay out of the
+# stream. The stream is checked before it is unpacked; a broken one says what came instead.
+fetch_tar() { # FILE SCRIPT
+	local file=$1 script=$2
+	"$A" exec-out "su -c '$script'" > "$file" || return 1
+	[ -s "$file" ] || return 0
+	if ! tar -tf "$file" > /dev/null 2>&1; then
+		echo "pull-firmware: the phone's tar stream is broken ($(wc -c < "$file") bytes; it starts:" \
+		    "$(head -c 120 "$file" | tr -c '[:print:]' '.'))" >&2
+		return 1
+	fi
+}
 rtar() { # DIR TO PATTERNS: unpack a root tar stream from the phone.
 	local dir=$1 to=$2 patterns=$3
 	mkdir -p "$to"
-	# shell -T keeps the stream binary and reports errors from the phone's tar.
-	"$A" shell -T "su -c 'cd $dir && tar -cf - $patterns'" | tar -C "$to" -xf -
+	fetch_tar "$tmp/group.tar" "cd $dir && tar -cf - $patterns 2>/dev/null" || return 1
+	[ -s "$tmp/group.tar" ] || { echo "pull-firmware: nothing of '$patterns' in $dir" >&2; return 1; }
+	tar -C "$to" -xf "$tmp/group.tar"
 }
 optional_rtar() {
 	local dir=$1 to=$2 patterns=$3
 	# No match is valid for optional blobs. A failed adb transfer must still fail the group.
-	"$A" shell -T "su -c '[ -d $dir ] || exit 0; cd $dir || exit 1; set --; for f in $patterns; do if [ -e \"\$f\" ] || [ -L \"\$f\" ]; then set -- \"\$@\" \"\$f\"; fi; done; if [ \"\$#\" -gt 0 ]; then tar -cf - \"\$@\"; fi'" > "$tmp/optional.tar"
+	fetch_tar "$tmp/optional.tar" "[ -d $dir ] || exit 0; cd $dir || exit 1; set --; for f in $patterns; do if [ -e \"\$f\" ] || [ -L \"\$f\" ]; then set -- \"\$@\" \"\$f\"; fi; done; if [ \"\$#\" -gt 0 ]; then tar -cf - \"\$@\" 2>/dev/null; fi" || return 1
 	if [ -s "$tmp/optional.tar" ]; then
 		mkdir -p "$to"
 		tar -C "$to" -xf "$tmp/optional.tar"
