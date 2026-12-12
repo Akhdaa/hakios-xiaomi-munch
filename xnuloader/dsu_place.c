@@ -4,10 +4,15 @@
 #include <stdint.h>
 #include "dsu_sha256.h"
 
-#define DSU_MAX_EXTENTS 4096
+/*
+ * (from xiongnemo/hakios-alioth 5e6f66a, issue #8) 4096 until 2026-12-12: MIUI's gsi_tool / libfiemap can lay a large
+ * userdata_gsi out in more (7692 extents for 48 GiB there), and it was refused, so /private/var stayed in memory. 16384
+ * is the value tested on alioth. The metadata window grows with it: 16384 extents are 384 KiB of lp_metadata tables.
+ */
+#define DSU_MAX_EXTENTS 16384
 #define DSU_BLOCK 4096u
 #define DSU_SECTOR 512u
-#define DSU_MAP_WINDOW (DSU_BLOCK + 128u * 1024)
+#define DSU_MAP_WINDOW (DSU_BLOCK + 512u * 1024)
 #define DSU_SYSTEM_BYTES (4ULL << 30)
 #define DSU_MIN_DATA (12ULL << 30)
 #define DSU_DEVICE_NAME 36

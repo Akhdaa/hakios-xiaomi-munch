@@ -305,8 +305,12 @@ static TUNABLE(uint32_t, gWrapImport, "gpu_wrap", 0);
  * surfaces to pushing them -- 3-5 GB in 5 s in home flicks, Control Center and the app switcher on the 4 ms rule. They
  * are pictures (decoded images, the apps' snapshots) seldom drawn again; one drawn again without a seed shows that
  * much later at most. 0: gpu_push_ms's.
+ *
+ * (2026-12-12, from xiongnemo/hakios-alioth 33ef057) 100 is the default there after 8 census boots: ~90 % fewer cache
+ * pushes in home, Control Center and the switcher, backboardd's kernel share -3..-6 points, frames unchanged.
+ * gpu_wrap_ms=0: as before.
  */
-static TUNABLE(uint32_t, gWrapAgainMs, "gpu_wrap_ms", 0);
+static TUNABLE(uint32_t, gWrapAgainMs, "gpu_wrap_ms", 100);
 
 /*
  * (11-19) fb_swap_async=1 (MiniIOMobileFramebuffer.cpp): CoreAnimation is back from SwapEnd before the GPU has drawn its
