@@ -9934,6 +9934,65 @@ x55_data_start(uint64_t until, bool ipv6, uint8_t subscription)
 	return 0;
 }
 
+/*
+ * The X55's own GNSS: a QMI LOC client (service 0x10) on the mission's QRTR, run by loc_tick(). Both
+ * transports open it here: the mission thread (impl1) and the alternate clients beside stock
+ * CommCenter's bridge (impl2, munch_alt_clients_online), which had no LOC client before.
+ */
+static void
+x55_loc_open(void)
+{
+	uint32_t loc_enabled = 0, seed_auth = 0;
+	uint32_t assist = 0, use_xtra = 1, use_time = 1, part_size = XTRA_PART_MAX, xtra_msg = 0;
+
+	if (loc.client != NULL) return;
+	PE_parse_boot_argn("munch_modem_loc", &loc_enabled, sizeof(loc_enabled));
+	PE_parse_boot_argn("gnss_seed_auth", &seed_auth, sizeof(seed_auth));
+	/* munch_modem_assist=1  Enables XTRA and UTC injection with munch_modem_loc. */
+	PE_parse_boot_argn("munch_modem_assist", &assist, sizeof(assist));
+	if (assist != 0 && loc_enabled != 0) {
+		/* munch_modem_xtra=0  Skips predicted orbit upload when assistance is enabled. */
+		PE_parse_boot_argn("munch_modem_xtra", &use_xtra, sizeof(use_xtra));
+		/* munch_modem_time=0  Skips both calendar and network UTC injection when assistance is enabled. */
+		PE_parse_boot_argn("munch_modem_time", &use_time, sizeof(use_time));
+		/* munch_modem_xtra_part=NNN  Sets the size of each orbit part (64–1024 bytes). */
+		PE_parse_boot_argn("munch_modem_xtra_part", &part_size, sizeof(part_size));
+		/* munch_modem_xtra_msg=0x35  Forces LOC orbit message 0x35 (0xa7 also supported). */
+		PE_parse_boot_argn("munch_modem_xtra_msg", &xtra_msg, sizeof(xtra_msg));
+	}
+	if (loc_enabled == 0) return;
+	loc.client = x55_qrtr_open(loc_receive, loc_server, NULL);
+	if (loc.client == NULL) {
+		gnss_set_state(GNSS_ENDED);
+		return;
+	}
+	lck_mtx_lock(&gnss_lock);
+	seed_allowed = seed_auth != 0;
+	time_allowed = assist != 0 && use_time != 0;
+	if (assist != 0 && use_xtra != 0) {
+		xtra.enabled = true;
+		xtra.part_size = part_size >= 64 && part_size <= XTRA_PART_MAX ? part_size : XTRA_PART_MAX;
+		if (xtra_msg == LOC_INJECT_PREDICTED || xtra_msg == LOC_INJECT_XTRA_DATA) {
+			xtra.forced_msg = (uint16_t)xtra_msg;
+		}
+		xtra.state = GNSS_XTRA_WAITING;
+	}
+	lck_mtx_unlock(&gnss_lock);
+	gnss_set_state(GNSS_WAITING);
+	(void)x55_qrtr_lookup(loc.client, 0x10, 0, 0);
+}
+
+/* The client's end when the link is gone without a goodbye (impl2's munch_alt_clients_lost). */
+static void
+x55_loc_lost(void)
+{
+	if (loc.client == NULL) return;
+	loc.port = 0;
+	loc.pending = 0;
+	loc.client = NULL;
+	gnss_set_state(GNSS_ENDED);
+}
+
 #include <sys/hakios.munch_sdx55_ims.h>
 
 /*
@@ -9970,7 +10029,7 @@ munch_alt_clients_server(bool arrived, uint32_t service, uint32_t instance, uint
 	unsigned free_slot = UINT_MAX;
 	if (service != 1 && service != 2 && service != 3 && service != 11 && service != WMS_SERVICE &&
 	    service != VOICE_SERVICE && service != IMSS_SERVICE && service != IMSA_SERVICE && service != 0x1a &&
-	    service != SDX55_DSD_SERVICE)
+	    service != SDX55_DSD_SERVICE && service != 0x10)
 		return;
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		if (!qrtr_servers[i].there) {
@@ -10027,6 +10086,7 @@ munch_alt_clients_online(bool published)
 	dms_port = x55_qrtr_open(dms_receive, dms_server, NULL);
 	(void)x55_qrtr_lookup(dms_port, 2, 0, 0);
 	x55_sim_open();
+	x55_loc_open();
 	PE_parse_boot_argn("munch_modem_data", &x55_data_enabled, sizeof(x55_data_enabled));
 	PE_parse_boot_argn("munch_modem_sms", &sms, sizeof(sms));
 	PE_parse_boot_argn("munch_modem_voice", &voice, sizeof(voice));
@@ -10085,6 +10145,7 @@ munch_alt_clients_lost(void)
 	lck_mtx_unlock(&x55_sms_lock);
 	x55_sms_reset();
 	x55_voice_reset();
+	x55_loc_lost();
 	dms_leave();
 	dms_node = 0;
 	dms_port = NULL;
@@ -10179,6 +10240,7 @@ munch_alt_clients_tick(void)
 		x55_sim_tick(now);
 		alt_clients.next_sim = now + 50 * NSEC_PER_MSEC;
 	}
+	if (loc.client != NULL) loc_tick(now);
 	if (!x55_rpc.client) return;
 	if (alt_clients.sms) x55_sms_tick(now, UINT64_MAX);
 	if (alt_clients.voice && dms_mode == 0) {
@@ -10310,8 +10372,7 @@ static bool
 x55_mission(void)
 {
 	uint32_t seconds = x55_sim_profile ? 0 : 240;
-	uint32_t telephony = 0, loc_enabled = 0, seed_auth = 0, idle_ms = 0;
-	uint32_t assist = 0, use_xtra = 1, use_time = 1, part_size = XTRA_PART_MAX, xtra_msg = 0;
+	uint32_t telephony = 0, idle_ms = 0;
 	uint32_t ipv6 = 0, sms = 0, voice = 0, voice_audio = 0;
 	uint32_t cc = 0, baseband = 0, mode = 0;
 	bool cc_attempted = false;
@@ -10352,20 +10413,6 @@ x55_mission(void)
 	unsigned call_stage = munch_call_stage();
 	bool call_sat = munch_call_sat_enabled();
 	voice_audio = voice_audio == 1 && voice == 1 && call_stage == 0;
-	PE_parse_boot_argn("munch_modem_loc", &loc_enabled, sizeof(loc_enabled));
-	PE_parse_boot_argn("gnss_seed_auth", &seed_auth, sizeof(seed_auth));
-	/* munch_modem_assist=1  Enables XTRA and UTC injection with munch_modem_loc. */
-	PE_parse_boot_argn("munch_modem_assist", &assist, sizeof(assist));
-	if (assist != 0 && loc_enabled != 0) {
-		/* munch_modem_xtra=0  Skips predicted orbit upload when assistance is enabled. */
-		PE_parse_boot_argn("munch_modem_xtra", &use_xtra, sizeof(use_xtra));
-		/* munch_modem_time=0  Skips both calendar and network UTC injection when assistance is enabled. */
-		PE_parse_boot_argn("munch_modem_time", &use_time, sizeof(use_time));
-		/* munch_modem_xtra_part=NNN  Sets the size of each orbit part (64–1024 bytes). */
-		PE_parse_boot_argn("munch_modem_xtra_part", &part_size, sizeof(part_size));
-		/* munch_modem_xtra_msg=0x35  Forces LOC orbit message 0x35 (0xa7 also supported). */
-		PE_parse_boot_argn("munch_modem_xtra_msg", &xtra_msg, sizeof(xtra_msg));
-	}
 	PE_parse_boot_argn("munch_modem_secs", &seconds, sizeof(seconds));
 	PE_parse_boot_argn("munch_modem_telephony", &telephony, sizeof(telephony));
 	hakios_idle_arg("mdm_idle", &idle_ms, HAKIOS_IDLE_MDM);
@@ -10409,27 +10456,7 @@ x55_mission(void)
 	} else if (hakios_nas_client_open(&x55_nas, &x55_qrtr_ops, x55_nas_changed, NULL) == 0) {
 		nas_open = true;
 	}
-	if (loc_enabled != 0) {
-		loc.client = x55_qrtr_open(loc_receive, loc_server, NULL);
-		if (loc.client != NULL) {
-			lck_mtx_lock(&gnss_lock);
-			seed_allowed = seed_auth != 0;
-			time_allowed = assist != 0 && use_time != 0;
-			if (assist != 0 && use_xtra != 0) {
-				xtra.enabled = true;
-				xtra.part_size = part_size >= 64 && part_size <= XTRA_PART_MAX ? part_size : XTRA_PART_MAX;
-				if (xtra_msg == LOC_INJECT_PREDICTED || xtra_msg == LOC_INJECT_XTRA_DATA) {
-					xtra.forced_msg = (uint16_t)xtra_msg;
-				}
-				xtra.state = GNSS_XTRA_WAITING;
-			}
-			lck_mtx_unlock(&gnss_lock);
-			gnss_set_state(GNSS_WAITING);
-			(void)x55_qrtr_lookup(loc.client, 0x10, 0, 0);
-		} else {
-			gnss_set_state(GNSS_ENDED);
-		}
-	}
+	x55_loc_open();
 	if (x55_data_enabled != 0 || telephony != 0 || sms == 1 || voice == 1) {
 		x55_rpc.client = x55_qrtr_open(x55_rpc_receive, x55_rpc_server, NULL);
 		x55_rpc.voice_details = voice == 1;

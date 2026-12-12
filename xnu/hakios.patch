@@ -3946,7 +3946,8 @@ index c94c0eb..ea731cb 100644
 +static const char munch_cell_profile[] =
 +    "munch_modem=7 munch_modem_sim=1 munch_commcenter=0 munch_modem_data=1 munch_modem_sms=1 munch_modem_voice=1 "
 +    "munch_modem_impl=2 baseband=1 airplane=1 munch_modem_voice_audio=1 munch_modem_cold=2 "
-+    "wds_apn_local=1 bb_state=1 munch_abm_nv_guard=1 munch_bb_dt=1";
++    "wds_apn_local=1 bb_state=1 munch_abm_nv_guard=1 munch_bb_dt=1 "
++    "munch_modem_loc=1 munch_modem_assist=1 gnss_seed_auth=30";
 +
 +/*
 + * The POCO F4's daily defaults, as xiongnemo/hakios-alioth's pe_bootargs.c k40_defaults are the K40's (2026-12-02, the

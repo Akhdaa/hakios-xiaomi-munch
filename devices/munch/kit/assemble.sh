@@ -505,7 +505,7 @@ fi
 	fi
 	# The system image cache does not track apps/ or SLPI firmware as inputs.
 	cd "$ROOT/userland" && env HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 INCLUDE_WIFI_NETWORK="$wifi_file" \
-		MUNCH_BT_AUDIO="$bt_audio" MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 WIFI_AUTOJOIN="$wifi_file" WEATHER=1 \
+		MUNCH_BT_AUDIO="$bt_audio" MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 WIFI_AUTOJOIN="$wifi_file" WEATHER=1 GNSS=1 \
 		${seed_flags[@]+"${seed_flags[@]}"} ${cell_flags[@]+"${cell_flags[@]}"} bash build.sh
 ) > "$KIT/userland.log" 2>&1 ||
 	{ tail -30 "$KIT/userland.log"; die "the images were not made (log: $KIT/userland.log)"; }

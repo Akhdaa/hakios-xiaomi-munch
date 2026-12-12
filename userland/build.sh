@@ -847,10 +847,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 			echo "build.sh: locationd is missing. Refresh the system extraction with KEEP=1 sysimage/unpack.sh" >&2
 			exit 1
 		fi
-		if [ -n "$PREBUILT" ]; then
-			echo "build.sh: GNSS=1 requires the iOS 16.5 SDK build" >&2
-			exit 1
-		fi
+		# PREBUILT=1 (a kit): dyn takes the kit's signed gnss_feed and loc_enable; ldid re-signs them the same way
 		for tool in gnss_feed loc_enable; do
 			$DYN -fobjc-arc -framework Foundation -framework CoreLocation -o "obj/$tool" "src/$tool.m"
 			"${LDID:-ldid}" "-Ssrc/$tool.entitlements" "obj/$tool"
