@@ -216,6 +216,19 @@ static void wait_for_modem(bool native_pci)
             munch_commcenter_console(line);
             return;
         }
+        /* munch_commcenter=0: the kernel runs data and never sets munch_commcenter_online.
+         * Let CommCenter start anyway, so its CoreTelephony services (the Cellular Data switch,
+         * answered by munch_commcenter_state.m) are there; ABM is not attached below. */
+        int owner = 0;
+        size = sizeof(owner);
+        if (native_pci && sysctlbyname("kern.hakios.munch_data_owner", &owner, &size, NULL, 0) == 0 &&
+            size == sizeof(owner) && owner == 1) {
+            char line[112];
+            snprintf(line, sizeof(line), "Munch ABM: kernel owns cellular data, CommCenter starts after %llu ms\n",
+                (unsigned long long)elapsed_ms);
+            munch_commcenter_console(line);
+            return;
+        }
         if (error != 0 && !reported_sysctl) {
             reported_sysctl = true;
             munch_commcenter_console("Munch ABM: readiness sysctl unavailable, waiting\n");

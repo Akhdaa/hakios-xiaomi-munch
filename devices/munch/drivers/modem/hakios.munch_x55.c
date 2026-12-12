@@ -7898,7 +7898,8 @@ x55_data_request(__unused struct sysctl_oid *oid, __unused void *arg1, __unused 
 		const char *identity = cs_identity_get(req->p);
 
 		if (identity == NULL || !csproc_get_platform_binary(req->p) ||
-		    (strcmp(identity, "com.apple.Preferences") != 0 && strcmp(identity, "com.apple.springboard") != 0)) {
+		    (strcmp(identity, "com.apple.Preferences") != 0 && strcmp(identity, "com.apple.springboard") != 0 &&
+		    strcmp(identity, "com.apple.coretelephony") != 0)) {
 			return EPERM;
 		}
 	}
@@ -7924,10 +7925,25 @@ x55_data_status_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1, __u
 	return SYSCTL_OUT(req, &state, sizeof(state));
 }
 
+/* 1 once the modem path has decided that the kernel runs the data bearer itself (munch_commcenter=0),
+ * 0 for stock CommCenter's own bearer or before the decision. munch_commcenter_boot.c then stops
+ * waiting for munch_commcenter_online, and munch_commcenter_state.m answers stock CommCenter's
+ * Cellular Data switch from munch_data_request. */
+static int x55_cc_mode = -1;
+static int
+x55_data_owner_sysctl(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int owner = __atomic_load_n(&x55_cc_mode, __ATOMIC_ACQUIRE) == 0;
+
+	return SYSCTL_OUT(req, &owner, sizeof(owner));
+}
+
 SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_data_request, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, x55_data_request, "I", "Request an X55 data bearer");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_data_status, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, x55_data_status_sysctl, "I", "X55 data bearer state");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, munch_data_owner, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, x55_data_owner_sysctl, "I", "X55 data bearer run by the kernel");
 
 static uint8_t
 x55_packet_subscription(void)
@@ -9944,6 +9960,7 @@ munch_alt_clients_native(void)
 
 	hakios_munch_x55_sim_init();
 	alt_clients.native = cc == 1 && bb == 1 && x55_sim_profile && munch_commcenter_configured();
+	__atomic_store_n(&x55_cc_mode, alt_clients.native ? 1 : 0, __ATOMIC_RELEASE);
 	return alt_clients.native;
 }
 
@@ -10316,6 +10333,7 @@ x55_mission(void)
 	PE_parse_boot_argn("munch_modem", &mode, sizeof(mode));
 	cc = cc == 1 && baseband == 1 && mode == 7 && x55_sim_profile &&
 	    munch_commcenter_configured();
+	__atomic_store_n(&x55_cc_mode, cc ? 1 : 0, __ATOMIC_RELEASE);
 	PE_parse_boot_argn("munch_modem_sms", &sms, sizeof(sms));
 	PE_parse_boot_argn("munch_modem_voice", &voice, sizeof(voice));
 	PE_parse_boot_argn("munch_modem_voice_audio", &voice_audio, sizeof(voice_audio));

@@ -36,6 +36,7 @@
 #include <netinet/in.h>
 #include <sys/sysctl.h>
 #include <sys/hakios.munch_commcenter.h>
+#include <sys/hakios.munch_data.h>
 #include "munch_commcenter_slots.h"
 
 __attribute__((visibility("hidden"))) void munch_commcenter_console(const char *message);
@@ -161,6 +162,7 @@ typedef void (*ContextMethod)(id self, SEL name, id context, Result result);
 typedef void *MunchXPC;
 extern const char _xpc_type_dictionary, _xpc_type_bool, _xpc_type_uint64;
 extern uint64_t xpc_uint64_get_value(void *);
+extern bool xpc_bool_get_value(void *);
 extern void xpc_dictionary_set_uint64(void *, const char *, uint64_t);
 extern const void *xpc_get_type(MunchXPC);
 extern MunchXPC xpc_dictionary_create_reply(MunchXPC);
@@ -181,6 +183,76 @@ static const char valid_key[] = "kRadioModuleValid";
 static const char firmware_reply_key[] = "com.hakios.munch.firmware-reply";
 
 static const char dual_reply_key[] = "com.hakios.munch.dual-reply";
+static const char packet_reply_key[] = "com.hakios.munch.packet-reply";
+static const char packet_error_key[] = "com.hakios.munch.packet-error";
+
+/* munch_commcenter=0: the kernel runs the data bearer and stock CommCenter never brings its own
+ * radio up, so its legacy Cellular Data answers (Settings' switch, Control Center's) say "not
+ * capable" and its setter goes nowhere. While the kernel owns the bearer, answer kPacketGetProperty
+ * from munch_data_request and hand kPacketSetProperty[WithReply]'s kEnableCellularData to it. */
+static int read_int_sysctl(const char *name, int fallback)
+{
+    int value = 0;
+    size_t size = sizeof(value);
+    return sysctlbyname(name, &value, &size, NULL, 0) || size != sizeof(value) ? fallback : value;
+}
+
+static bool kernel_owns_data(void)
+{
+    return read_int_sysctl(MUNCH_DATA_OWNER, 0) == 1;
+}
+
+/* 0 when done, else the errno for the legacy reply's kError. */
+static int apply_data_setting(MunchXPC request)
+{
+    MunchXPC setting = xpc_dictionary_get_value(request, "kEnableCellularData");
+    if (!setting) setting = xpc_dictionary_get_value(request, "kEnableCellularDataEx");
+    if (!setting || xpc_get_type(setting) != &_xpc_type_bool) return EINVAL;
+    int enabled = xpc_bool_get_value(setting);
+    int error = sysctlbyname(MUNCH_DATA_REQUEST, NULL, NULL, &enabled, sizeof(enabled)) ? errno : 0;
+    cc_log("Munch CC state: cellular data %s from the legacy switch rc=%d\n", enabled ? "on" : "off", error);
+    return error;
+}
+
+static void supply_packet(MunchXPC reply)
+{
+    MunchXPC marker = xpc_dictionary_get_value(reply, packet_error_key);
+    if (marker && xpc_get_type(marker) == &_xpc_type_uint64) {
+        xpc_dictionary_set_uint64(reply, "kError", xpc_uint64_get_value(marker));
+        xpc_dictionary_set_value(reply, packet_error_key, NULL);
+        return;
+    }
+    int status = read_int_sysctl(MUNCH_DATA_STATUS, MUNCH_DATA_UNAVAILABLE);
+    bool requested = read_int_sysctl(MUNCH_DATA_REQUEST, 0) != 0;
+    bool capable = status != MUNCH_DATA_UNAVAILABLE;
+    xpc_dictionary_set_bool(reply, "kEnableCellularData", requested);
+    xpc_dictionary_set_bool(reply, "kEnableCellularDataEx", requested);
+    xpc_dictionary_set_bool(reply, "kCellularDataEnabled", requested);
+    xpc_dictionary_set_bool(reply, "kCellularDataCapable", capable);
+    xpc_dictionary_set_bool(reply, "kCellularDataDisallow", !capable);
+    static unsigned traced;
+    if (__atomic_fetch_add(&traced, 1, __ATOMIC_RELAXED) < 6)
+        cc_log("Munch CC state: legacy cellular data enabled %d capable %d (data state %d)\n",
+            requested, capable, status);
+}
+
+static bool take_packet_marker(MunchXPC reply)
+{
+    if (!reply || xpc_get_type(reply) != &_xpc_type_dictionary ||
+        !xpc_dictionary_get_bool(reply, packet_reply_key)) return false;
+    xpc_dictionary_set_value(reply, packet_reply_key, NULL);
+    return true;
+}
+
+/* kPacketSetProperty has no reply, so it never passes xpc_dictionary_create_reply: catch it
+ * where the legacy dispatcher reads the request name. Setting the same value twice is harmless. */
+static const char *track_request_name(MunchXPC message, const char *key)
+{
+    const char *value = xpc_dictionary_get_string(message, key);
+    if (value && key && !strcmp(key, "kRequest") && !strcmp(value, "kPacketSetProperty") && kernel_owns_data())
+        (void)apply_data_setting(message);
+    return value;
+}
 
 /* Trace the distinct legacy kRequest names CommCenter answers (names only). */
 static void trace_legacy_request(const char *name)
@@ -211,6 +283,12 @@ static MunchXPC track_firmware_reply(MunchXPC request)
          * CTXPCClientHandler selector. Mark the reply and fill it after the stock handler. */
         if (!strcmp(request_name, "kSubscriberGetDualSimCapability")) {
             xpc_dictionary_set_bool(reply, dual_reply_key, true);
+        }
+        if (!strcmp(request_name, "kPacketGetProperty") && kernel_owns_data()) {
+            xpc_dictionary_set_bool(reply, packet_reply_key, true);
+        } else if (!strcmp(request_name, "kPacketSetPropertyWithReply") && kernel_owns_data()) {
+            xpc_dictionary_set_uint64(reply, packet_error_key, (uint64_t)apply_data_setting(request));
+            xpc_dictionary_set_bool(reply, packet_reply_key, true);
         }
     }
     if (reply && xpc_dictionary_get_value(request, firmware_key)) {
@@ -301,6 +379,7 @@ static void supply_dual_capability(MunchXPC reply)
 
 static void send_firmware_reply(MunchXPC peer, MunchXPC reply)
 {
+    if (take_packet_marker(reply)) supply_packet(reply);
     if (take_firmware_marker(reply)) supply_firmware_version(reply);
     if (take_dual_marker(reply)) supply_dual_capability(reply);
     xpc_connection_send_message(peer, reply);
@@ -308,6 +387,14 @@ static void send_firmware_reply(MunchXPC peer, MunchXPC reply)
 
 static void handoff_firmware_reply(MunchXPC reply, dispatch_queue_t queue, dispatch_block_t handler)
 {
+    if (take_packet_marker(reply)) {
+        id retained_packet = (__bridge id)reply;
+        xpc_dictionary_handoff_reply(reply, queue, ^{
+            handler();
+            supply_packet((__bridge MunchXPC)retained_packet);
+        });
+        return;
+    }
     if (take_dual_marker(reply)) {
         id retained_dual = (__bridge id)reply;
         xpc_dictionary_handoff_reply(reply, queue, ^{
@@ -336,6 +423,7 @@ __attribute__((used, section("__DATA,__interpose"))) static const struct {
     {track_firmware_reply, xpc_dictionary_create_reply},
     {send_firmware_reply, xpc_connection_send_message},
     {handoff_firmware_reply, xpc_dictionary_handoff_reply},
+    {track_request_name, xpc_dictionary_get_string},
 };
 
 static BOOL read_cell(struct x55_sim_status *cell)
