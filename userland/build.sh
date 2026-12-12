@@ -222,6 +222,16 @@ if [ -z "$INJECT_SET" ] && [ -z "$FLASHBOOT" ]; then
 /redwood/lib/libhakios.search.dylib searchd
 /redwood/lib/libhakios.lsd.dylib lsd"
 fi
+if [ -z "$INJECT_SET" ] && [ "${APPLEID:-0}" = 1 ]; then
+	INJECT="$INJECT
+/redwood/lib/libhakios.anisette16.dylib akd
+/redwood/lib/libhakios.keychain16.dylib akd accountsd appleaccountd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored cdpd cloudd com.apple.sbd ProtectedCloudKeySyncing bird cloudphotod ckdiscretionaryd
+/redwood/lib/libhakios.appleaccount16.dylib accountsd appleaccountd Preferences AAUIFollowUpExtension AppleIDSettings AppleAccountUIService AppleIDSetupUIService
+/redwood/lib/libhakios.store16.dylib accountsd AppStore appstored amsaccountsd amsengagementd storekitd itunesstored
+/redwood/lib/libhakios.compat16.dylib AppStore appstored amsaccountsd installd
+/redwood/lib/libhakios.icloud16.dylib cdpd cloudd
+/redwood/lib/libhakios.apns16.dylib apsd"
+fi
 # Ported from xiongnemo/hakios-alioth 687ed2d, 309861a and 803ca79 overlays/userland/build.sh.
 if is_munch && [ -z "$FLASHBOOT" ] && [ -d "$DARWIN/rootfs/usr/lib" ]; then
 	DARWIN_JOBS="$DARWIN_JOBS com.apple.apsd com.apple.FileProvider"
@@ -503,6 +513,30 @@ if [ "$USB_IPHONE" = 1 ]; then
 	cp obj/libhakios.usbid.dylib root/lib/
 	install -m 0644 com.hakios.usbmux.plist com.hakios.usbsh.plist root/LaunchDaemons/
 	python3 mkusb-udid.py ../fw-usb/udid root/fw/usb-udid
+fi
+# APPLEID=1: Apple ID, iCloud and App Store sign-in without a Secure Enclave (src/appleid/: buhuo666/xiaomi-pad5-nabu-ipad-os's
+# common mainline, MIT), with the on-device anisette service src/munch_anisetted.mm (nx789j-hakios-ios26's redwood_anisetted,
+# MPL-2.0) over apple-auth and mbedTLS (tools/mk-appleid-deps.sh; FairPlay left out: MUNCH_FAIRPLAY=0)
+if [ "${APPLEID:-0}" = 1 ]; then
+	AID=${APPLEID_DEPS:-../xnu-deps/build/appleid}
+	[ -f "$AID/prefix/lib/libapple_auth.a" ] || { echo "build.sh: APPLEID=1 needs $AID (tools/mk-appleid-deps.sh)" >&2; exit 1; }
+	mkdir -p root/lib root/sbin root/share/appleid
+	for hook in akd16:anisette16 appleaccount16:appleaccount16 keychain16:keychain16 store16:store16 icloud16:icloud16 \
+	    apns16:apns16 compat16:compat16; do
+		$DYN -miphoneos-version-min=16.0 -fobjc-arc -dynamiclib -framework Foundation -framework Security -lobjc -lMobileGestalt \
+		    -Isrc/appleid -install_name "/redwood/lib/libhakios.${hook#*:}.dylib" \
+		    -o "obj/libhakios.${hook#*:}.dylib" "src/appleid/munch_${hook%%:*}.m"
+		cp "obj/libhakios.${hook#*:}.dylib" root/lib/
+	done
+	$DYN -miphoneos-version-min=16.0 -fobjc-arc -framework Foundation -lobjc -o obj/munch_anisetted_launch src/appleid/munch_anisetted_launch.m
+	xnu-clang++ -arch arm64 -isysroot "${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk" -miphoneos-version-min=16.0 -std=c++20 -fobjc-arc -O2 \
+	    -I"$AID/prefix/include" -I"$AID/apple-auth/include" -I"$AID/apple-auth/src" -o obj/munch_anisetted src/munch_anisetted.mm \
+	    "$AID/apple-auth/src/store/core.cpp" "$AID/prefix/lib/libapple_auth.a" "$AID/prefix/lib/libmbedtls.a" \
+	    "$AID/prefix/lib/libmbedx509.a" "$AID/prefix/lib/libmbedcrypto.a" -framework Foundation -framework Security -framework CoreFoundation
+	"${LDID:-ldid}" -S obj/munch_anisetted
+	install -m 0755 obj/munch_anisetted obj/munch_anisetted_launch root/sbin/
+	install -m 0644 org.munch.anisetted.plist root/LaunchDaemons/
+	cp src/appleid/LICENSE.nabu "$AID/apple-auth/LICENSE" root/share/appleid/ 2>/dev/null || true
 fi
 if [ "${MUNCH_PASSCODE:-0}" = 1 ]; then
 	mkdir -p root/lib
@@ -1034,7 +1068,11 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $DARWIN/rootfs.slt ] && VOLUME="--root-volume $DARWIN/rootfs.slt"
 	OSLOG_DEFAULT=com.apple.backboardd
-	[ -n "$DARWIN_JOBS" ] && USB_IPHONE="$USB_IPHONE" OSLOG=${OSLOG-"$OSLOG_DEFAULT"} OSLOG_DEBUG="${OSLOG_DEBUG:-}" ./mkjobs.py ${REST:+--rest} $VOLUME "${STAGED_JOBS[@]}" $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
+	# APPLEID=1: the App Store's engagement daemon is let through mkjobs' DENY (the nabu hooks expect it; without it
+	# the App Store asks com.apple.xpc.amsengagementd over and over and never shows its pages)
+	JOBS_ALLOW=${ALLOW:-}
+	[ "${APPLEID:-0}" = 1 ] && JOBS_ALLOW="$JOBS_ALLOW com.apple.amsengagementd"
+	[ -n "$DARWIN_JOBS" ] && ALLOW="$JOBS_ALLOW" USB_IPHONE="$USB_IPHONE" OSLOG=${OSLOG-"$OSLOG_DEFAULT"} OSLOG_DEBUG="${OSLOG_DEBUG:-}" ./mkjobs.py ${REST:+--rest} $VOLUME "${STAGED_JOBS[@]}" $DARWIN/rootfs root/LaunchDaemons $DARWIN_JOBS
 	if is_munch && [ "${LIVEFS:-0}" = 1 ] && [ -x root/bin/livefs_mounter ]; then
 		install -m 0644 com.apple.filesystems.livefileproviderd.livefs.plist \
 		    root/LaunchDaemons/com.apple.filesystems.livefileproviderd.plist
