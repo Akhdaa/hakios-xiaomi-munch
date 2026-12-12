@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -673,6 +674,28 @@ TEST(compiler_matches_the_stage_fixtures) {
         for (uint32_t i = 0; i < fbFs->stage.numInputs; i++) layer |= fbFs->stage.inputs[i].slot == 22;   // VARYING_SLOT_LAYER
         CHECK(!layer);
     }
+    // the same fetch compiled for a 4x target: txf_ms (isamm) of the sample the stage runs for, from a 2D multisample slot,
+    // the stage run once a sample -- not a 2D texel fetch at the pixel, which reads the samples side by side as pixels
+    {
+        std::vector<uint8_t> bc = bitcodeOf("tri_fb_fs");
+        std::string why;
+        std::shared_ptr<CompiledStage> s = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, 4);
+        CHECK(s != nullptr);
+        if (s == nullptr) std::printf("       tri_fb_fs for 4 samples: %s\n", why.c_str());
+        if (s) {
+            CHECK_EQ(uint32_t(s->stage.k.textures[0].fbTarget), 1u);
+            CHECK_EQ(uint32_t(s->stage.k.textures[0].dim), uint32_t(kTexDimMS));
+            CHECK_EQ(uint32_t(s->stage.perSamp), 1u);
+            CHECK(s->stage.sampleIdRegid != uint32_t(a6xx::kRegidNone));
+            CHECK(s->listing.find("isamm") != std::string::npos);
+            if (s->listing.find("isamm") == std::string::npos) std::printf("%s\n", s->listing.c_str());
+        }
+        std::shared_ptr<CompiledStage> one = bc.empty() ? nullptr : compileStage(bc.data(), bc.size(), &why, {}, 0, nullptr, 1);
+        if (one) {
+            CHECK_EQ(uint32_t(one->stage.k.textures[0].dim), uint32_t(kTexDim2D));
+            CHECK_EQ(uint32_t(one->stage.perSamp), 0u);
+        }
+    }
     // a framebuffer fetch beside the front end's null texture (CoreAnimation's fixed_frag_lph_cpf): the null slot sits
     // high in the table, and the fetch takes the lowest free slot, not one past the highest -- which ran past 16
     {
@@ -977,9 +1000,8 @@ TEST(compiler_link_refuses_what_the_first_draw_does_not_serve) {
     m->stage.fbRead = 1;   // a framebuffer fetch is the draw's to serve now (its slot is checked there): the pipeline links
     CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
-    m->stage.perSamp = 1;
-    CHECK(link(vs, m) == nullptr);
-    expectRefusal(why, "the fragment stage tri_flat_fs runs per sample: no multisampling is served");
+    m->stage.perSamp = 1;   // a stage that runs once a sample (one reading a multisample target): the draw sets PER_SAMP_MODE
+    CHECK(link(vs, m) != nullptr);
     m = copyOf(fs);
     m->stage.dualSrcBlend = 1;   // links: the draw takes the second colour as the blend's second source
     CHECK(link(vs, m) != nullptr);
@@ -1376,6 +1398,100 @@ TEST(a_stage_compiled_for_its_constant_buffer_reads_none_of_it) {
     CHECK(other != nullptr && other->listing.find("c0.x") != std::string::npos);
 }
 
+// What a stage's control flow depends on in its constant buffer, and a specialisation that folds that alone: tri_cloop_fs
+// adds the float4 at bytes 16 to 31 as many times as the uint at bytes 0 to 3 says. The loop's bound is a control byte,
+// the float4 is not; compiled for n = 3 with only the control bytes known, the stage reads the float4 from the buffer
+// (c1) and no longer the bound (c0.x) -- and two buffers that differ in the float4 alone are one stage in the cache.
+TEST(a_buffers_control_bytes_are_those_its_control_flow_reads) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: no control bytes said)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_cloop_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    std::vector<uint8_t> mask;
+    std::string why;
+    CHECK(knownBufferControlBytes(bc.data(), bc.size(), {}, 0, 32, &mask, &why));
+    if (mask.size() != 32) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    for (size_t i = 0; i < 32; i++) {
+        if (i < 4) CHECK_EQ(mask[i], 1u);
+        else CHECK_EQ(mask[i], 0u);
+    }
+    uint8_t bytes[32] = {};
+    const uint32_t n = 3;
+    const float a[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    memcpy(bytes, &n, 4);
+    memcpy(bytes + 16, a, 16);
+    KnownBuffer known;
+    known.binding = 0;
+    known.bytes.assign(bytes, bytes + 32);
+    known.fold = mask;
+    auto part = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+    CHECK(part != nullptr);
+    if (part == nullptr) {
+        std::printf("       %s\n", why.c_str());
+        return;
+    }
+    CHECK(part->listing.find("c1.") != std::string::npos || part->listing.find("c4") != std::string::npos);   // (the float4, read)
+    CHECK(part->listing.find("0x3e800000") == std::string::npos);                                                  // (not folded)
+    // every byte known, as before: nothing read at all
+    known.fold.clear();
+    auto whole = compileStage(bc.data(), bc.size(), &why, {}, 0, &known);
+    CHECK(whole != nullptr && whole->stage.k.constlen == 0);
+    // the cache's name: the float4 changed, the control bytes not -- one stage; the bound changed -- another
+    setenv("HAKIOS_METAL_CACHE_SEED", "/nonexistent", 1);
+    known.fold = mask;
+    const std::string first = stageCacheFileName(bc.data(), bc.size(), {}, 0, &known);
+    known.bytes[16] ^= 0x40;
+    CHECK(stageCacheFileName(bc.data(), bc.size(), {}, 0, &known) == first);
+    known.bytes[0] = 4;
+    CHECK(stageCacheFileName(bc.data(), bc.size(), {}, 0, &known) != first);
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+}
+
+// Three specialisations of one module at once, as the plug-in's three queues start them: one thread translates the
+// module and the two others wait for it and take copies (compiler.cpp: translatedAgain), and each comes out with its own
+// buffer's values -- a copy that carried another's folded values, or a thread that took a half-made one, would show
+// another's constant or none. (A constant the function does not declare makes the module's key one no test has used.)
+TEST(specialisations_of_one_module_at_once_each_fold_their_own_buffer) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: no specialisation ran)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_cflat_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    const FunctionConstants fresh = {FunctionConstant{97, 0x5eed}};
+    const float values[3] = {0.125f, 0.375f, 0.625f};
+    std::string listings[3];
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 3; i++) {
+        threads.emplace_back([&, i] {
+            const float c[4] = {values[i], values[i], values[i], 1.0f};
+            KnownBuffer known;
+            known.binding = 0;
+            known.bytes.assign(reinterpret_cast<const uint8_t*>(c), reinterpret_cast<const uint8_t*>(c) + 16);
+            std::string why;
+            auto st = compileStage(bc.data(), bc.size(), &why, fresh, 0, &known);
+            listings[i] = st != nullptr ? st->listing : "REFUSED: " + why;
+        });
+    }
+    for (auto& t : threads) t.join();
+    const char* hex[3] = {"0x3e000000", "0x3ec00000", "0x3f200000"};
+    const char* dec[3] = {"0.125000", "0.375000", "0.625000"};
+    for (int i = 0; i < 3; i++) {
+        CHECK(listings[i].find("c0.") == std::string::npos);
+        CHECK(listings[i].find(hex[i]) != std::string::npos || listings[i].find(dec[i]) != std::string::npos);
+        for (int j = 0; j < 3; j++) {
+            if (j != i) CHECK(listings[i].find(hex[j]) == std::string::npos && listings[i].find(dec[j]) == std::string::npos);
+        }
+    }
+}
+
 TEST(a_stage_compiled_without_the_preamble_is_taken_only_when_it_spills_less) {
     Kernel with{}, without{};
     with.pvtmemSize = 512, with.maxReg = 47;
@@ -1465,6 +1581,35 @@ TEST(a_stage_specialized_on_control_bytes_reuses_the_cache_when_color_changes) {
 // filed in the writable directory and comes back word for word; filed instead in a read-only seed directory (the
 // system image's, from an earlier boot) it is found there, after a seed that does not exist, and nothing is compiled
 // or written into the writable directory -- the window server's first minute without its 66 to 103 compiles
+// A stage that calls a visible function it only declares (linked_fs: `custom_fn.MTL_VISIBLE_FN_REF`, as RenderBox's
+// custom effects do) compiles with the function linked by its name, and is refused without it -- by that name, or
+// with only a function of another name linked. (components/metal/tools/air/linked_fs.ll runs it on softpipe with air_run.)
+TEST(a_stage_that_calls_a_function_it_only_declares_compiles_with_it_linked) {
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: nothing linked)\n");
+        return;
+    }
+    std::vector<uint8_t> fs = bitcodeOf("linked_fs"), fn = bitcodeOf("linked_fn");
+    CHECK(!fs.empty() && !fn.empty());
+    if (fs.empty() || fn.empty()) return;
+    std::string why;
+    CHECK(compileStage(fs.data(), fs.size(), &why) == nullptr);
+    CHECK(why.find("links as custom_fn") != std::string::npos);
+    {
+        LinkedScope scope({LinkedFunction{"custom_fn", fn}});
+        why.clear();
+        std::shared_ptr<CompiledStage> s = compileStage(fs.data(), fs.size(), &why);
+        CHECK(s != nullptr);
+        if (s == nullptr) std::printf("       %s\n", why.c_str());
+    }
+    {
+        LinkedScope scope({LinkedFunction{"other_fn", fn}});
+        why.clear();
+        CHECK(compileStage(fs.data(), fs.size(), &why) == nullptr);
+        CHECK(why.find("1 linked") != std::string::npos);
+    }
+}
+
 TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     if (!hasCompiler()) {
         std::printf("       (no compiler in this build: the cache did not run)\n");
@@ -1490,10 +1635,18 @@ TEST(a_compiled_stage_comes_back_from_the_cache_and_from_a_seed) {
     std::string why;
     setenv("HAKIOS_METAL_CACHE", writable.c_str(), 1);
     unsetenv("HAKIOS_METAL_CACHE_SEED");
+    // (asked for as the cache holds it alone -- compileStageCached, what a draw may wait for -- before it is there: nothing,
+    // and nothing compiled or filed)
+    CHECK(compileStageCached(bc.data(), bc.size()) == nullptr);
+    CHECK(files(writable).empty());
     auto first = compileStage(bc.data(), bc.size(), &why);
     CHECK(first != nullptr);
     const std::vector<std::string> filed = files(writable);
     CHECK_EQ(filed.size(), size_t(1));
+    {
+        auto cached = compileStageCached(bc.data(), bc.size());
+        CHECK(cached != nullptr && first != nullptr && cached->words == first->words);
+    }
     auto again = compileStage(bc.data(), bc.size(), &why);
     CHECK(again != nullptr && first != nullptr && again->words == first->words && again->stage.k.numWords == first->stage.k.numWords);
     if (filed.size() == 1) {
@@ -1610,4 +1763,78 @@ TEST(compiler_links_the_synthetic_pairs_by_slot_off_the_a650) {
     f->stage.totalIn = kMaxStageOutputs;
     CHECK(linkProgram(v, f, PixelFormat::kRGBA8Unorm, &why) == nullptr);
     expectRefusal(why, "the link holds 32 entries and has no room left for the position");
+}
+
+TEST(a_cached_stage_that_does_not_hold_together_is_compiled_again) {
+    // The cache's files are read back as they lie: a count that its file cannot hold (four billion words) was a vector
+    // resized to it before anything was checked, and a Stage past compileStage's limits (1000 inputs, which the draw
+    // walks in an array of 34) was handed to the draw. Each is compiled again now, as is a file that someone other than
+    // this user or root may write.
+    if (!hasCompiler()) {
+        std::printf("       (no compiler in this build: the cache did not run)\n");
+        return;
+    }
+    std::vector<uint8_t> bc = bitcodeOf("tri_flat_vs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    char base[] = "/tmp/hakios-metal-cache-test-XXXXXX";
+    CHECK(mkdtemp(base) != nullptr);
+    setenv("HAKIOS_METAL_CACHE", base, 1);
+    unsetenv("HAKIOS_METAL_CACHE_SEED");
+    std::string why;
+    auto first = compileStage(bc.data(), bc.size(), &why);
+    CHECK(first != nullptr);
+    std::string file;
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') file = std::string(base) + "/" + e->d_name;
+        }
+        closedir(dir);
+    }
+    CHECK(!file.empty());
+    // the file as compileStage wrote it, with N bytes at AT replaced
+    auto patched = [&](long at, const void* bytes, size_t n) {
+        FILE* f = fopen(file.c_str(), "r+b");
+        CHECK(f != nullptr);
+        if (f == nullptr) return;
+        CHECK(fseek(f, at, SEEK_SET) == 0);
+        CHECK_EQ(fwrite(bytes, 1, n, f), n);
+        fclose(f);
+    };
+    const long words = long(4 + sizeof(Stage));                       // (the magic, the Stage, then the words' count)
+    const long inputs = long(4 + offsetof(Stage, numInputs));
+    if (first != nullptr && !file.empty()) {
+        const uint32_t huge = 0xfffffff0u, many = 1000;
+        patched(words, &huge, 4);
+        auto a = compileStage(bc.data(), bc.size(), &why);
+        CHECK(a != nullptr && a->words == first->words);
+        patched(inputs, &many, 4);
+        auto b = compileStage(bc.data(), bc.size(), &why);
+        CHECK(b != nullptr && b->stage.numInputs == first->stage.numInputs && b->words == first->words);
+        // a stage with a name of its own, good in every other way, in a file others may write: not taken
+        auto c = compileStage(bc.data(), bc.size(), &why);   // (from the file written just now)
+        CHECK(c != nullptr && c->name == first->name);
+        // (the file ends with the name and the listing, each after its length)
+        struct stat st;
+        CHECK(stat(file.c_str(), &st) == 0);
+        const long at = long(st.st_size) - long(first->listing.size()) - 4 - long(first->name.size());
+        CHECK(!first->name.empty());
+        if (!first->name.empty()) {
+            const char other = first->name[0] == 'x' ? 'y' : 'x';
+            patched(at, &other, 1);
+            auto mine = compileStage(bc.data(), bc.size(), &why);
+            CHECK(mine != nullptr && mine->name != first->name);   // (this user's own file: taken, the name with it)
+            CHECK(chmod(file.c_str(), 0666) == 0);
+            auto open = compileStage(bc.data(), bc.size(), &why);
+            CHECK(open != nullptr && open->name == first->name);
+        }
+    }
+    unsetenv("HAKIOS_METAL_CACHE");
+    if (DIR* dir = opendir(base)) {
+        while (dirent* e = readdir(dir)) {
+            if (e->d_name[0] != '.') remove((std::string(base) + "/" + e->d_name).c_str());
+        }
+        closedir(dir);
+    }
+    rmdir(base);
 }

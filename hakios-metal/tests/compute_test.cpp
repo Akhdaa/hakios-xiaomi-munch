@@ -228,6 +228,10 @@ TEST(an_indirect_dispatch_reads_its_counts_when_it_runs) {
     auto past = r.queue->commandBuffer();
     CHECK(!past->dispatchIndirect(kernels::fill_id_air, *args, 56, local, b));
     CHECK(past->error().find("three words inside it") != std::string::npos);
+    // an offset a multiple of 4 whose +12 wraps past 2^64 back inside the buffer: refused, not read from before it
+    auto wrap = r.queue->commandBuffer();
+    CHECK(!wrap->dispatchIndirect(kernels::fill_id_air, *args, 0ull - 8, local, b));
+    CHECK(wrap->error().find("three words inside it") != std::string::npos);
 }
 
 TEST(a_dispatch_of_fill_id_holds_together_and_the_fake_does_not_run_it) {
@@ -306,8 +310,8 @@ TEST(a_constant_shorter_than_its_pushed_range_is_read_from_the_objects_pages) {
     // fill_id's constant is 4 bytes; ir3 pushes 64 (whole vec4, padded) and the GPU reads all of them. A 4-byte buffer
     // is still a whole page of GPU memory, so the read faults nothing and the dispatch goes: this is what Metal's
     // -setBytes:length:atIndex: binds, and the first refusal of it was measured on the phone, not on the GPU. The same
-    // range at the last 32 bytes of a page would run off the object: that is still refused, and the message says
-    // both numbers.
+    // range at the last 32 bytes of a page would run off the object: the CP is not let read past it, and the range is
+    // loaded from this processor instead -- the bound bytes, zeros for the padding -- so that the dispatch still goes.
     Rig r;
     auto out = buffer(r, 4096, 0);
     auto c = buffer(r, 4, 0x1234);
@@ -324,8 +328,17 @@ TEST(a_constant_shorter_than_its_pushed_range_is_read_from_the_objects_pages) {
     {
         auto page = buffer(r, 16384, 0x1234);   // exactly one page of GPU memory
         auto cb = r.queue->commandBuffer();
-        CHECK(!cb->dispatch(kernels::fill_id_air, kGroups16, local, {Binding{out.get(), 0}, Binding{page.get(), 16384 - 32}}));
-        CHECK(cb->error().find("reads 64 bytes at 0 of constant buffer 1; 32 are bound and 32 mapped") != std::string::npos);
+        CHECK(cb->dispatch(kernels::fill_id_air, kGroups16, local, {Binding{out.get(), 0}, Binding{page.get(), 16384 - 32}}));
+        CHECK(cb->error().empty());
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        bool direct = false;
+        for (const auto& l : r.fake->stats().lastDispatch.consts) {
+            direct = direct || (l.dstOffVec4 == 4 && l.units == 4 && l.direct);
+        }
+        CHECK(direct);
     }
 }
 
@@ -641,14 +654,25 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
         k.textures[0].isArray = 1;
         CHECK(has(refused(r, k, bind({}, {u32.get()})), "tex_fill addresses texture 0 as 2D array image; texture 0 is of type 2"));
         k = texFillLike();
-        k.textures[0].read = 1;   // read_write: a load needs read usage too
-        CHECK(has(refused(r, k, bind({}, {writeOnly.get()})), "texture 0 was made without shader-read usage; tex_fill loads from it"));
+        // read_write through a texture made write-only: served, as Apple's driver serves it (only Metal's validation
+        // layer holds a kernel to the usage)
+        k.textures[0].read = 1;
+        const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(k, groups, local, bind({}, {writeOnly.get()})));
+        if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
     }
     // a sampled texture with nothing at its index, or the wrong class or usage; the image at 0 is fine
     CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get()})), "tex_copy: no texture bound at index 1"));
     CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get(), nullptr})), "tex_copy: no texture bound at index 1"));
     CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get(), f32.get()})), "texture 1 is R32Float (float); tex_copy reads it as texture2d<uint>"));
-    CHECK(has(refused(r, texCopyLike(), bind({}, {u32.get(), writeOnly.get()})), "texture 1 was made without shader-read usage; tex_copy reads it"));
+    {
+        // (a read of a texture made without shader-read usage: served, as above)
+        const uint32_t groups[3] = {8, 4, 1}, local[3] = {8, 8, 1};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->dispatch(texCopyLike(), groups, local, bind({}, {u32.get(), writeOnly.get()})));
+        if (!cb->error().empty()) std::printf("       %s\n", cb->error().c_str());
+    }
     // a sampler the kernel names with nothing at its index
     CHECK(has(refused(r, texSampleLike(), bind({Binding{out.get(), 0}}, {rgba.get()})), "tex_sample_gid: no sampler bound at index 0"));
     CHECK(has(refused(r, texSampleLike(), bind({Binding{out.get(), 0}}, {rgba.get()}, {nullptr})), "tex_sample_gid: no sampler bound at index 0"));
@@ -657,17 +681,14 @@ TEST(a_texture_dispatch_that_does_not_fit_is_refused_before_anything_reaches_the
     // the kernel's own counts: NSAMP's 5 bits, UBO descriptors nobody binds, indices past the tables
     {
         Kernel k = texFillLike();
-        k.numSamp = 32;
-        CHECK(has(refused(r, k, bind({}, {u32.get()})), "tex_fill: numSamp 32 does not fit SP_CS_CONFIG.NSAMP's 5 bits (31 at most)"));
+        k.numSamp = 256;
+        CHECK(has(refused(r, k, bind({}, {u32.get()})), "tex_fill: numSamp 256 does not fit SP_CS_CONFIG.NTEX's 8 bits (255 at most)"));
         k = texFillLike();
         k.numUbos = 2;   // indexed constant buffers: UBO descriptors, the highest (1) refused for want of its buffer
         CHECK(has(refused(r, k, bind({}, {u32.get()})), "tex_fill: no buffer bound at index 1 (a constant buffer it indexes)"));
         k = texCopyLike();
-        k.numTextureSlots = 17;
-        CHECK(has(refused(r, k, bind({}, {u32.get(), u32.get()})), "tex_copy names texture or sampler indices past 15: the tables hold 16"));
-        k = texSampleLike();
-        k.samplerMask = 1u << 16;
-        CHECK(has(refused(r, k, bind({Binding{out.get(), 0}}, {rgba.get()}, {&s})), "tex_sample_gid names texture or sampler indices past 15"));
+        k.numTextureSlots = 33;
+        CHECK(has(refused(r, k, bind({}, {u32.get(), u32.get()})), "tex_copy names texture or sampler indices past 31: the tables hold 32"));
     }
     CHECK_EQ(r.fake->stats().submits, 0u);
 }
@@ -740,6 +761,72 @@ TEST(a_dispatch_of_an_image_only_kernel_puts_a_storage_descriptor_at_ibo_0_and_n
     s = dispatched(r, texFillLike(), bind({}, {wide.get()}));
     CHECK_EQ(s.dispatches, 2u);
     if (!s.lastDispatch.ibo.empty()) checkIs2d(s.lastDispatch.ibo[0], *wide, false);
+}
+
+TEST(an_image_at_a_run_time_mip_level_gets_a_descriptor_a_level_and_a_hole_past_the_last) {
+    // compute_bloom_down_sample_lod's shape: the image at [[texture(0)]] is stored into at a level the kernel computes,
+    // through the slots the front end made for it -- texture 1 its level 0, 2 its level 1, 3 its level 2, 4 the hole
+    // past them (air_image_level_slots) -- and the kernel indexes them by the level. Each slot must be that level of the
+    // texture bound at 0: its own address, size and pitch; a level the texture has not got, and the hole, the table's
+    // hole descriptor
+    Rig r;
+    TextureDesc d;
+    d.format = PixelFormat::kR32Uint;
+    d.width = 64;
+    d.height = 32;
+    d.mipLevels = 2;
+    d.usage = kTextureUsageRead | kTextureUsageWrite;
+    std::string why;
+    auto tex = Texture::make(*r.gpu, d, &why);
+    CHECK(tex != nullptr);
+    if (tex == nullptr) return;
+    Kernel k = kernelLike("tex_fill_lod", 0, 5, 5, 0, 0);
+    for (uint32_t s = 1; s <= 4; s++) {
+        k.textures[s] = image2dUint();
+        k.textures[s].levelOf = 1;
+        k.textures[s].level = s == 4 ? 0xff : uint8_t(s - 1);
+    }
+    FakeGpu::Stats st = dispatched(r, k, bind({}, {tex.get()}));
+    CHECK_EQ(st.dispatches, 1u);
+    CHECK_EQ(st.lastDispatch.ibo.size(), size_t(5));
+    if (st.lastDispatch.ibo.size() < 5) return;
+    using namespace a6xx;
+    auto base = [](const TexConst& c) {
+        return c.dword[4] | uint64_t(fieldOf(c.dword[5], A6XX_TEX_CONST_5_BASE_HI__MASK, A6XX_TEX_CONST_5_BASE_HI__SHIFT)) << 32;
+    };
+    checkIs2d(st.lastDispatch.ibo[1], *tex, false);
+    const TexConst& l1 = st.lastDispatch.ibo[2];
+    CHECK_EQ(base(l1), tex->levelAddress(1));
+    CHECK_EQ(fieldOf(l1.dword[1], A6XX_TEX_CONST_1_WIDTH__MASK, A6XX_TEX_CONST_1_WIDTH__SHIFT), 32u);
+    CHECK_EQ(fieldOf(l1.dword[1], A6XX_TEX_CONST_1_HEIGHT__MASK, A6XX_TEX_CONST_1_HEIGHT__SHIFT), 16u);
+    CHECK_EQ(fieldOf(l1.dword[2], A6XX_TEX_CONST_2_PITCH__MASK, A6XX_TEX_CONST_2_PITCH__SHIFT), uint32_t(tex->level(1).pitch));
+    // level 2 the texture has not got, and the hole: neither names the texture's memory
+    for (uint32_t s = 3; s <= 4; s++) {
+        const uint64_t at = base(st.lastDispatch.ibo[s]);
+        CHECK(at < tex->gpuAddress() || at >= tex->gpuAddress() + tex->buffer()->length());
+    }
+}
+
+TEST(a_kernel_samples_a_texture_past_slot_15_through_the_32_slot_tables) {
+    // vfx_hybrid_composite reads textures up to index 19: a kernel's tables hold 32 (a draw stage's keep 16). Slot 20's
+    // descriptor must be where the TP reads slot 20, the count must cover it, and the slots below it nobody addressed
+    // are the zero descriptor
+    Rig r;
+    auto rgba = texture(r, PixelFormat::kRGBA8Unorm, 16, 8);
+    auto out = buffer(r, 4096, 0);
+    Kernel k = kernelLike("tex_past_15", 1, 1, 22, 21, 1);
+    k.textures[20] = sampled2d(kElemFloat);
+    std::vector<const Texture*> textures(21, nullptr);
+    textures[20] = rgba.get();
+    Sampler s = sampler();
+    FakeGpu::Stats st = dispatched(r, k, bind({Binding{out.get(), 0}}, textures, {&s}));
+    CHECK_EQ(st.dispatches, 1u);
+    CHECK_EQ(st.lastDispatch.textureCount, 21u);
+    CHECK_EQ(st.lastDispatch.tex.size(), size_t(21));
+    if (st.lastDispatch.tex.size() == 21) {
+        checkIs2d(st.lastDispatch.tex[20], *rgba, true);
+        CHECK(allZero(st.lastDispatch.tex[19].dword, 16));
+    }
 }
 
 TEST(an_image_kernel_stores_into_a_2d_array_or_a_3d_texture_through_a_layered_descriptor) {
@@ -842,6 +929,43 @@ TEST(a_dispatch_of_tex_sample_gid_loads_the_sampler_it_was_given) {
     s = dispatched(r, texSampleLike(), bind({Binding{out.get(), 0}}, {tex.get()}, {&zero}));
     CHECK_EQ(s.dispatches, 2u);
     if (!s.lastDispatch.samp.empty()) CHECK_EQ(s.lastDispatch.samp[0].dword[0], 0x1b60u);
+}
+
+TEST(a_buffer_slot_the_kernel_declares_nothing_under_gets_a_hole_and_a_declared_one_unbound_is_refused) {
+    // compute_average_luma's shape: its constants at [[buffer(0)]] (a constant buffer: no SSBO), nothing at 1, its result
+    // at [[buffer(2)]]; ir3 counts SSBOs 0..2. CoreAnimation binds 0 and 2, and the dispatch was refused for 1 -- which
+    // the kernel never names. Those two get the hole descriptor; the result's slot left unbound is still a refusal.
+    Rig r;
+    Kernel k = kernelLike("luma_like", 3, 3, 1, 1, 1);
+    k.textures[0] = sampled2d(kElemFloat);
+    k.ssboUndeclared = 0x3;
+    auto in = texture(r, PixelFormat::kRGBA8Unorm, 64, 32, kTextureUsageRead);
+    auto out = buffer(r, 4096, 0);
+    Sampler smp = sampler();
+    Encoded e(r, k, kGroups8x4, kLocal8x8, bind({Binding{nullptr, 0}, Binding{nullptr, 0}, Binding{out.get(), 0}}, {in.get()}, {&smp}));
+    CHECK(e.ok);
+    if (!e.ok) std::fprintf(stderr, "       %s\n", e.error.c_str());
+    Raw raw(r);
+    CHECK_EQ(raw.submit(e.stream.words()), 0);
+    FakeGpu::Stats s = r.fake->stats();
+    CHECK_EQ(s.faults, 0u);
+    CHECK_EQ(s.lastDispatch.ibo.size(), size_t(3));
+    if (s.lastDispatch.ibo.size() == 3) {
+        using namespace a6xx;
+        auto base = [](const TexConst& d) {
+            return (d.dword[4] & A6XX_TEX_CONST_4_BASE_LO__MASK) |
+                   uint64_t(fieldOf(d.dword[5], A6XX_TEX_CONST_5_BASE_HI__MASK, A6XX_TEX_CONST_5_BASE_HI__SHIFT)) << 32;
+        };
+        CHECK_EQ(base(s.lastDispatch.ibo[0]), e.table->gpuAddress() + compute::kTableHoleAt);
+        CHECK_EQ(base(s.lastDispatch.ibo[1]), e.table->gpuAddress() + compute::kTableHoleAt);
+        CHECK_EQ(base(s.lastDispatch.ibo[2]), out->gpuAddress());
+    }
+    // the result's slot, which the kernel declares, left unbound: refused by name, as before
+    CHECK(has(refused(r, k, bind({}, {in.get()}, {&smp})), "luma_like: no buffer bound at index 2"));
+    // and a kernel made by hand, which says nothing of its slots, has every one of them its own
+    k.ssboUndeclared = 0;
+    CHECK(has(refused(r, k, bind({Binding{nullptr, 0}, Binding{nullptr, 0}, Binding{out.get(), 0}}, {in.get()}, {&smp})),
+              "luma_like: no buffer bound at index 0"));
 }
 
 TEST(an_image_slot_the_kernel_never_addresses_gets_a_hole_descriptor_over_the_table) {
@@ -1198,4 +1322,49 @@ TEST(a_kernel_longer_than_the_instruction_cache_gets_the_instrlen_workaround) {
         CHECK(f.ok);
         CHECK(f.findReg(a6xx::REG_A6XX_SP_FS_INSTRLEN) != size_t(-1));
     }
+}
+
+// A dispatch that samples a compressed render target (one CoreAnimation drew, read by a kernel: compute_average_luma's
+// kind of read) reads it through its UBWC view, which the fake holds to the flag buffer its writer named; a kernel that
+// stores into one, or loads it as an image, is refused by name -- there is no UBWC through the IBO path before A7XX
+TEST(a_dispatch_samples_a_compressed_render_target_and_stores_into_none) {
+    Rig r;
+    TextureDesc d;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = 64;
+    d.height = 32;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    d.compressed = true;
+    std::string why;
+    auto c = Texture::make(*r.gpu, d, &why);
+    if (c == nullptr && why.find("this build has none") != std::string::npos) {
+        std::printf("       (no Mesa in this build: %s; not run)\n", why.c_str());
+        return;
+    }
+    CHECK(c != nullptr);
+    if (c == nullptr) return;
+    // (written first, by a copy in: a UBWC texture nothing wrote is no texture to sample, the fake says)
+    auto rows = texture(r, PixelFormat::kRGBA8Unorm, 64, 32, kTextureUsageRead);
+    {
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->blit(*rows, 0, render::BlitRect{0, 0, 64, 32}, *c, 0, render::BlitRect{0, 0, 64, 32}, false));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+    }
+    auto out = buffer(r, 4096, 0x7fc00001);
+    Sampler s = sampler();
+    FakeGpu::Stats st = dispatched(r, texSampleLike(), bind({Binding{out.get(), 0}}, {c.get()}, {&s}));
+    CHECK_EQ(st.faults, 0u);
+    CHECK_EQ(st.ubwcSamples, 1u);
+    if (!st.lastDispatch.tex.empty()) {
+        const a6xx::TexConst& t = st.lastDispatch.tex[0];
+        CHECK_EQ(fieldOf(t.dword[0], a6xx::A6XX_TEX_CONST_0_TILE_MODE__MASK, a6xx::A6XX_TEX_CONST_0_TILE_MODE__SHIFT), uint32_t(a6xx::TILE6_3));
+        CHECK((t.dword[3] & a6xx::A6XX_TEX_CONST_3_FLAG) != 0 && (uint64_t(t.dword[7]) | uint64_t(t.dword[8]) << 32) == c->flagAddress());
+    }
+    // (tex_copy's image at texture 0, its sampled source at 1)
+    Kernel copy = texCopyLike();
+    copy.textures[0].element = kElemFloat;
+    copy.textures[1].element = kElemFloat;
+    CHECK(has(refused(r, copy, bind({}, {c.get(), rows.get()})), "tex_copy addresses texture 0 as an image, and it is compressed"));
 }

@@ -5,7 +5,7 @@
 
 /*
  * AIR -> NIR: Metal shaders (the LLVM bitcode inside a .metallib) into NIR.
- * See docs/air.md of Darwin on redwood for the design and the mapping
+ * See components/metal/docs/air.md of Darwin on redwood for the design and the mapping
  * tables this follows.
  */
 
@@ -124,7 +124,7 @@ struct air_sampler_state {
  * air_resource.null_texture), and inventing one that nothing can bind would be
  * worse than refusing to.
  */
-#define AIR_MAX_TEXTURES 16
+#define AIR_MAX_TEXTURES 32   /* a kernel's (hakios-metal kMaxTextureSlots); a draw stage's are 16, refused there */
 
 struct air_resource {
    enum air_resource_kind kind;
@@ -161,7 +161,7 @@ struct air_resource {
     * one past the module's highest declared index and says so with this flag,
     * which is Apple's own structure: where its textures are indices into a
     * heap, its null texture is a reserved index in that heap
-    * (AGCLLVMUserObject::replaceTexturesAndSamplers, docs/air.md section 3).
+    * (AGCLLVMUserObject::replaceTexturesAndSamplers, components/metal/docs/air.md section 3).
     *
     * WHAT THE RUNTIME OWES IT, and what it must NOT do: create a 1x1
     * zero-filled texture of the slot's own type and bind it there, and never
@@ -172,7 +172,7 @@ struct air_resource {
     * texture is the right answer only if Metal's null texture reads as zero,
     * and nothing this project can reach says that it does -- Apple's compiler
     * substitutes a handle and leaves the result to the descriptor, so there is
-    * no semantics in it to borrow (docs/air.md section 3 has the reading). What
+    * no semantics in it to borrow (components/metal/docs/air.md section 3 has the reading). What
     * this buys is not certainty but its LOCATION: the assumption lives in one
     * 1x1 texture a boot can change, instead of being folded into every sample
     * the frontend emits.
@@ -196,13 +196,22 @@ struct air_resource {
    bool null_texture;
 
    unsigned param;   /* the entry point's parameter; ~0u for an inline sampler */
+
+   /* A LEVEL OF ANOTHER IMAGE: an image a kernel stores into or loads from at a
+    * mip level known only at run time (VFX's compute_bloom_down_sample_lod) is
+    * reached through one slot per level -- this one is level `level` of the
+    * texture bound at level_of_plus1 - 1, ~0u the slot past the last, which
+    * names nothing -- and the shader indexes them by the level. 0: an ordinary
+    * binding. */
+   unsigned level_of_plus1;
+   unsigned level;
    const char *name; /* air.arg_name */
    const char *type_name;
 
    /* A sampler the shader declares itself (Metal's constexpr sampler) rather
     * than one the API binds: the runtime has to create it from this state
     * word and bind it at .index, which the frontend assigns after the API's
-    * samplers. The word's layout is not decoded yet -- see docs/air.md.
+    * samplers. The word's layout is not decoded yet -- see components/metal/docs/air.md.
     */
    bool inline_sampler;
    uint64_t sampler_state;         /* the word itself, for a runtime that wants it raw */
@@ -237,13 +246,20 @@ struct air_resource {
     * that it depends on the metadata alone: the runtime's encoder has to answer
     * `encodedLength` for a set whichever of its members this shader reads, and
     * a numbering that skipped the unread ones would differ between two shaders
-    * sharing one set. See docs/air.md section 8.2.
+    * sharing one set. See components/metal/docs/air.md section 8.2.
     */
    unsigned argbuf_set;
    unsigned argbuf_id;
    /* ...and where its eight bytes are in the set (air_argbuf_member.offset):
     * what the runtime reads to find what was encoded there */
    unsigned argbuf_offset;
+   /* The SET ITSELF bound as a constant buffer at .index, from its first byte:
+    * a set with `air.indirect_constant` members (Metal's constantDataAtIndex:,
+    * numbers written into the set beside the descriptors) is read by the
+    * shader as bytes, and those bytes are the set's own. argbuf_set names the
+    * set; argbuf_id and argbuf_offset are ~0u and 0. The runtime binds the
+    * set's (buffer, offset) here rather than reading a descriptor word. */
+   bool argbuf_whole;
 };
 
 struct air_varying {
@@ -305,7 +321,7 @@ struct air_vertex_attribute {
 
    /* The width the SHADER reads, 8, 16 or 32. The NIR input is 32 bits wide
     * whatever this says, and the narrowing is an instruction in the shader --
-    * see docs/air.md: ir3 puts a 16-bit vertex input in the HALF register file
+    * see components/metal/docs/air.md: ir3 puts a 16-bit vertex input in the HALF register file
     * and then reports it in `ir3_shader_variant.inputs[]`, which has no half
     * flag, as a full register, which is the number fd6_program.cc programs
     * VFD_DEST_CNTL_INSTR_REGID from. A 32-bit input keeps the hardware fetch
@@ -391,7 +407,7 @@ struct air_shader_info {
     * The frontend does not refuse such a shader -- the coarser guarantee is
     * still a correct one -- but it does not pass over it in silence either:
     * every resource with a group leaves a note in `notes`, which
-    * `air2nir --report` prints and tools/air/corpus.py counts.
+    * `air2nir --report` prints and components/metal/tools/air/corpus.py counts.
     */
    unsigned raster_order_groups;
 
@@ -413,6 +429,27 @@ struct air_shader_info {
     */
    bool has_threadgroup_arg;
    unsigned threadgroup_arg_base;
+
+   /* More than one: [[threadgroup(n)]] for n up to num_threadgroup_args - 1, each
+    * sized by the encoder, laid end to end from threadgroup_arg_base in index
+    * order, each 16-aligned. Where the second and later start depends on the
+    * lengths before them, which only the dispatch knows, so the shader reads
+    * those bases from a constant buffer the runtime fills: index
+    * threadgroup_bases_ubo - 1 (0: none), word i - 1 the byte base of argument
+    * i. It is no Metal binding (no application binds it) and is read at
+    * constant offsets, so ir3 pushes it into the constant file.
+    */
+   unsigned num_threadgroup_args;
+   unsigned threadgroup_bases_ubo;
+
+   /* The same constant buffer (the RUNTIME CONSTANTS: words 0 to 6 the bases
+    * above, for arguments 1 to 7) carries the GPU addresses of buffers the
+    * shader compares as pointers -- VFX's bezier kernels ask `input == output`
+    * of two [[buffer]] arguments, which only the bound addresses answer: words
+    * 8 + 2k and 9 + 2k (low, high) the address plus offset of binding
+    * runtime_address_bindings[k], 0 when nothing is bound there. */
+   unsigned num_runtime_addresses;
+   unsigned runtime_address_bindings[8];
 };
 
 /* The word, field by field. A runtime that holds only `sampler_state` can call
@@ -425,6 +462,7 @@ struct air_sampler_state air_decode_sampler_state(uint64_t word);
 struct air_constant_value {
    unsigned index;     /* the function constant's index */
    uint64_t bits;      /* its value, as the bits of its type */
+   uint64_t more[3];   /* bits 64 to 255 of a vector wider than 64 bits (a float3, a float4, a long2) */
 
    /*
     * Whether the PIPELINE actually supplied that value, which is not the same question
@@ -465,7 +503,7 @@ struct air_constant_value {
  * What is NOT here is the stitching ABI's four functions (load_argument,
  * copy_from_buffer, store_return_value, destroy). They are in the modules, with
  * bodies, and the graph says nothing about them: the frontend reads them from
- * the metadata of each function it stitches (docs/air.md section 5, "The
+ * the metadata of each function it stitches (components/metal/docs/air.md section 5, "The
  * stitching ABI, before any of it is built").
  */
 enum air_stitch_arg_kind {
@@ -523,9 +561,36 @@ unsigned air_stitch_functions_of(void *mem_ctx, const struct air_stitch_graph *g
                                  struct air_stitch_function **out,
                                  char *error, size_t esize);
 
+/* A compute pipeline's MTLStageInputOutputDescriptor: where a kernel's
+ * [[stage_in]] attributes come from. Numbers are Metal's own (MTLAttributeFormat,
+ * MTLStepFunction, MTLIndexType). */
+struct air_stage_in_attribute {
+   unsigned location;       /* [[attribute(n)]] */
+   unsigned format;         /* MTLAttributeFormat */
+   unsigned offset;
+   unsigned buffer_index;
+};
+struct air_stage_in_layout {
+   unsigned buffer_index;
+   unsigned stride;
+   unsigned step_function;  /* MTLStepFunction: 5 X, 6 Y, 7 X indexed, 8 Y indexed, 0 constant */
+   unsigned step_rate;
+};
+struct air_stage_in {
+   unsigned num_attributes;
+   struct air_stage_in_attribute attributes[31];
+   unsigned num_layouts;
+   struct air_stage_in_layout layouts[31];
+   unsigned index_type;          /* MTLIndexType: 0 uint16, 1 uint32 */
+   unsigned index_buffer_index;
+};
+
 struct air_to_nir_options {
    const struct air_constant_value *constants;
    unsigned num_constants;
+
+   /* a kernel's [[stage_in]]: NULL refuses one (the pipeline did not say) */
+   const struct air_stage_in *stage_in;
 
    /* Translate an air.visible library function by generating an entry point
     * that calls it: argument i read from device buffer 0 at byte 16*i, the
@@ -550,11 +615,21 @@ struct air_to_nir_options {
     * not a convenience -- a one-node graph then has to produce exactly the
     * words `library_wrapper` produces for the same function, which is a
     * reference that already exists for 78 of the 135 and is what makes the
-    * graphs above it decidable (docs/air.md section 5).
+    * graphs above it decidable (components/metal/docs/air.md section 5).
     */
    const struct air_stitch_graph *stitch;
    const struct air_stitch_function *stitch_functions;
    unsigned num_stitch_functions;
+
+   /* The visible functions a pipeline links (MTLLinkedFunctions' functions and
+    * privateFunctions), by name. A call of a function the module only
+    * declares, which its air.visible_function_references names NAME --
+    * RenderBox's custom effects call `custom_fn.MTL_VISIBLE_FN_REF`, named
+    * "custom_fn" -- is a call of the linked function called NAME, translated
+    * from its own module as a stitched node's function is.
+    */
+   const struct air_stitch_function *linked;
+   unsigned num_linked;
 
    /* Read the entry point's interface -- its outputs, its inputs and every
     * member of its argument buffers, with the bindings allocated as a full
@@ -600,6 +675,19 @@ unsigned air_module_function_constants(void *mem_ctx, const void *bitcode, size_
  */
 int air_module_stage(void *mem_ctx, const void *bitcode, size_t size, const char **calls,
                      const char **error);
+
+/* The entry point's arguments as Metal's pipeline reflection lists them: one
+ * tab-separated line each (air_to_nir.c, "reflection"), into *out (allocated
+ * on mem_ctx). Returns how many arguments, -1 with *error when the module
+ * cannot be read. */
+int air_module_reflection(void *mem_ctx, const void *bitcode, size_t size, const char **out,
+                          const char **error);
+
+/* The entry point's [[stage_in]] attributes (vertex inputs, or a kernel's): their
+ * [[attribute(n)]] into LOCATIONS and their MSL type names ("float3") into TYPES, at
+ * most MAX. Returns how many, -1 when the module cannot be read. */
+int air_module_stage_in(void *mem_ctx, const void *bitcode, size_t size, unsigned *locations,
+                        const char **types, unsigned max);
 
 #ifdef __cplusplus
 }

@@ -1,6 +1,6 @@
 /*
  * A .metallib taken apart: the MTLB container Apple's shader compiler writes, its list of functions, and where each
- * function's module (LLVM bitcode, "AIR") is. The same reading as tools/metallib.py, in C, for the Metal plug-in
+ * function's module (LLVM bitcode, "AIR") is. The same reading as components/metal/tools/metallib.py, in C, for the Metal plug-in
  * (userland/src/HakiosMetal.m: -newLibraryWithData:, -newLibraryWithURL:) and for tools/metallib-test.sh, which checks
  * the two against each other on every .metallib of the system.
  *
@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* the TYPE tag (tools/metallib.py, checked against the metadata of the system's 456 modules) */
+/* the TYPE tag (components/metal/tools/metallib.py, checked against the metadata of the system's 456 modules) */
 enum hakios_metallib_type {
 	HAKIOS_METALLIB_VERTEX = 0,
 	HAKIOS_METALLIB_FRAGMENT = 1,
@@ -50,12 +50,12 @@ int hakios_metallib_parse(const uint8_t *data, size_t size, struct hakios_metall
 /*
  * The AIR of a universal metallib: a fat container (0xCAFEBABE, big endian, 20-byte entries as Mach-O's) of an AIR64 metallib and
  * a binary for Apple's own GPUs, the way the frameworks of newer systems ship their libraries (QuartzCore's default.metallib on
- * iPadOS 17: UniXNU's AdrenoMetal found it, and takes the AIR64 slice as Metal itself does). A thin metallib is returned as it is.
+ * iPadOS 17; the AIR64 slice is taken, as Metal itself does). A thin metallib is returned as it is.
  * 0 with *THIN and *THIN_SIZE, or -1 (with *WHY) for a fat file with no AIR64 slice or one that is not inside it.
  */
 int hakios_metallib_thin(const uint8_t *data, size_t size, const uint8_t **thin, size_t *thin_size, const char **why);
 
-/* the TYPE number as tools/metallib.py names it: "vertex", "fragment", "kernel", ... */
+/* the TYPE number as components/metal/tools/metallib.py names it: "vertex", "fragment", "kernel", ... */
 const char *hakios_metallib_type_name(uint8_t type);
 
 /*

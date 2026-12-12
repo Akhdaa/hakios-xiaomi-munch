@@ -13,7 +13,7 @@
  * What each name means is not guessed: it is read off Apple's own compiler.
  * AGXCompilerCore carries the whole vocabulary as a table of names at
  * 0x16d082..0x16d400 of the library in this device's shared cache (the list is
- * in docs/air.md section 3.2), and that table distinguishes exactly the
+ * in components/metal/docs/air.md section 3.2), and that table distinguishes exactly the
  * functions the Metal Shading Language Specification defines -- round from
  * rint, exp from exp2, fmod from mod, pow from powr. Two of this file's
  * handlers were guesses before that table was read; one of them was wrong.
@@ -82,7 +82,7 @@ is_signed_part(const char *s)
  *
  * and ir3 lowers it to the same three instructions (ir3_compiler.c sets
  * .lower_fmod). Two things are wrong with the formula, and
- * tools/air/intrincheck.py counted both: of 264 cases of air.fmod.f32 it
+ * components/metal/tools/air/intrincheck.py counted both: of 264 cases of air.fmod.f32 it
  * reported 47 wrong, 25 of them a sign and 22 of them a number.
  *
  *   - THE SIGN OF A ZERO IS LOST. fmod(-0, 5) is -0 and fmod(-1.5, 0.5) is
@@ -134,7 +134,7 @@ is_signed_part(const char *s)
  * difference, that difference reaches 253 for two normal floats, so twelve
  * passes of about ten instructions each would be the price, and its exactness
  * ON THE ADRENO could not be established from this machine at all for the
- * frcp reason above. It is not done here; section 4 of docs/air.md carries
+ * frcp reason above. It is not done here; section 4 of components/metal/docs/air.md carries
  * the condition and the measurement.
  *
  * Over the reference pool this leaves 7 of 264 cases differing, every one of
@@ -295,7 +295,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * inputs with 1 614 wrong by more than four half-ulp (sinpi 42 494) --
        * which is a C model of that formula and not this code, since the
        * un-widened lowering was never built.
-       * `tools/air/intrincheck.py --domain16` sweeps that whole domain -- the
+       * `components/metal/tools/air/intrincheck.py --domain16` sweeps that whole domain -- the
        * only width where "does it ever disagree" can be answered rather than
        * sampled -- and this lowering is bit-exact on 65 536 of 65 536 for both.
        *
@@ -442,7 +442,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * A DIFFERENCE OF TWO EXPONENTIALS HAS NO LOW BITS LEFT NEAR ZERO: at
        * x = 1e-8 both e^x and e^-x round to 1.0 in a float, so the formula
        * answers 0 where sinh(1e-8) is 1e-8 -- not an imprecise answer but a
-       * wrong one, and the first thing tools/air/intrincheck.py said about
+       * wrong one, and the first thing components/metal/tools/air/intrincheck.py said about
        * this lowering. sinh(x) = x + x^3/6, so below the x where x^3/6 falls
        * under the type's own precision the argument IS the answer, exactly;
        * 2^-12 is that point for a float (x^2/6 < 2^-24) and 2^-5 for a half.
@@ -573,9 +573,9 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        *
        * 11 of RenderBox's 47 modules call air.fmax3.f16 -- it is how a shape
        * function takes the widest of three coverage estimates -- and
-       * air.fmin3.f16 beside it. tools/air/intrincheck.py now carries the
+       * air.fmin3.f16 beside it. components/metal/tools/air/intrincheck.py now carries the
        * reference for both, so each is folded and drawn against it like every
-       * other operation here, and tools/air/airdefs.py emits an LLVM body so
+       * other operation here, and components/metal/tools/air/airdefs.py emits an LLVM body so
        * that a whole module calling one can still be compared on the CPU.
        */
       bool lo = strstr(op, "min") != NULL;   /* fmin3 or fmax3 */
@@ -588,6 +588,20 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       else
          r = lo ? nir_umin(&c->b, nir_umin(&c->b, a[0], a[1]), a[2])
                 : nir_umax(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]);
+   } else if (!strcmp(op, "fast_fmedian3") || !strcmp(op, "fmedian3") || !strcmp(op, "median3")) {
+      /* The middle one of THREE (Metal's median3): max(min(a, b), min(max(a, b), c)) -- the larger of the two smaller
+       * ones -- out of the two-argument forms above, exact for the same reason min3/max3 are. Maps' terrain shading
+       * (VectorKit's Hillshade::hillshade_fragment) calls air.fmedian3.f16; without it that pipeline was refused at
+       * every frame and the map stood black once it came to rest. */
+      if (is_float)
+         r = nir_fmax(&c->b, nir_fmin(&c->b, a[0], a[1]),
+                      nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]));
+      else if (is_signed)
+         r = nir_imax(&c->b, nir_imin(&c->b, a[0], a[1]),
+                      nir_imin(&c->b, nir_imax(&c->b, a[0], a[1]), a[2]));
+      else
+         r = nir_umax(&c->b, nir_umin(&c->b, a[0], a[1]),
+                      nir_umin(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]));
    } else if (!strcmp(op, "fast_clamp") || !strcmp(op, "clamp")) {
       if (is_float)
          r = nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]);
@@ -722,7 +736,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * that the 6-bit field is in the middle; which end component 0 is at is
        * in neither, and the two readings exchange red and blue. A draw through
        * air_run cannot separate them either: the pack and the number read back
-       * would both be ours. (docs/air.md 5e has what a draw on the DEVICE
+       * would both be ours. (components/metal/docs/air.md 5e has what a draw on the DEVICE
        * could and could not say, which is not what the refusal here used to
        * claim.) What settles it is the lowering in AGXCompilerCore -- this
        * device's own, ios165/20F66__iPhone10,3_6 -- read as instructions:
@@ -781,7 +795,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * So no input this operation can be given separates Apple's rounding
        * mode from the other one, and it is spelled rne because that is what
        * Apple's code names. Truncation does differ, on 7 551 of them, and that
-       * is the mistake the check can catch (tools/air/intrincheck.py, and
+       * is the mistake the check can catch (components/metal/tools/air/intrincheck.py, and
        * tools/air/pack565.ll for four colours readable by eye).
        */
       static const unsigned pack565_width[3] = { 5, 6, 5 };
@@ -917,6 +931,9 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
    if (pv->kind != AIR_VAL_PTR)
       return air_error(c, "intrinsic: an atomic on something that is not a pointer");
    struct air_ptr p = pv->ptr;
+   /* (an atomic on a number of a `device` argument buffer: the set bound whole) */
+   if (p.class == AIR_PTR_ARGBUF)
+      air_argbuf_data_ptr(c, p, &p);
 
    bool shared = !strcmp(where, "local");
    if (shared != (p.class == AIR_PTR_SHARED))
@@ -925,37 +942,69 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
 
    nir_def *off = p.offset ? p.offset : nir_imm_int(&c->b, 0);
 
-   /* Compare-exchange, refused before the memory order is read -- because its
-    * arguments are in different places and reading them as the others' gave a
-    * sentence about the wrong thing. Its signature, decoded from the call
-    * sites so that implementing it needs no second reading:
+   /* Compare-exchange. Its signature, read off the call sites (iOS 27's
+    * VFX, particle_compute_bounding_box_simd: a float atomic min/max as a
+    * weak-CAS retry loop on the word's bits):
     *
     *   i32 air.atomic.<global|local>.cmpxchg.weak.i32(
     *          ptr object, ptr expected, i32 desired,
-    *          i32 success_order, i32 failure_order, i32 scope, i1 volatile)
+    *          i32 success_order, i32 failure_order, i32 scope, i32, i1 volatile)
     *
-    * so the order this used to read as argument 3 is the DESIRED VALUE, which
-    * is not a constant, and 4 modules of Resident Evil 4 were told "with a
-    * memory order that is not a constant" about an operation this does not
-    * implement at all.
-    *
+    * (iOS 16.5's had no i32 before the volatile flag; nothing here reads it).
     * THE RESULT IS THE OBJECT'S OLD VALUE and not a boolean, which is read off
-    * what the callers do with it rather than from the name: Metal's
-    * atomic_compare_exchange_weak_explicit returns bool, and every call site
-    * here instead feeds the result to `icmp ne i32 %expected, %result` and
-    * then re-loads *expected -- the weak-CAS retry loop HLSL's
-    * InterlockedCompareExchange compiles to. A lowering is three operations
-    * (load *expected, nir_atomic_op_cmpxchg, store the old value back through
-    * `expected`, whose conditional-on-failure store may be unconditional
-    * because on success it writes the value already there), and what stops it
-    * is not the operation but the check: nothing in tools/air/atomiccheck.py
-    * can make a wrong compare-exchange show, and an atomic that is only
-    * compiled is the one kind this project will not claim.
+    * what the callers do with it: they store their guess to `expected` (a
+    * private alloca), call, compare the guess with the result (`icmp ne`), and
+    * re-load `expected` for the next try -- the shape of Metal's
+    * atomic_compare_exchange_weak_explicit, which writes the current value back
+    * to *expected when it fails. So: load *expected, nir_atomic_op_cmpxchg, and
+    * store the old value back through `expected` -- unconditionally, since on
+    * success it is the value already there. A weak exchange may fail
+    * spuriously; this one never does, which is a strong exchange, allowed
+    * wherever a weak one is. Both orders must be relaxed (the corpus passes 0
+    * and 0), for the reason the other atomics below give. Checked by
+    * components/metal/tools/air/atomiccheck.py's CAS kernel (sixteen threads, a retry loop
+    * each, a permutation of the old values they won with).
     */
-   if (!strcmp(op, "cmpxchg"))
-      return air_error(c, "intrinsic: air.atomic.%s.cmpxchg -- compare-exchange, whose "
-                          "result is the old value and whose `expected` is a pointer "
-                          "this does not write back yet", where);
+   if (!strcmp(op, "cmpxchg")) {
+      uint64_t success_order, failure_order;
+      if (in->num_operands < 6 || !air_const_uint(in->operands[4], &success_order) ||
+          !air_const_uint(in->operands[5], &failure_order))
+         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg with memory orders that are "
+                             "not constants", where);
+      if (success_order != 0 || failure_order != 0)
+         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg with memory orders %u and %u; "
+                             "only relaxed (0) is translated", where,
+                          (unsigned)success_order, (unsigned)failure_order);
+      struct air_val *ev = air_get(c, in->operands[2]);
+      if (!ev)
+         return false;
+      if (ev->kind != AIR_VAL_PTR)
+         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg whose `expected` is not a "
+                             "pointer", where);
+      nir_def *desired = air_get_ssa(c, in->operands[3]);
+      if (!desired)
+         return false;
+      nir_def *expected = air_load_ptr(c, ev->ptr, in->base.type, 0);
+      if (!expected)
+         return false;
+      if (expected->bit_size != desired->bit_size)
+         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg of %u bits expecting %u",
+                          where, desired->bit_size, expected->bit_size);
+      nir_def *r;
+      if (shared) {
+         r = nir_shared_atomic_swap(&c->b, desired->bit_size, off, expected, desired,
+                                    .atomic_op = nir_atomic_op_cmpxchg);
+      } else if (p.class == AIR_PTR_SSBO) {
+         r = nir_ssbo_atomic_swap(&c->b, desired->bit_size, nir_imm_int(&c->b, p.binding), off,
+                                  expected, desired, .atomic_op = nir_atomic_op_cmpxchg);
+      } else {
+         return air_error(c, "intrinsic: a compare-exchange on a pointer that is not a buffer");
+      }
+      if (!air_store_ptr(c, ev->ptr, r, 0))
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, r));
+      return true;
+   }
 
    /* The memory order, which this lowering is right for exactly one value of.
     * That argument is Metal's memory_order, and every atomic in the corpus
@@ -1053,7 +1102,7 @@ barrier_op(struct air_ctx *c, const struct air_inst *in, bool simdgroup)
     * fifteen are exactly the fifteen CMImaging modules with an explicit
     * imageblock, which stop at the interface (air_to_nir.c) and so never
     * arrive here. No module of the corpus calls air.simdgroup.barrier; 509 of
-    * the image's 10 242 do, and 106 of those stop here (docs/air.md 10).
+    * the image's 10 242 do, and 106 of those stop here (components/metal/docs/air.md 10).
     */
    uint64_t flags = 2;
    if (in->num_operands > 1)
@@ -1482,16 +1531,16 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
        * which is why the rotate refusal below is this same wall and not another
        * one. Reading `...Core` out is what would settle the fill's source lane;
        * it has not been read, and inventing the formula instead is the thing
-       * this frontend does not do (docs/air.md 10.3).
+       * this frontend does not do (components/metal/docs/air.md 10.3).
        */
       /* INSIDE air_error's 255 BYTES, counted rather than hoped: the name is 30
        * of them and the tail is 198, so the whole sentence arrives. The detail
-       * that does not fit is the comment above and docs/air.md 10.3.
+       * that does not fit is the comment above and components/metal/docs/air.md 10.3.
        */
       return air_error(c, "intrinsic: air.%s -- the `modulo` lane window (Apple passes "
                           "32, 4 and 8). Which lane of `filling_data` fills is settled "
                           "by AGXCompilerCore buildShuffleAndFillCore 0x1bbefaa1c, "
-                          "unread: docs/air.md 10.3", n->part[0]);
+                          "unread: components/metal/docs/air.md 10.3", n->part[0]);
    }
 
    if (!strcmp(op, "simd_shuffle_rotate_down") || !strcmp(op, "simd_shuffle_rotate_up")) {
@@ -1510,7 +1559,7 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return air_error(c, "intrinsic: air.%s -- a rotation in the SIMD group, which "
                           "AGXCompilerCore builds out of shuffle-and-fill "
                           "(AGC_SIMD_ROTATE_AS_SHUFFLE_AND_FILL), so it is that "
-                          "operation's wall: docs/air.md 10.3", n->part[0]);
+                          "operation's wall: components/metal/docs/air.md 10.3", n->part[0]);
    }
 
    if (!strcmp(op, "quad_shuffle") || !strcmp(op, "quad_broadcast")) {
@@ -1739,7 +1788,7 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
     * Which answer the Adreno gives is then ir3's: nir_ffma is one rounding,
     * and a backend that has no fused multiply-add would lower it. softpipe
     * does not have one -- TGSI's own specification lets MAD round the product
-    * first and its interpreter does -- which is why tools/air/intrincheck.py
+    * first and its interpreter does -- which is why components/metal/tools/air/intrincheck.py
     * sets air.fma aside on softpipe and leaves it to the phone. The same
     * applies to every llvm.fmuladd this translates.
     */
@@ -1759,6 +1808,22 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
       return true;
    }
+   /* LLVM's integer minimum and maximum, which a later Metal compiler writes where an earlier wrote a compare
+    * and a select (iOS 27.2's stroke_arc_instanced_vert_*: llvm.umax.i32(n, 1)); scalars and vectors alike */
+   static const struct { const char *prefix; nir_op op; } minmax[] = {
+      { "llvm.umax.", nir_op_umax }, { "llvm.umin.", nir_op_umin },
+      { "llvm.smax.", nir_op_imax }, { "llvm.smin.", nir_op_imin },
+   };
+   for (unsigned i = 0; i < sizeof(minmax) / sizeof(minmax[0]); i++) {
+      if (!strncmp(name, minmax[i].prefix, strlen(minmax[i].prefix))) {
+         nir_def *a = air_get_ssa(c, in->operands[1]);
+         nir_def *b = air_get_ssa(c, in->operands[2]);
+         if (!a || !b)
+            return false;
+         air_set(c, &in->base, air_val_ssa(c, nir_build_alu2(&c->b, minmax[i].op, a, b)));
+         return true;
+      }
+   }
    if (!strcmp(name, "llvm.trap"))
       return air_error(c, "intrinsic: llvm.trap");
    return air_error(c, "intrinsic: %s", name);
@@ -1768,7 +1833,7 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
  *
  * The largest family and the one with the long tail. Its vocabulary is
  * Apple's, read off AGXCompilerCore the same way the arithmetic was
- * (docs/air.md section 3.2): the names there end in an underscore --
+ * (components/metal/docs/air.md section 3.2): the names there end in an underscore --
  * air.sample_texture_, air.gather_compare_depth_, air.get_num_mip_levels_texture_
  * -- because the dimensionality is appended to them. That is why the earlier
  * survey counted "about 117 get_*_texture_* variants": it is some twenty
@@ -2119,6 +2184,42 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
    if (!is_float)
       coord = nir_u2u32(&c->b, coord);
 
+   /* A CUBE READ OR WRITE names its face as an argument of its own, after the
+    * two-component texel coordinate -- `texturecube<T>::write(v, uint2, uint face,
+    * lod)` is `air.write_texture_cube(tex, <2 x i32>, i32 face, value, lod,
+    * flags)`, as VFX's cube-map builders call it -- and an image's cube
+    * coordinate is (x, y, face), a cube array's face counted on from six times
+    * the array index. Sampling takes a direction, three floats, and none of
+    * this. */
+   if (t->dim == GLSL_SAMPLER_DIM_CUBE && !is_float && coord->num_components == 2) {
+      if (in->num_operands <= *arg) {
+         air_error(c, "intrinsic: air.%s without the face its signature has", n->part[0]);
+         return NULL;
+      }
+      nir_def *face = air_get_ssa(c, in->operands[(*arg)++]);
+      if (!face)
+         return NULL;
+      face = nir_u2u32(&c->b, face);
+      if (t->is_array) {
+         if (in->num_operands <= *arg) {
+            air_error(c, "intrinsic: air.%s without the array index its signature has",
+                      n->part[0]);
+            return NULL;
+         }
+         nir_def *layer = air_get_ssa(c, in->operands[(*arg)++]);
+         if (!layer)
+            return NULL;
+         face = nir_iadd(&c->b, face, nir_imul_imm(&c->b, nir_u2u32(&c->b, layer), 6));
+      }
+      coord = nir_vec3(&c->b, nir_channel(&c->b, coord, 0), nir_channel(&c->b, coord, 1), face);
+      if (coord->num_components != 3) {
+         air_error(c, "intrinsic: air.%s: a cube texel coordinate that did not come to three",
+                   n->part[0]);
+         return NULL;
+      }
+      return coord;
+   }
+
    if (t->is_array) {
       if (in->num_operands <= *arg) {
          air_error(c, "intrinsic: air.%s without the array index its signature has",
@@ -2150,6 +2251,31 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
       return NULL;
    }
    return coord;
+}
+
+/* The image index an image store or load at the mip level in operand ARG reads
+ * or writes through: the binding itself at level 0, else the slot of that level
+ * (air_image_level_slots) -- for a level known only at run time, base + level,
+ * and the hole past them for a level the slots do not reach, which drops a store
+ * and reads zero, as a level past the texture's last does. */
+static nir_def *
+image_index_at_level(struct air_ctx *c, const struct air_ptr *tex, const struct air_tex_name *t,
+                     const struct air_inst *in, unsigned arg, bool read, bool write)
+{
+   uint64_t lod;
+   if (air_const_uint(in->operands[arg], &lod) && lod == 0)
+      return nir_imm_int(&c->b, tex->binding);
+   if (t->is_array || t->dim != GLSL_SAMPLER_DIM_2D)
+      return air_error(c, "intrinsic: an image that is not 2D at a mip level other than 0"), NULL;
+   unsigned base, count;
+   if (!air_image_level_slots(c, tex->binding, read, write, &base, &count))
+      return NULL;
+   nir_def *level = air_get_ssa(c, in->operands[arg]);
+   if (!level)
+      return NULL;
+   level = nir_u2u32(&c->b, level);
+   return nir_bcsel(&c->b, nir_ult_imm(&c->b, level, count), nir_iadd_imm(&c->b, level, base),
+                    nir_imm_int(&c->b, base + count));
 }
 
 static bool
@@ -2199,7 +2325,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
     * RESERVED INDEX in that table. This frontend's textures are indices too
     * (Metal's own `[[texture(n)]]`, resolved while translating), so the
     * analogue is exact -- a zero-filled 1x1 texture the runtime binds at an
-    * index past the module's last. docs/air.md 3 costs it: for
+    * index past the module's last. components/metal/docs/air.md 3 costs it: for
     * fixed_frag_lph_cph that index is 15, because it declares 0..14, and
     * RWA_MAX_TEXTURES is 16, so it fits with nothing to spare. The frontend's
     * half is small and the runtime's is not this file's.
@@ -2238,6 +2364,12 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       air_set(c, &in->base, air_val_ssa(c, nir_imm_bool(&c->b, is_null)));
       return true;
    }
+   /* iOS 26 and later: a texel read takes a sampler too, the one this returns (below) */
+   if (!strcmp(n->part[0], "get_read_sampler")) {
+      struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = AIR_READ_SAMPLER_BINDING };
+      air_set(c, &in->base, air_val_ptr(c, p));
+      return true;
+   }
 
    struct air_tex_name t;
    if (!parse_tex_name(n->part[0], &t))
@@ -2267,6 +2399,55 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       return air_error(c, "intrinsic: air.%s (a gradient form of %s, which Metal has no "
                           "signature for)", n->part[0], t.op);
 
+   /* A texture or sampler that is a NULL pointer: the null resource a path the
+    * pipeline rules out reads (air_to_nir.c, a load through a null pointer --
+    * VFX's pbr_fragment samples a texture out of a struct its constants leave
+    * null). A read gives zero, a write nothing, and a note says so. */
+   for (unsigned op = 1; op <= 2 && op < in->num_operands; op++) {
+      struct air_val *nv = air_get(c, in->operands[op]);
+      if (!nv || nv->kind != AIR_VAL_PTR || nv->ptr.class != AIR_PTR_NONE)
+         continue;
+      air_note(c, "a texture operation on a null texture, on a path the pipeline is not "
+                  "expected to take: it reads zero");
+      if (in->base.type && in->base.type->kind != AIR_TYPE_VOID) {
+         struct air_val *z = air_zero_val(c, in->base.type);
+         if (!z)
+            return false;
+         air_set(c, &in->base, z);
+      }
+      return true;
+   }
+
+   /* A texture (or the sampler beside it) chosen at run time out of two
+    * members of an argument buffer (air_to_nir.c, AIR_OP_SELECT): the operation
+    * runs on each and the results are selected, both textures being bound. A
+    * write cannot be done to both, and is refused. */
+   for (unsigned op = 1; op <= 2 && op < in->num_operands; op++) {
+      struct air_val *chosen = air_get(c, in->operands[op]);
+      if (!chosen || chosen->kind != AIR_VAL_PTR_SELECT)
+         continue;
+      if (!strcmp(t.op, "write"))
+         return air_error(c, "intrinsic: air.%s to a texture chosen at run time, which would "
+                             "have to write both", n->part[0]);
+      struct air_val *results[2];
+      for (unsigned side = 0; side < 2; side++) {
+         air_set(c, in->operands[op], chosen->elems[side]);
+         bool ok = texture_op(c, in, n);
+         air_set(c, in->operands[op], chosen);
+         if (!ok)
+            return false;
+         results[side] = in->base.type && in->base.type->kind != AIR_TYPE_VOID
+                            ? air_get(c, &in->base) : NULL;
+      }
+      if (results[0] && results[1]) {
+         struct air_val *m = air_merge_choice(c, chosen->def, results[0], results[1]);
+         if (!m)
+            return false;
+         air_set(c, &in->base, m);
+      }
+      return true;
+   }
+
    struct air_ptr tex;
    if (!tex_handle(c, in, 1, AIR_PTR_TEXTURE, &tex))
       return false;
@@ -2278,14 +2459,38 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    if (have_sampler) {
       if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &samp))
          return false;
+      if (samp.binding == AIR_READ_SAMPLER_BINDING)
+         return air_error(c, "intrinsic: air.%s through air.get_read_sampler's sampler, which "
+                             "is a texel read's and names no filter or addressing", n->part[0]);
       arg++;
+   }
+   /* iOS 26 and 27's AIR passes a texel read a sampler as well, the one air.get_read_sampler()
+    * returns, and an offset after the coordinate:
+    *   { <4 x half>, i8 } air.read_texture_2d.v4f16(ptr as(1) tex, ptr as(2) sampler,
+    *                                                 <2 x i32> coord, <2 x i32> offset,
+    *                                                 i32 lod, i32)
+    * (QuartzCore's fixed_frag_* of iOS 26's 23G90, and 45 of the 249 functions of iOS 27.2's, among them
+    * compute_average_luma and the compute blurs). A texel fetch has no use for a sampler -- no
+    * filter, no addressing beyond the texture's own size -- so it is passed over, and the offset
+    * is taken when it is zero, which is every call seen; another is refused. (The first
+    * generation's front end, components/metal/tools/mesa/air, found this on iOS 26.)
+    */
+   bool read_with_sampler = false;
+   if (!strcmp(t.op, "read") && in->num_operands > arg &&
+       in->operands[arg]->type->kind == AIR_TYPE_POINTER &&
+       in->operands[arg]->type->addrspace == 2) {
+      arg++;
+      read_with_sampler = true;
    }
 
    /* A depth texture takes a plane or aspect selector before the coordinate,
     * and every call in the corpus passes 1. What else it can be is not known
-    * from the data, so anything else is refused rather than assumed.
+    * from the data, so anything else is refused rather than assumed. A query
+    * has no coordinate and no selector: air.get_width_depth_2d(tex, i32 lod)
+    * (iOS 27's VFX, vfx_metalfx_denoiser_prepass) -- its second argument is
+    * the level, read below as every texture's is.
     */
-   if (t.depth) {
+   if (t.depth && strcmp(t.op, "get")) {
       uint64_t plane;
       if (!tex_flag(c, in, arg, &plane))
          return false;
@@ -2351,16 +2556,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       if (!value)
          return false;
       nir_alu_type src_type = tex_dest_type(c, in->operands[value_arg]->type, n);
-      uint64_t lod;
-      if (!tex_flag(c, in, arg, &lod))
-         return false;
-      if (lod != 0)
-         return air_error(c, "intrinsic: air.%s to mip level %u (only 0 is handled)",
-                          n->part[0], (unsigned)lod);
       if (!tex.is_image)
          return air_error(c, "intrinsic: air.%s to a texture the interface says is not "
                              "written", n->part[0]);
-      nir_image_store(&c->b, nir_imm_int(&c->b, tex.binding),
+      nir_def *index = image_index_at_level(c, &tex, &t, in, arg, false, true);
+      if (!index)
+         return false;
+      nir_image_store(&c->b, index,
                       nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),
                       nir_imm_int(&c->b, 0), nir_pad_vector(&c->b, value, 4),
                       nir_imm_int(&c->b, 0),
@@ -2374,14 +2576,38 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    if (!coord)
       return false;
 
+   if (read_with_sampler && in->num_operands > arg &&
+       in->operands[arg]->type->kind == AIR_TYPE_VECTOR) {
+      const struct air_constant *off = air_value_as_constant(in->operands[arg]);
+      bool zero = off && off->ckind == AIR_CONST_NULL;
+      if (off && off->ckind == AIR_CONST_DATA) {
+         zero = true;
+         for (unsigned i = 0; i < off->num_elems; i++)
+            zero &= off->data[i] == 0;
+      }
+      if (!zero)
+         return air_error(c, "intrinsic: air.%s with a texel offset that is not zero",
+                          n->part[0]);
+      arg++;
+   }
+
    if (!strcmp(t.op, "read") && tex.is_image) {
-      uint64_t extra;
-      if (!tex_flag(c, in, arg, &extra))
-         return false;
-      nir_def *res = nir_image_load(&c->b, 4, dest_bits, nir_imm_int(&c->b, tex.binding),
+      uint64_t extra = 0;
+      nir_def *index;
+      if (t.is_ms) {
+         if (!tex_flag(c, in, arg, &extra))
+            return false;
+         index = nir_imm_int(&c->b, tex.binding);
+      } else {
+         /* (the level: a run-time one reads through the level's own slot) */
+         index = image_index_at_level(c, &tex, &t, in, arg, true, false);
+         if (!index)
+            return false;
+      }
+      nir_def *res = nir_image_load(&c->b, 4, dest_bits, index,
                                     nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),
                                     nir_imm_int(&c->b, t.is_ms ? extra : 0),
-                                    nir_imm_int(&c->b, t.is_ms ? 0 : extra),
+                                    nir_imm_int(&c->b, 0),
                                     .image_dim = t.dim, .image_array = t.is_array,
                                     .dest_type = dest_type);
       set_tex_result(c, in, res);
@@ -2609,6 +2835,36 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    return true;
 }
 
+/* air.sincos(x, ptr cos_out) -> sin(x), and cos(x) stored through the pointer
+ *
+ * Metal's sincos with its second result in a thread-local variable, as VFX's
+ * cube and equirectangular conversions call it (`air.fast_sincos.f32` with an
+ * alloca as the second argument). The pointer is the one thing math_op cannot
+ * resolve -- it reads every argument as a number -- so this is answered before
+ * it: the sine is the call's value and the cosine is a store, which a local's
+ * slot takes like any other.
+ */
+static bool
+sincos_op(struct air_ctx *c, const struct air_inst *in)
+{
+   if (in->num_operands != 3)
+      return air_error(c, "intrinsic: air.sincos of %u arguments", in->num_operands - 1);
+   nir_def *x = air_get_ssa(c, in->operands[1]);
+   struct air_val *p = air_get(c, in->operands[2]);
+   if (!x || !p)
+      return false;
+   if (p->kind != AIR_VAL_PTR)
+      return air_error(c, "intrinsic: air.sincos whose second argument is not a pointer");
+   bool was_exact = c->b.exact;
+   c->b.exact = false;
+   nir_def *sn = nir_fsin(&c->b, x), *cs = nir_fcos(&c->b, x);
+   c->b.exact = was_exact;
+   if (!air_store_ptr(c, p->ptr, cs, 0))
+      return false;
+   air_set(c, &in->base, air_val_ssa(c, sn));
+   return true;
+}
+
 /* -- the dispatcher ----------------------------------------------------- */
 
 bool
@@ -2634,6 +2890,9 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
       return atomic_op(c, in, &n);
    if (!strcmp(n.part[0], "discard_fragment"))
       return discard_op(c, in);
+   if (!strcmp(n.part[0], "sincos") || !strcmp(n.part[0], "fast_sincos") ||
+       !strcmp(n.part[0], "precise_sincos"))
+      return sincos_op(c, in);
 
    bool handled = false;
    /* before math_op, which resolves every argument as a number: these take a
@@ -2652,7 +2911,7 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
    const char *op = n.part[0];
    if (strstr(op, "texture") || strstr(op, "_depth_") || !strncmp(op, "sample", 6) ||
        !strncmp(op, "gather", 6) || !strncmp(op, "read_", 5) || !strncmp(op, "write_", 6) ||
-       strstr(op, "_lod_"))
+       strstr(op, "_lod_") || !strcmp(op, "get_read_sampler"))
       return texture_op(c, in, &n);
 
    /* The rest of Apple's pack family, named as absent rather than as undecided.

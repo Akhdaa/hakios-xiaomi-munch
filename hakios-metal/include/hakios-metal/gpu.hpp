@@ -138,15 +138,17 @@ public:
 
 private:
     friend class Gpu;
-    Bo(Gpu& gpu, uint32_t handle, uint64_t size, uint64_t iova, void* cpu)
-        : gpu_(gpu), handle_(handle), size_(size), iova_(iova), cpu_(cpu) {}
+    Bo(Gpu& gpu, uint32_t handle, uint64_t size, uint64_t iova, void* cpu, uint32_t flags = 0)
+        : gpu_(gpu), handle_(handle), size_(size), iova_(iova), cpu_(cpu), flags_(flags) {}
     Gpu& gpu_;
     uint32_t handle_;
     uint64_t size_;
     uint64_t iova_;
     void* cpu_;
-    bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown)
+    uint32_t flags_ = 0;
+    bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown / pooled)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
+    bool poolable_ = false;  // true for Bo allocated via newBo (eligible for Gpu pool reuse)
 };
 
 struct BoUse {
@@ -154,12 +156,19 @@ struct BoUse {
     bool write;
 };
 
+// the surface buffers command.cpp's surfaceBuffer keeps past their last user for GPU, let go (before GPU itself goes)
+void forgetSurfaceBuffers(const class Gpu* gpu);
+
 class Gpu {
 public:
     explicit Gpu(std::unique_ptr<Transport> transport) : t_(std::move(transport)) {}
+    // (after every CommandQueue over it is gone: QueueHold)
     ~Gpu();
 
-    // The queue releases this after its last access to the device, including pool destruction.
+    // A CommandQueue's hold on its Gpu, its first member and so the last of it let go: the destructor waits for every
+    // one. A queue lives as long as its last command buffer, and the last one may go on a thread of the driver's own
+    // (the queue's waiter, a deferred commit's recorder) while the owner is closing the device: that queue's pools and
+    // command memory are still going back to this Gpu then, and a Gpu freed under them corrupted the heap.
     class QueueHold {
     public:
         explicit QueueHold(Gpu& gpu);
@@ -178,8 +187,11 @@ public:
     // how many times the kernel has reset a hung GPU in this run (0 when it cannot say)
     uint64_t faults();
 
+    void setPoolEnabled(bool on) { poolEnabled_ = on; }
+    bool poolEnabled() const { return poolEnabled_; }
+
     // a buffer of SIZE bytes (rounded up to a page), its GPU address and its mapping; nullptr with *error set
-    std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error);
+    std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error, bool zero = true, bool* reused = nullptr);
     // the bytes of every Bo newBo made and that is still the GPU's: MTLDevice's currentAllocatedSize, which a game
     // sizes what it keeps resident by (Resident Evil 4 asks)
     uint64_t allocatedBytes() const { return allocated_.load(std::memory_order_relaxed); }
@@ -221,10 +233,22 @@ public:
 
 private:
     friend class Bo;
+    struct PooledBo {
+        uint32_t handle;
+        uint32_t flags;
+        uint64_t size;
+        uint64_t iova;
+        void* cpu;
+    };
     std::mutex queuesLock_;
     std::condition_variable queuesGone_;
     uint32_t queues_ = 0;   // (under queuesLock_) QueueHolds alive
     std::atomic<uint64_t> allocated_{0};
+    std::mutex poolLock_;
+    std::vector<PooledBo> pool_;
+    uint64_t poolBytes_ = 0;
+    bool poolEnabled_ = false;
+    bool closing_ = false;
     void release(Bo& bo);
     std::unique_ptr<Transport> t_;
 };

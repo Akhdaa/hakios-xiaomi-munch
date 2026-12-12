@@ -7,7 +7,7 @@
 /*
  * The MTLB container of a .metallib: a header, a function list of tagged
  * fields, and one LLVM module per function. Worked out against the files of
- * iOS 16.5 (docs/metal.md, section 9.1; tools/metallib.py is the same in
+ * iOS 16.5 (docs/metal.md, section 9.1; components/metal/tools/metallib.py is the same in
  * Python).
  */
 
@@ -38,10 +38,14 @@ rd16(const uint8_t *p)
    return p[0] | p[1] << 8;
 }
 
+/* [off, off + len) inside [0, size), worked out without the sum, which wraps
+ * for the offsets a file may give (and a pointer past the buffer is not one
+ * that may be compared)
+ */
 static bool
-inside(uint64_t offset, uint64_t length, uint64_t size)
+inside(uint64_t off, uint64_t len, uint64_t size)
 {
-   return offset <= size && length <= size - offset;
+   return off <= size && len <= size - off;
 }
 
 bool

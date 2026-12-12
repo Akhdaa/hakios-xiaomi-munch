@@ -43,22 +43,37 @@ public:
     void* contents() const { return bo_->cpu(); }
     uint64_t gpuAddress() const { return bo_->gpuAddress(); }
     const Bo& bo() const { return *bo_; }
+    Bo& bo() { return *bo_; }
+    // GPU-only memory (Metal's private or memoryless storage: no processor reads or writes it, setGpuOnly) whose last
+    // writer left its contents undefined -- a pass in tiles that did not store it (DontCare, or a multisample attachment
+    // only resolved) -- so that a Load from it can load nothing: Metal leaves such contents undefined, and Maps' 4x
+    // target, resolved and not stored every frame, was loaded again by the next frame's pass, 23 MB of samples for
+    // nothing (CommandBuffer::closePass). Any write recorded after (CommandBuffer::use) makes it defined again.
+    void setGpuOnly(bool on) { gpuOnly_.store(on, std::memory_order_relaxed); }
+    bool gpuOnly() const { return gpuOnly_.load(std::memory_order_relaxed); }
+    void setDiscarded(bool on) const { discarded_.store(on && gpuOnly(), std::memory_order_relaxed); }
+    bool discarded() const { return discarded_.load(std::memory_order_relaxed); }
 
 private:
     friend std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo* info, std::string* why);
     std::unique_ptr<Bo> bo_;
     uint64_t length_;
+    std::atomic<bool> gpuOnly_{false};
+    mutable std::atomic<bool> discarded_{false};
 };
 
-std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why);
+std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zero = true);
 // the live Buffer whose memory holds GPU address ADDRESS, and *OFFSET its offset in it; nullptr when none does. An
 // argument buffer names a buffer member by the address it was encoded with (setBuffer:offset:atIndex:, or the
 // gpuAddress an application writes itself), and this is how the draw finds the Buffer to bind and keep.
 std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset);
 // IOSurface SURFACE_ID's memory as a Buffer, *INFO what the kernel says of the surface. One Buffer per surface while it
 // lives: a second ask for the same surface gets the same Buffer (the kernel's handle for it is one), so that the
-// handle is closed once, by the last owner. nullptr with *why.
+// handle is closed once, by the last owner. The last four wrapped are kept past their last user, a surface wrapped
+// again then answered without the kernel (the window server wraps its display's page anew every frame). nullptr with *why.
 std::shared_ptr<Buffer> surfaceBuffer(Gpu& gpu, uint32_t surfaceId, SurfaceInfo* info, std::string* why);
+// B, which surfaceBuffer gave for a texture that was then refused, not kept for the next wrap
+void forgetSurfaceBuffer(const Gpu* gpu, const std::shared_ptr<Buffer>& b);
 
 class CommandBuffer : public std::enable_shared_from_this<CommandBuffer> {
 public:
@@ -76,7 +91,8 @@ public:
     int64_t gpuNanoseconds() const { return completedAt_ - committedAt_; }
 
     // --- the blit encoder's work, recorded into this command buffer ---
-    bool copy(const Buffer& from, uint64_t fromOffset, const Buffer& to, uint64_t toOffset, uint64_t length);
+    bool copy(const Buffer& from, uint64_t fromOffset, const Buffer& to, uint64_t toOffset, uint64_t length,
+              const render::Options& options = render::Options{});
     bool fill(const Buffer& buffer, uint64_t offset, uint64_t length, uint8_t value);
     // --- the compute encoder's work (compute.hpp): KERNEL over GROUPS work groups of LOCAL threads each (nullptr:
     // the kernel's own size), BUFFERS bound by index, IMMEDIATES in place of the kernel's constants (nullptr: its own).
@@ -112,9 +128,25 @@ public:
     // a blit the caller could not record (a buffer not in the GPU's memory, say): the buffer ends in the error state
     void refuse(const std::string& why) { fail(why); }
     // a buffer it uses, kept alive until it completes (the owner may let go of it before that)
-    void keep(std::shared_ptr<const Buffer> b) { kept_.push_back(std::move(b)); }
+    void keep(const std::shared_ptr<const Buffer>& b) {
+        const Buffer* p = b.get();
+        if (p == nullptr) return;
+        for (size_t i = 0; i < kKeepCache; i++) {
+            if (keptBufCache_[i] == p) return;
+        }
+        keptBufCache_[keptBufNext_++ & (kKeepCache - 1)] = p;
+        kept_.push_back(b);
+    }
     // anything else it uses (a compiled kernel's words), the same way
-    void keepAlive(std::shared_ptr<const void> p) { keptAny_.push_back(std::move(p)); }
+    void keepAlive(const std::shared_ptr<const void>& p) {
+        const void* raw = p.get();
+        if (raw == nullptr) return;
+        for (size_t i = 0; i < kKeepCache; i++) {
+            if (keptAnyCache_[i] == raw) return;
+        }
+        keptAnyCache_[keptAnyNext_++ & (kKeepCache - 1)] = raw;
+        keptAny_.push_back(p);
+    }
     // OTHER's recorded work after this one's, as if it had been recorded here: its packets, what it names and what it
     // keeps alive -- a parallel render encoder's sub-encoders each record into a command buffer of their own, from any
     // thread in any order, and are appended in the order they were made. OTHER is left empty and is not committed; an
@@ -141,22 +173,63 @@ public:
     // what each costs, beside what it was (a draw pass with its target's size and its draws, a copy, a clear, a
     // dispatch). Read once the buffer has completed. metal_fps names a frame's slowest passes with it.
     enum PassKind : uint32_t { kPassDraw = 0, kPassCopy = 1, kPassClear = 2, kPassDispatch = 3 };
-    struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; std::string sysmemWhy; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
+    struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; uint32_t fetches = 0, barriers = 0; std::string sysmemWhy; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
     static constexpr uint32_t kMaxProfiled = 64;
     void setProfile(bool on) { profile_ = on; }
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
     // the counter at both (so the draws no longer overlap: what each costs alone), with its program's name. Which
     // draws of a heavy frame are heavy is read off these (metal_fps=draws).
-    struct DrawTime { std::string name; double us; uint32_t pass = 0, area[4] = {}; };   // PASS: its pass among passTimes'; AREA render::drawArea's
+    // PASS: its pass among passTimes'; AREA render::drawArea's; SLOT its stamps' (-1: a draw in tiles, listed and not timed)
+    struct DrawTime { std::string name; double us; uint32_t pass = 0, area[4] = {}; int32_t slot = -1; };
     static constexpr uint32_t kMaxProfiledDraws = 512;
     void setProfileDraws(bool on) { profileDraws_ = on; }
     std::vector<DrawTime> drawTimes() const;
     // render::Options::gmem for this buffer's draws besides each draw's own (both must allow it): the C API's switch
     void setGmem(bool on) { gmem_ = on; }
     // GMEM's refinements off, for a bisect on the phone: kGmemWholeArea tiles the whole window whatever the draws touch,
-    // kGmemEveryAttachment loads and stores every attachment, kGmemFetchBarrier orders a fetch by the barrier
-    enum : uint32_t { kGmemWholeArea = 1, kGmemEveryAttachment = 2, kGmemFetchBarrier = 4 };
+    // kGmemEveryAttachment loads and stores every attachment, kGmemFetchBarrier orders a fetch by the barrier;
+    // kGmemFetchNoBarrier leaves a tile's fetch to the rasterizer's ordering alone, kGmemOrderAll puts every draw of a
+    // GMEM pass in that ordering and leaves the barrier out (both measurements: their pictures may be wrong)
+    // kGmemFetchWeight: a pass's fetching draws count once, as any other draw, against setGmemMinDraws (gmemWeight)
+    // kGmemHeavyBarrier: a tile's fetch barrier with a wait for idle before its CACHE_INVALIDATE as well
+    // kGmemLoadUndefined: a Load of GPU-only memory a pass in tiles left undefined loads it all the same (Buffer::discarded)
+    // (render::Options::fbReadBarrierLight off)
+    // kGmemSysmemUnordered: a fetching draw in sysmem with the barrier alone, its own primitives unordered
+    // (render::Options::fbReadOrderedSysmem off: a wrong picture wherever one draw's primitives overlap)
+    // kGmemAlwaysDual: a pass whose like cleared the bar last time recorded both ways all the same, as before
+    // kGmemNoLikely: GMEM shared among all of a pass's attachments as it opens, not those its like touched, as before
+    // (render::gmemPlan's LIKELY)
+    // kGmemUncondLoadStore: every tile of a binned pass loads and stores, primitives in it or not, as before
+    // (render::Options::gmemCondLoadStore off)
+    // kGmemByDrawsAlone: GMEM or sysmem by setGmemMinDraws' bar alone, not also by what the pass's like cost
+    // (CommandQueue::likeVerdict), as before
+    // kGmemInlineState: a pass in tiles with each draw's state inline in its draws' words, deduplicated, as before -- not in
+    // draw-state groups (CommandBuffer::appendGrouped)
+    enum : uint32_t { kGmemWholeArea = 1, kGmemEveryAttachment = 2, kGmemFetchBarrier = 4, kGmemFetchNoBarrier = 64, kGmemOrderAll = 128,
+                      kGmemFetchWeight = 512, kGmemHeavyBarrier = 1024, kGmemNoShare = 8192, kGmemSysmemUnordered = 16384,
+                      kGmemAlwaysDual = 32768, kGmemNoLikely = 65536, kGmemLoadUndefined = 262144, kGmemUncondLoadStore = 524288,
+                      kGmemByDrawsAlone = 131072, kGmemInlineState = 1048576,
+                      // (a bisect of the draw-state groups on the phone: the program in the resources' group, every group
+                      // DIRTY, no SP_FS_CTRL_REG0 0 at a tile's start)
+                      kGmemGroupsOneProgram = 1u << 21, kGmemGroupsAllDirty = 1u << 22, kGmemGroupsNoCtrlReset = 1u << 23,
+                      // (render::Options::gmemCondDraws off: a tile no primitive reaches runs its draws' words, as before)
+                      kGmemUncondDraws = 1u << 24,
+                      // (bins about as tall as wide rather than strips of the screen's width: GmemPlan::square)
+                      kGmemSquareBins = 1u << 25,
+                      // (a draw's static state in the groups by register, encoded for every draw, as before: no group of
+                      // its own -- CommandBuffer::OpenPass::statics)
+                      kGmemNoStatics = 1u << 26,
+                      // (a diagnostic: a draw whose static group was found by its key has its static words made anyway
+                      // and compared with the group's -- drawstats::staticMismatch; the groups keep a copy of their words)
+                      kGmemVerifyStatics = 1u << 27,
+                      // (the static groups' bisect, 01.12: set again before every draw; every other group set again
+                      // after one; a new copy of the words at every switch instead of the address the pass had)
+                      kGmemStaticsEveryDraw = 1u << 28, kGmemStaticsAllAfter = 1u << 29, kGmemStaticsNewCopy = 1u << 30,
+                      // (an attachment the pass neither stores nor reads, written all the same, keeps its bin and its
+                      // writes, as before: GmemPlan::dead)
+                      kGmemKeepDead = 1u << 31 };
     void setGmemOff(uint32_t bits) { gmemOff_ = bits; }
+    void setStaticsExclude(uint32_t blocks) { staticsExclude_ = blocks; }   // (render::kStatics*: the bisect's)
     // GMEM or sysmem for each pass by CommandQueue::preferGmem (each pass stamped for it) rather than GMEM whenever a
     // pass can have it: what the plug-in asks; off by default, so that a test gets the mode it asks for
     void setGmemTuned(bool on) { tuning_ = on; }
@@ -165,6 +238,19 @@ public:
     // 22 ms in GMEM against 17 to 31 in sysmem, its passes of 45 to 49 draws 8 to 10 against 6 to 8, its light ones 5
     // against 0.13.
     void setGmemMinDraws(uint32_t draws) { gmemMinDraws_ = draws; }
+    void setGmemMaxTiles(uint32_t tiles) { gmemMaxTiles_ = tiles; }
+    // what a pass weighs against that bar: its draws, and kFetchWeight more for each that reads its attachments -- in
+    // sysmem each such draw waits for the colour cache's flush and reads the target from memory (render::encodeInPass's
+    // barrier), in GMEM it reads the tile. CoreAnimation's paths, path_blit cut to its mask (ca_paths.h), left 47 draws
+    // and 12 fetches in the home screen's main pass: 19 ms in sysmem while the page moved (logs/080158-run.log). And a
+    // pass with any fetch weighs the bar at least: the rasterized wallpaper drawn again into its 896x1856 texture as an
+    // app opened, its stripes by the path renderer -- 9 draws, 2 of them fetches, weighing 25 -- took 293 ms in sysmem,
+    // a frame of a third of a second (logs/113822-run.log).
+    static constexpr uint32_t kFetchWeight = 8;
+    uint32_t gmemWeight(uint32_t draws, uint32_t fetches) const {
+        if ((gmemOff_ & kGmemFetchWeight) || fetches == 0) return draws;
+        return std::max(draws + kFetchWeight * fetches, gmemMinDraws_);
+    }
     // render::Options::gmemBinning for this buffer's draws besides each draw's own (either asks for it)
     void setGmemBinning(bool on) { gmemBinning_ = on; }
     // every fragment texture the null texture (1x1, always in the texture cache): wrong pictures, but a draw's time then
@@ -174,6 +260,7 @@ public:
     const std::string& gmemRefusal() const { return gmemWhy_; }
     // the words recorded so far (what the command processor will read)
     size_t streamWords() const { return stream_.words().size(); }
+    size_t streamCapacity() const { return stream_.capacity(); }   // (words it holds room for: the queue's memory, takePass)
     std::vector<PassTime> passTimes() const;
     // why profiled pass I of a draw was drawn in sysmem ("" for a GMEM pass, or one not profiled); valid while the buffer lives
     const char* passSysmemWhy(size_t i) const { return i < profiled_.size() ? profiled_[i].sysmemWhy.c_str() : ""; }
@@ -186,12 +273,6 @@ public:
 private:
     // A quarantined buffer can outlive the queue and C API device wrapper.
     std::shared_ptr<Gpu> device_;
-    // The queue, kept alive by every command buffer of it: the last reference to a queue may go inside a completed
-    // handler (the plug-in's command buffer releasing its queue there), and the buffer still gives its memory back to
-    // the queue after that. Let go (by the waiter, under the queue's lock) when the buffer is quarantined: the queue
-    // holds those for its life, and the two holding each other would outlive everyone.
-    std::shared_ptr<CommandQueue> owner_;
-    CommandQueue& queue_;
     bool fail(const std::string& why);
     bool skipRefused_ = false;
     Counts counts_;
@@ -199,11 +280,14 @@ private:
     bool tuning_ = false;     // setGmemTuned's (cleared by a failed stamp buffer too)
     bool profileDraws_ = false;
     std::vector<DrawTime> drawsProfiled_;
+    uint32_t timedDraws_ = 0;   // (drawsProfiled_ with stamps: the next one's slot)
     std::shared_ptr<Buffer> drawStamps_;
     void drawStamp(uint32_t slot);
     bool gmem_ = true;
     uint32_t gmemOff_ = 0;
+    uint32_t staticsExclude_ = 0;
     uint32_t gmemMinDraws_ = 0;
+    uint32_t gmemMaxTiles_ = 0;
     bool gmemBinning_ = false;
     bool nullFsTextures_ = false;
     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
@@ -222,7 +306,41 @@ private:
                      const uint32_t* immediates, const compute::Options& options);
     // the end of it, however it ends: the status, the handlers (which see that status), and only then the waiters
     void finish(Status s, bool recycle = true);
-    void use(const Buffer& b, bool write) { uses_.push_back(BoUse{&b.bo(), write}); }
+    void use(const Buffer& b, bool write) {
+        const Bo* bo = &b.bo();
+        const size_t h = ((reinterpret_cast<uintptr_t>(bo) >> 5) & (kUseHash - 1)) & ~size_t(1);
+        UseSlot& s0 = useHash_[h];
+        // (a write to an entry the damage has already seen (settleDamage, from damageSeen_ on) is a new entry, so that
+        // its damage is counted)
+        if (s0.bo == bo && s0.idx < uses_.size() && uses_[s0.idx].bo == bo && (!write || s0.idx >= damageSeen_)) {
+            if (write) uses_[s0.idx].write = true;
+        } else {
+            UseSlot& s1 = useHash_[h + 1];
+            if (s1.bo == bo && s1.idx < uses_.size() && uses_[s1.idx].bo == bo && (!write || s1.idx >= damageSeen_)) {
+                if (write) uses_[s1.idx].write = true;
+            } else {
+                const uint32_t idx = static_cast<uint32_t>(uses_.size());
+                uses_.push_back(BoUse{bo, write});
+                UseSlot& dst = useHash_[h + ((useEvict_++) & 1)];
+                dst.bo = bo;
+                dst.idx = idx;
+            }
+        }
+        if (write && b.discarded()) b.setDiscarded(false);   // (written: its contents defined again)
+    }
+    void clearCaches() {
+        for (auto& p : keptBufCache_) p = nullptr;
+        for (auto& p : keptAnyCache_) p = nullptr;
+        for (auto& s : useHash_) s = UseSlot{};
+        keptBufNext_ = 0;
+        keptAnyNext_ = 0;
+        useEvict_ = 0;
+        hwInited_ = false;
+        ccuSysmem_ = false;
+        dirtyCcu_.clear();
+        needEndCcuFlush_ = false;
+        nullTex_.reset();
+    }
 public:
     // the buffers named so far, in the order they were named, each with its write flag (append-only until submission):
     // what the C API's surface targets read to find the targets a command buffer wrote
@@ -243,38 +361,43 @@ public:
     public:
         // whether REG held VALUE; it holds VALUE from now on
         bool hold(uint32_t reg, uint32_t value) {
-            if (keys_.empty() || 2 * (used_ + 1) > keys_.size()) grow();
-            const size_t mask = keys_.size() - 1;
+            if (table_.empty() || 2 * (used_ + 1) > table_.size()) grow();
+            const size_t mask = table_.size() - 1;
             for (size_t i = (reg * 2654435761u) & mask;; i = (i + 1) & mask) {
-                if (keys_[i] == reg) {
-                    const bool same = values_[i] == value;
-                    values_[i] = value;
+                Entry& e = table_[i];
+                if (e.key == reg) {
+                    const bool same = e.value == value;
+                    e.value = value;
                     return same;
                 }
-                if (keys_[i] == kEmpty) {
-                    keys_[i] = reg;
-                    values_[i] = value;
+                if (e.key == kEmpty) {
+                    e.key = reg;
+                    e.value = value;
                     used_++;
                     return false;
                 }
             }
         }
         void clear() {
-            std::fill(keys_.begin(), keys_.end(), kEmpty);
+            for (Entry& e : table_) e.key = kEmpty;
             used_ = 0;
+            program.clear();
         }
+        // the last draw's program part (render.cpp: programPart) -- HLSQ_INVALIDATE_CMD, the stages' configuration and
+        // program registers, the code's preloads --, its words: a draw of the same program leaves it out
+        std::vector<uint32_t> program;
     private:
         static constexpr uint32_t kEmpty = ~0u;
+        struct Entry { uint32_t key, value; };
         void grow() {
-            std::vector<uint32_t> keys = std::move(keys_), values = std::move(values_);
-            keys_.assign(std::max<size_t>(1024, keys.size() * 2), kEmpty);
-            values_.assign(keys_.size(), 0);
+            std::vector<Entry> old = std::move(table_);
+            table_.assign(std::max<size_t>(1024, old.size() * 2), Entry{kEmpty, 0});
             used_ = 0;
-            for (size_t i = 0; i < keys.size(); i++) {
-                if (keys[i] != kEmpty) hold(keys[i], values[i]);
+            for (const Entry& e : old) {
+                if (e.key != kEmpty) hold(e.key, e.value);
             }
         }
-        std::vector<uint32_t> keys_, values_;
+        std::vector<Entry> table_;
         size_t used_ = 0;
     };
 
@@ -297,6 +420,10 @@ private:
         // write and read (a framebuffer fetch), as masks -- what closePass tiles, loads and stores
         uint32_t area[4] = {~0u, ~0u, 0, 0};
         uint32_t written = 0, read = 0;
+        // closed for a draw the tiles cannot replay, and the same pass going on in sysmem after it: what the tiles wrote
+        // is stored whatever the store action, as the rest of the pass draws on over it (a DontCare or memoryless
+        // attachment is undefined after the pass, not in the middle of it: CoreAnimation's path mask)
+        bool goesOn = false;
         // Both ways at once (setGmemMinDraws): the draws gathered for tiles in BODIES and, beside them, as a sysmem pass in
         // SYS_STREAM (its head included, deduplicated through REGS), the GMEM head held in HEAD_GMEM; closePass takes the
         // one the pass's draws call for, now that they are known
@@ -306,9 +433,71 @@ private:
         uint32_t clearWords[kMaxColorOutputs][4] = {};
         uint64_t kind = 0;          // render::tuneKeyOf the pass and its ordinal in the buffer among passes of that kind
         uint32_t ordinal = 0, draws = 0;
+        size_t tuneIdx = ~size_t(0); // index in profiled_ so closePass updates tuneKey to the actual closed tier
+        bool promoted = false;      // GMEM by what its like cost (CommandQueue::likeVerdict), its draws under the bar or not
+        uint32_t fetches = 0;       // its draws that read their attachments (a framebuffer fetch): gmemWeight
+        uint32_t barriers = 0;      // ...those that had the fetch barrier (render.cpp:1709): in tiles a run's first, in sysmem each
+        uint32_t missed = 0;        // attachments a draw needed that the plan had no bin for (GmemPlan::unplanned): it ended here
+        uint32_t undefined = 0;     // attachments whose memory was undefined as the pass opened (Buffer::discarded): not loaded
+        // A pass in tiles: each draw's state in draw-state groups (render.cpp: appendGrouped) rather than inline -- the
+        // command processor runs a group only for a draw it draws, so a tile reads a draw that misses it as a
+        // CP_SET_DRAW_STATE of a few words and the draw, not as its hundred-odd words of registers and loads. For each
+        // group: what each of its registers holds in the pass (sorted by register), and the words it was last set to.
+        struct DrawGroup {
+            std::vector<uint32_t> regs, values;
+            std::vector<uint32_t> last;
+            // the words the draw before wrote into this group (appendGrouped): the same again, the group's contents are
+            // the same as when last set, and it is neither built nor compared again
+            std::vector<uint32_t> lastSeg;
+            // where the register after the last one held is (appendGrouped's hold): draws write theirs in the same order
+            // each time, so the next register is most often there, without a search
+            size_t hint = 0;
+        };
+        static constexpr uint32_t kDrawGroups = 7;
+        DrawGroup groups[kDrawGroups];
+        // (appendGrouped) the encoding thread's copy of the groups' registers this pass's entries in it are marked with:
+        // a register packet whose values all stand there already is left out of the draw's words
+        const void* groupMirror = nullptr;
+        uint64_t groupGen = 0;
+        bool grouped = false;       // its draws went into groups (closePass: the groups put away after the tiles)
+        // (grouped) the state the draws' programs and the pass alone decide, each kind a draw-state group of its own, built
+        // once a pass (render::encodeInPass's STATICS): by its draws' static key (CommandBuffer::draw) and a hash of it,
+        // where its words are and how many; and the one set last (its address; 0 for none, or after a packet that made
+        // the groups be set again)
+        struct StaticGroup {
+            uint64_t hash;
+            std::vector<uint8_t> key;
+            uint64_t gpu;
+            uint32_t words;
+            std::vector<uint32_t> copy;   // (kGmemVerifyStatics alone: the words, for the comparison)
+            uintptr_t cpu = 0;            // (where the words are, write-combined: kGmemStaticsNewCopy's bisect reads them)
+            uint64_t lastCopy = 0;        // (kGmemStaticsNewCopy: the copy set last)
+        };
+        std::vector<StaticGroup> statics;
+        int lastStaticIdx = -1;
+        uint64_t staticSet = 0;
+        bool nonStatic = false;     // a draw of the pass went into the groups by register: no static group after it (render.cpp)
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
+        bool wroteSsbo = false;     // a shader wrote via UCHE/stib (needs CACHE_FLUSH_TS on close even before commit)
     };
-    void closePass();
+    void closePass(bool flushCache = false);
+    // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)
+    // (a draw's static state for appendGrouped: the place of its group in the pass's statics, or -1 and its words to make
+    // one of, with its key and the key's hash)
+    struct StaticUse {
+        int found;
+        const pm4::Stream* words;
+        const std::vector<uint8_t>* key;
+        uint64_t hash;
+    };
+    bool appendGrouped(pm4::Stream& to, const pm4::Stream& from, const StaticUse* statics = nullptr);
+    // A pass's record, the one closed last kept with its streams' and shadows' memory for the next pass of this buffer:
+    // made anew for every pass, its streams grew from nothing to a pass's size each time, and the frees of the large ones
+    // went back to the system -- madvise was 8-13% of the window server's time inside draw calls (metal_fps=sample,
+    // logs/204443-run.log)
+    std::unique_ptr<OpenPass> takePass();
+    void retirePass();
+    std::unique_ptr<OpenPass> sparePass_;
     void useAttachments(const RenderPass& pass);
     std::unique_ptr<OpenPass> open_;
     // A piece of a larger buffer, for a draw's or a dispatch's table and a program's words. A buffer of its own for each
@@ -320,8 +509,18 @@ private:
         uint64_t gpuAddress() const { return buffer->gpuAddress() + offset; }
         uint8_t* contents() const { return static_cast<uint8_t*>(buffer->contents()) + offset; }
     };
-    bool piece(uint64_t bytes, Piece* out, std::string* why);
+    bool piece(uint64_t bytes, Piece* out, std::string* why, bool zero = true);
     std::shared_ptr<Buffer> slab_;
+    // ...and the draw-state groups' own (appendGrouped): small and many, kept apart from the tables and uploads so that
+    // where those lie does not depend on whether a pass's state went into groups
+    std::shared_ptr<Buffer> groupSlab_;
+    uint64_t groupSlabUsed_ = 0;
+    bool hwInited_ = false;
+    bool ccuSysmem_ = false;
+    bool needEndCcuFlush_ = false;
+    std::vector<const Buffer*> dirtyCcu_;
+    std::shared_ptr<Texture> nullTex_;
+    bool groupPiece(uint64_t bytes, Piece* out, std::string* why);
     uint64_t slabUsed_ = 0;
     std::vector<std::shared_ptr<Buffer>> slabs_;   // every slab this buffer took, given back to the queue when it is done
     // A program's words where they are already in this command buffer, so that every draw with the program does not
@@ -337,9 +536,27 @@ private:
     uint64_t programAddress(const Kernel& k, std::string* why);
     std::unordered_multimap<const uint32_t*, Uploaded> uploaded_;
 
+    // The queue, kept alive by every command buffer of it: the last reference to a queue may go inside a completed
+    // handler (the plug-in's command buffer releasing its queue there), and the buffer still gives its memory back to
+    // the queue after that. Let go (by the waiter, under the queue's lock) when the buffer is quarantined: the queue
+    // holds those for its life, and the two holding each other would outlive everyone.
+    std::shared_ptr<CommandQueue> owner_;
+    CommandQueue& queue_;
     std::atomic<Status> status_{kNotEnqueued};
     std::string error_;
     pm4::Stream stream_;
+    // a draw's own words before they join the pass (render.cpp: draw), kept from one draw to the next: made anew for
+    // every draw, each grew from nothing a word at a time -- nine allocations for a draw's 350 words, and the phone's
+    // allocator hands large frees back to the system (madvise), which the samples of a draw call showed beside them
+    pm4::Stream drawBody_, drawBodySys_;
+    static constexpr size_t kKeepCache = 16;
+    static constexpr size_t kUseHash = 128;
+    const Buffer* keptBufCache_[kKeepCache]{};
+    const void* keptAnyCache_[kKeepCache]{};
+    size_t keptBufNext_ = 0, keptAnyNext_ = 0;
+    uint32_t useEvict_ = 0;
+    struct UseSlot { const Bo* bo = nullptr; uint32_t idx = 0; };
+    UseSlot useHash_[kUseHash]{};
     std::vector<BoUse> uses_;
     // damageOf's: per buffer object written since resetDamage, the rectangle union (X0 Y0 X1 Y1 inclusive) or whole;
     // the writes among uses_ from DAMAGE_SEEN_ on are not accounted yet (each is the whole of its object)
@@ -357,6 +574,9 @@ private:
     std::condition_variable done_;
     bool finished_ = false;                             // (under lock_) the handlers have run: waitUntilCompleted returns
     uint32_t fence_ = 0;
+public:
+    uint32_t fenceNumber() const { return fence_; }   // its submission's, once committed (0 before; metal_canary)
+private:
     uint64_t faultsAtCommit_ = 0;                       // the GPU's reset count then: one more by completion = given up, not run
     std::unique_ptr<Bo> commands_;
     int64_t committedAt_ = 0, completedAt_ = 0;
@@ -375,6 +595,8 @@ public:
     // reset, their memory never reused (for tests and diagnostics)
     size_t quarantinedCount();
     Gpu& gpu() { return gpu_; }
+    // whether the GPU has passed submission FENCE of this queue, now, without waiting (metal_canary)
+    bool fencePassed(uint32_t fence) { return fence != 0 && gpu_.wait(id_, fence, 0) == 0; }
     // the buffers kept for command streams, idle (to see that they are given back and used again)
     size_t idleCommandBuffers();
     // What a draw binds at the slot the front end reserves for Metal's null texture (Kernel: KernelTexture::isNull): a
@@ -405,11 +627,11 @@ public:
     // A slab for draw tables (CommandBuffer::piece): one a completed command buffer gave back, zeroed as a new one comes,
     // or a new one. The kernel's making of a 256 KB buffer, once every 32 draws, was most of a draw's CPU time on the
     // phone (40 us a draw on a fast core, where the same encoding on the host takes 5).
-    std::shared_ptr<Buffer> takeSlab(uint64_t bytes, std::string* why);
+    std::shared_ptr<Buffer> takeSlab(uint64_t bytes, std::string* why, bool zero = true);
     void giveSlabs(std::vector<std::shared_ptr<Buffer>>* slabs);
     // ...and any other buffer a command buffer makes for itself (a large piece, its counter stamps): BYTES rounded up to
-    // a power of two from 4 KB, zeroed; given back the same way, 32 MB of them kept at most
-    std::shared_ptr<Buffer> takeBuffer(uint64_t bytes, std::string* why);
+    // a power of two from 4 KB, zeroed unless zero=false; given back the same way, 64 MB of them kept at most
+    std::shared_ptr<Buffer> takeBuffer(uint64_t bytes, std::string* why, bool zero = true);
     void giveBuffer(std::shared_ptr<Buffer> b);
     // whether GMEM passes may still be binned: no pass's visibility streams have overrun their pitch (render::kVscOverflowAt,
     // read by checkVsc once a buffer with a binned pass has completed)
@@ -417,6 +639,14 @@ public:
     void checkVsc();
     bool preferGmem(uint64_t key);
     void tuned(uint64_t key, bool gmem, double us);
+    // What the GPU's times of a pass's like say beyond its draws (setGmemMinDraws' bar): +1 GMEM -- its like measured
+    // cheaper in tiles, or heavy in sysmem (kHeavySysmemUs on average) and never tried in tiles, which this time does;
+    // 0 nothing: the draws decide. The bar counts draws, not what they cover: backboardd's passes over Maps, a handful of
+    // full-screen layers each, took 7 to 9 ms in sysmem (every layer read and written through memory) and stayed there.
+    // The dearer mode is tried again every kLikeRetry-th time, what a pass costs drifting.
+    int likeVerdict(uint64_t key);
+    static constexpr double kHeavySysmemUs = 2000;
+    static constexpr uint32_t kLikeRetry = 32;
     // What tells passes into one kind of target apart: the draws the pass at that place in a command buffer (the Nth into
     // this kind of target) had the last time, which preferGmem's key takes in as a class (a frame of CoreAnimation is
     // the same passes in the same order as the one before it, light or heavy). 0 when not seen yet.
@@ -425,6 +655,16 @@ public:
     // only now and then (CoreAnimation's: light frames between the heavy ones of an animation) counts as heavy
     uint32_t peakDraws(uint64_t kind, uint32_t ordinal);
     void noteDraws(uint64_t kind, uint32_t ordinal, uint32_t draws);
+    // ...and the attachments it touched (a mask) in any of its last kLikelyTimes times drawn for tiles: those its GMEM is
+    // shared among as it opens (render::gmemPlan's LIKELY). ~0u when not seen yet: all of them. An attachment touched
+    // now and then keeps its bin, and one touched for the first time ends its pass there once (GmemPlan::unplanned).
+    static constexpr uint32_t kLikelyTimes = 8;
+    uint32_t likelyTouched(uint64_t kind, uint32_t ordinal);
+    void noteTouched(uint64_t kind, uint32_t ordinal, uint32_t touched);
+    // ...and the attachments a draw of it has ever read (a framebuffer fetch): ~0u when not seen yet. One never read and
+    // never stored is written for nothing (GmemPlan::dead); once read, it never is again.
+    uint32_t everRead(uint64_t kind, uint32_t ordinal);
+    void noteRead(uint64_t kind, uint32_t ordinal, uint32_t read);
 
 
 private:
@@ -457,13 +697,21 @@ private:
     std::unordered_map<uint64_t, uint32_t> lastDraws_;   // (under lock_) noteDraws', by kind and ordinal
     struct Peak { uint32_t draws = 0, below = 0; };
     std::unordered_map<uint64_t, Peak> peakDraws_;        // (under lock_) noteDraws' too: peakDraws'
+    // (under lock_) noteTouched's, by kind and ordinal: how many times noted, and for each attachment the count at the
+    // last time it was touched (0: never)
+    struct Touched { uint32_t times = 0; uint32_t at[kMaxColorOutputs] = {}; uint32_t everRead = 0; };
+    std::unordered_map<uint64_t, Touched> touched_;
     std::condition_variable changed_;
     std::deque<std::shared_ptr<CommandBuffer>> inFlight_;
-    // A timeout without a reset leaves these resources pinned for the life of the queue.
+    // (under lock_) command buffers whose wait timed out with the GPU neither finishing nor reset: it may still be
+    // reading their memory, so they are held here for the queue's life -- never freed, never returned to a pool
     std::vector<std::shared_ptr<CommandBuffer>> quarantined_;
     std::vector<std::unique_ptr<Bo>> idle_;
+    // (under lock_) command buffers' streams' memory, given back at submit for the next command buffer (pm4::Stream::release)
+    std::vector<std::vector<uint32_t>> spareStreams_;
     bool quit_ = false;
-    // The waiter may drop the last queue reference. The flag outlives the queue in that case.
+    // set by the destructor when it runs on the waiter's own thread (the last reference let go there), which it cannot
+    // join: the thread is detached and the waiter, which holds this flag and not the queue, returns at once
     std::shared_ptr<bool> orphaned_ = std::make_shared<bool>(false);
     std::thread thread_;
 };

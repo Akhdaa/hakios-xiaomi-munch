@@ -1,6 +1,8 @@
 #include "hakios-metal/pm4.hpp"
 
+#include <algorithm>
 #include <cassert>
+#include <cstring>
 
 namespace hakios::metal::pm4 {
 
@@ -50,15 +52,34 @@ std::vector<std::pair<uint32_t, uint32_t>> ibRuns(const std::vector<uint32_t>& w
 
 void Stream::command(uint32_t opcode, uint32_t count) {
     assert(count <= kMaxType7Count);
+    ready();
     words_.push_back(type7(opcode, count));
+}
+
+// (the words appended by hand: a draw's state is some hundred short register packets built and taken apart again by
+// appendGrouped, and push_back then a range insert for each was a sixth of what encoding a draw cost)
+// a header and its words at the end: room made once, the words copied in without being zeroed first (a resize's
+// zeroes, then the copy over them, were a draw call's __bzero, smp2)
+static inline void append(std::vector<uint32_t>& words, uint32_t header, const uint32_t* values, size_t n) {
+    const size_t at = words.size();
+    if (__builtin_expect(at + 1 + n > words.capacity(), 0)) words.reserve(std::max<size_t>(512, std::max(2 * words.capacity(), at + 1 + n)));
+    words.push_back(header);
+    if (n == 1) {
+        words.push_back(values[0]);
+    } else if (n == 2) {
+        words.push_back(values[0]);
+        words.push_back(values[1]);
+    } else if (n != 0) {
+        words.insert(words.end(), values, values + n);
+    }
 }
 
 void Stream::registers(uint32_t reg, const uint32_t* values, uint32_t count) {
     // more than a header can count goes as several packets, each starting where the one before stopped
+    ready();
     while (count > 0) {
         uint32_t n = count < kMaxType4Count ? count : kMaxType4Count;
-        words_.push_back(type4(reg, n));
-        words_.insert(words_.end(), values, values + n);
+        append(words_, type4(reg, n), values, n);
         reg += n;
         values += n;
         count -= n;
@@ -100,8 +121,9 @@ void Stream::indirect(uint64_t a, uint32_t words) {
 }
 
 void Stream::packet(uint32_t opcode, const uint32_t* words, uint32_t count) {
-    command(opcode, count);
-    words_.insert(words_.end(), words, words + count);
+    assert(count <= kMaxType7Count);
+    ready();
+    append(words_, type7(opcode, count), words, count);
 }
 
 }  // namespace hakios::metal::pm4

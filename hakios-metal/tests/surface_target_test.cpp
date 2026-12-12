@@ -1225,7 +1225,7 @@ std::vector<DamageVerdict> runDamage(const DamageCase& c, hakios_metal_program* 
     hakios_metal_close(d);
     return out;
 }
-// tri_flat linked for BGRA8Unorm, nullptr without the compiler (or its bitcode)
+// tri_flat compiled for the fake A650 and linked for BGRA8Unorm.
 hakios_metal_program* damageProgram() {
     if (!hakios_metal_has_compiler()) return nullptr;
     auto read = [](const char* path) {
@@ -1239,7 +1239,11 @@ hakios_metal_program* damageProgram() {
     };
     std::vector<uint8_t> vs = read("out/host/kernels/tri_flat_vs.bc"), fs = read("out/host/kernels/tri_flat_fs.bc");
     if (vs.empty() || fs.empty()) return nullptr;
-    return hakios_metal_program_new_bitcode(vs.data(), vs.size(), fs.data(), fs.size(), kBGRA8Unorm);
+    hakios_metal_device* d = hakios_metal_open_fake_chip(kA650);
+    hakios_metal_program* p = hakios_metal_program_new_bitcode_on_device(d, vs.data(), vs.size(), nullptr, 0,
+                                                                        fs.data(), fs.size(), nullptr, 0, kBGRA8Unorm);
+    hakios_metal_close(d);
+    return p;
 }
 DamageOp clearDamage(unsigned t) {
     DamageOp o;
@@ -1460,7 +1464,7 @@ TEST(surface_target_damage_property_2_whole_damage_stream_word_for_word) {
             if (size_t(round) < golden.size() && golden[size_t(round)] != h) {
                 streamWrong++;
                 if (printed++ < 5)
-                    std::fprintf(stderr, "  counterexample (round %d%s): command stream 0x%016llx, observed before the fix 0x%016llx\n", round,
+                    std::fprintf(stderr, "  counterexample (round %d%s): command stream 0x%016llx, expected 0x%016llx\n", round,
                                  withDraws ? ", with draws" : "", (unsigned long long)h, (unsigned long long)golden[size_t(round)]);
             }
         }
@@ -1615,7 +1619,7 @@ TEST(surface_target_damage_off_whole_copy_stream_word_for_word) {
             if (size_t(round) < golden.size() && golden[size_t(round)] != h) {
                 streamWrong++;
                 if (printed++ < 5)
-                    std::fprintf(stderr, "  counterexample (round %d%s): command stream 0x%016llx, observed before the fix 0x%016llx\n", round,
+                    std::fprintf(stderr, "  counterexample (round %d%s): command stream 0x%016llx, expected 0x%016llx\n", round,
                                  withDraws ? ", with draws" : "", (unsigned long long)h, (unsigned long long)golden[size_t(round)]);
             }
         }

@@ -16,7 +16,7 @@
 
 /* Where a pointer points. AIR's address spaces say which kind of memory;
  * which buffer, and the byte offset into it, the translator tracks itself
- * (docs/air.md section 3): no pointer in the corpus is ever stored to
+ * (components/metal/docs/air.md section 3): no pointer in the corpus is ever stored to
  * memory or cast to an integer, so a pointer never has to become a number.
  */
 enum air_ptr_class {
@@ -63,6 +63,8 @@ struct air_ptr {
    bool is_image;                    /* a texture the shader writes: an image, not a view */
    nir_def *offset;                  /* bytes, 32-bit; NULL means zero */
    const struct air_type *pointee;   /* for sizes, and for loads without a type */
+   nir_def *is_null;                 /* a carried phi one of whose operands is `null`: true when
+                                      * that one was taken (resolve_pointer_phi); NULL: never null */
 };
 
 enum air_val_kind {
@@ -77,7 +79,7 @@ enum air_val_kind {
     * CHOSEN at run time has no such resolution, so the choice itself is kept
     * and made where the pointer is used. A pointer STORED to memory is the
     * other half of the same problem and has no form here at all -- see
-    * docs/air.md section 3 for what that costs.
+    * components/metal/docs/air.md section 3 for what that costs.
     */
 
    /* `select i1 %c, ptr %a, ptr %b`: .def is the condition and .elems[0..1]
@@ -103,7 +105,7 @@ struct air_val {
  * itself, while a texture or sampler member is a one-field
  * `metal::texture2d` / `metal::sampler` wrapper whose field sits at byte 0 of
  * it -- so the extra `getelementptr` into the wrapper adds nothing to the
- * offset and resolves by the same lookup (docs/air.md section 8.2).
+ * offset and resolves by the same lookup (components/metal/docs/air.md section 8.2).
  */
 struct air_argbuf_member {
    uint64_t offset;        /* bytes from the start of the set: the KEY */
@@ -121,16 +123,34 @@ struct air_argbuf_member {
    bool read, write;
    const char *name, *type_name;
    const struct air_md *node;   /* the member's own air.indirect_argument descriptor */
+
+   /* An `air.indirect_constant` member: SIZE bytes of a number in the set
+    * itself (Metal's constantDataAtIndex:), no descriptor and no binding of
+    * its own -- a load of it reads the set, bound whole (air_argbuf.data_index). */
+   bool data;
+   unsigned size;
 };
 
 struct air_argbuf {
    unsigned metal_index;   /* the SET's own Metal [[buffer(n)]] */
-   unsigned size;          /* air.buffer_size: eight bytes per member */
+   unsigned size;          /* air.buffer_size: the struct's natural layout */
    unsigned param;         /* the entry point's parameter the set arrives as */
    const char *name, *type_name;
    unsigned num_members;
    struct air_argbuf_member *members;
+   /* the constant-buffer binding the set itself is read through when it has
+    * `air.indirect_constant` members (has_data), allocated with the members */
+   bool has_data;
+   bool data_bound;        /* data_index allocated (at the first number read) */
+   bool device;            /* a `device` set (address space 1): its numbers are
+                            * bound as a device buffer, written and atomically
+                            * updated by the shader; a `constant` one's as a
+                            * constant buffer */
+   unsigned data_index;
+   const struct air_md *node;   /* the set's own air.indirect_buffer descriptor */
 };
+
+struct linked_fn;   /* air_to_nir.c: a linked function's module, read and planned */
 
 struct air_ctx {
    void *mem_ctx;
@@ -175,6 +195,15 @@ struct air_ctx {
     */
    struct hash_table *fns;
    nir_deref_instr *ret_deref;
+
+   /* the functions the pipeline links (options->linked), their modules read and
+    * their globals planned before the body is translated (linked_prepare_all) */
+   struct linked_fn *linked;
+   unsigned num_linked;
+
+   /* pointers stored into scratch at a constant byte offset (scratch_ptr_store): a pointer has no bytes, so the
+    * resolution is kept here, keyed by the offset + 1, and a load of a pointer from the same offset gives it back */
+   struct hash_table *scratch_ptrs;
 
    /* ... and, for a callee whose return type is a STRUCT, one out-parameter per
     * member instead of one for the whole value: a NIR function parameter
@@ -263,6 +292,38 @@ struct air_ctx {
    unsigned scratch_size;
    unsigned shared_size;
    unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
+   unsigned tg_params_plus1[8];   /* every [[threadgroup(n)]] argument's parameter + 1, by n */
+
+   /* A resource whose air.location_index is not a number but a program-scope
+    * variable its air.static_init computes from function constants
+    * (VideoToolbox's VTMTSComputeFunction1x1 names every texture so:
+    * `ptr addrspace(2) @__metal_implicit_attr_int_expr_86`). Bound at index 0
+    * while the parameters are read, which come before the initialisers run,
+    * and given the variable's folded value once they have
+    * (resolve_computed_locations); absent when the argument's
+    * air.function_constant predicate folds to false. */
+   struct air_computed_location {
+      unsigned param;        /* c->params[param] */
+      int global;            /* the index: c->m->globals[global] */
+      int predicate;         /* the argument's air.function_constant global, or -1 */
+      unsigned resource;     /* c->info->resources[resource] */
+   } computed_locations[192];  /* (VideoToolbox's VTMTSComputeFunction has more than 32) */
+   unsigned num_computed_locations;
+   nir_load_const_instr *tg_bases_block;   /* the bases' UBO index, set once the bindings are all known */
+   /* a post-tessellation vertex function's control points (translate_input): the
+    * function the module declares to read one, and an input array a location */
+   const struct air_function *cp_fn;
+   nir_variable *cp_vars[16];
+   unsigned cp_count;
+
+   /* pointer phis between DIFFERENT resources (resolve_pointer_phi), by phi */
+   struct hash_table *ptr_phis;
+   /* an image's level slots (air_image_level_slots), by binding: base + 1, 0 none; and how many */
+   unsigned level_base_plus1[16];
+   unsigned level_count[16];
+   /* every other immediate naming that block (runtime_word), set with it */
+   nir_load_const_instr *rt_block_uses[32];
+   unsigned num_rt_block_uses;
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;
@@ -277,6 +338,14 @@ struct air_val *air_val_ssa(struct air_ctx *c, nir_def *def);
 struct air_val *air_val_ptr(struct air_ctx *c, struct air_ptr ptr);
 struct air_val *air_get(struct air_ctx *c, const struct air_value *v);
 void air_set(struct air_ctx *c, const struct air_value *v, struct air_val *val);
+/* two values merged on COND (numbers selected, pointers kept as a choice); NULL with an error */
+struct air_val *air_merge_choice(struct air_ctx *c, nir_def *cond, struct air_val *a, struct air_val *b);
+/* zero of TYPE as a value (an aggregate of zeros, a null pointer); NULL with an error */
+struct air_val *air_zero_val(struct air_ctx *c, const struct air_type *t);
+/* the slots of image BINDING's mip levels (nir_air.h, level_of_plus1): *BASE is level 0's, *COUNT of them, the
+ * slot after them the hole; made once a binding. false with an error when the texture table has no room */
+bool air_image_level_slots(struct air_ctx *c, unsigned binding, bool read, bool write, unsigned *base,
+                           unsigned *count);
 
 /* an SSA value, with aggregates and pointers refused */
 nir_def *air_get_ssa(struct air_ctx *c, const struct air_value *v);
@@ -303,9 +372,14 @@ void air_note(struct air_ctx *c, const char *fmt, ...) PRINTFLIKE(2, 3);
  */
 int air_null_texture_slot(struct air_ctx *c);
 
+/* the binding of the sampler air.get_read_sampler() hands a texel read (iOS 26 and later): no sampler of the
+ * shader's, and nothing a sample may name */
+#define AIR_READ_SAMPLER_BINDING 0xfffffffeu
+
 nir_def *air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
                       unsigned align);
 bool air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned align);
+bool air_argbuf_data_ptr(struct air_ctx *c, struct air_ptr ptr, struct air_ptr *out);
 struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes);
 
 /* air.* and llvm.* calls; the result is set on the instruction by the callee */

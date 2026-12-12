@@ -87,6 +87,18 @@ enum class PixelFormat : uint32_t {
     // ycbcr_matrix (fixed_frag's fc_has_ycbcr_matrix). The TP's NV12 format reads exactly that. Over a surface alone,
     // and for reading alone.
     kYCbCr8_420_2P = 500,
+    // Apple's extended-range ("XR") colour formats, what a CAMetalLayer of a wide-gamut screen is drawn in (ClockKitUI's
+    // quad views, the Astronomy wallpaper's: 555), accepted by -[CAMetalLayer setPixelFormat:] only on a device that
+    // answers -supportsExtendedXR. There is no XR in the A6xx and nothing wide on this panel: the 32-bit ones are kept as
+    // the 8-bit BGRA they come out as (the kernel makes their surfaces 'BGRA': MiniIOSurface.cpp, 'w30r' and 'b3a8'),
+    // in [0, 1], the range a value is shown in here in any case; the 64-bit ones ('w40a') as half floats, the range kept.
+    // Every reader and writer of them is this port's Metal, so they agree.
+    kBGR10A8_2P_XR = 550,      // (private: XR colour and an alpha plane, 'b3a8'; one plane of BGRA here)
+    kBGR10A8_2P_XR_sRGB = 551,
+    kBGRA10_XR = 552,
+    kBGRA10_XR_sRGB = 553,
+    kBGR10_XR = 554,
+    kBGR10_XR_sRGB = 555,
     // ASTC, 128 bits a block of W x H texels: what an asset catalogue's images are on Apple's GPUs (ImageIO stages them
     // through -newTextureLayoutWithDescriptor:). Sampled alone; written by -replaceRegion: in whole blocks.
     // ETC2 and EAC, 4 x 4 blocks of 8 bytes (one or three channels, a 1-bit alpha) or 16 (two channels, or RGBA): sampled
@@ -221,7 +233,10 @@ struct TextureDesc {
     uint32_t depth = 1;                   // a 3D texture's slices (TextureType::k3D, one level); 1 for every other type
     uint32_t samples = 1;                 // MTLTextureDescriptor.sampleCount: 2 or 4 for TextureType::k2DMultisample, 1 for every other type
     // laid out for the GPU alone, tiled and compressed (UBWC, Mesa's fdl6_layout): no rows a CPU can address, its bytes
-    // what the GPU reads compressed. A 2D, one-level, single-sample RGBA8 texture, in a build with Mesa
+    // what the GPU reads compressed. A 2D, one-level, single-sample RGBA8 or BGRA8 texture no kernel stores into, in a
+    // build with Mesa. Sampled alone, it keeps linear rows for this processor beside it (staging); a render target is
+    // drawn, cleared, loaded and stored by the tiles, copied and resolved into and out of, sampled and fetched -- all
+    // through its flag buffer -- and has no rows at all (replace and read refuse it)
     bool compressed = false;
 };
 
@@ -247,6 +262,15 @@ public:
     };
     static std::shared_ptr<Texture> wrapSurface(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, std::string* why,
                                                 const SurfacePlane* chroma = nullptr);
+    // One plane of a surface of several ('420f' and the like) as a plain colour texture: its rows ROW_BYTES apart from
+    // OFFSET in the surface's memory (IOSurfaceGetBaseAddressOfPlane less IOSurfaceGetBaseAddress), PLANE_WIDTH x
+    // PLANE_HEIGHT elements of ELEMENT_BYTES -- an R8 view of the luma that a kernel writes, as PosterBoard's does.
+    struct PlaneView {
+        uint64_t offset;
+        uint32_t rowBytes, width, height, elementBytes;
+    };
+    static std::shared_ptr<Texture> wrapSurfacePlane(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, const PlaneView& plane,
+                                                     std::string* why);
     // -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: a texture whose rows are BUFFER's bytes from OFFSET,
     // BYTES_PER_ROW apart -- the same memory, so a write through either is seen through the other. One level of a
     // colour format, 1D or 2D; the rows the TP takes (a pitch and a start that are multiples of 64 bytes, as for a
@@ -339,6 +363,8 @@ public:
     // the descriptor a stib/ldib addresses it through, at IBO slot numSsbos + index: the same without PITCHALIGN,
     // MIPLVLS and SAMPLES (fd6_view.c:383-397)
     a6xx::TexConst storageDescriptor() const;
+    // level L of a 2D texture as an image of its own: its rows, its pitch, its size (a kernel storing at a run-time level)
+    a6xx::TexConst storageDescriptor(uint32_t level) const;
     // whether a shader that addresses a texture as T (its dim and array form) addresses this one as what it is: the
     // TP reads the descriptor's TYPE and DEPTH, not the instruction's dimension, so any other pairing reads wrong texels
     bool isShaped(const KernelTexture& t) const;
@@ -375,6 +401,14 @@ public:
 private:
     uint64_t ubwcOffset_ = 0;
     uint32_t ubwcPitch_ = 0, ubwcLayerSize_ = 0, ubwcLogW_ = 0, ubwcLogH_ = 0;
+    void takeUbwc(const Texture& p) {   // a view's or a swizzled view's: the parent's compressed layout, flag buffer and all
+        ubwc_ = p.ubwc_;
+        ubwcOffset_ = p.ubwcOffset_;
+        ubwcPitch_ = p.ubwcPitch_;
+        ubwcLayerSize_ = p.ubwcLayerSize_;
+        ubwcLogW_ = p.ubwcLogW_;
+        ubwcLogH_ = p.ubwcLogH_;
+    }
 };
 
 // The border colour table a sampler's BCOLOR indexes, 128 bytes an entry: Metal's MTLSamplerBorderColor in its own

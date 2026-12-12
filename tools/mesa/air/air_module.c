@@ -1088,7 +1088,11 @@ as_version2(struct reader *r, const struct air_bs_entry *e, struct air_bs_entry 
 {
    if (r->m->version >= 2)
       return e;
-   uint64_t *ops = ralloc_array(r->m, uint64_t, e->num_ops + 2);
+   uint64_t *ops = ralloc_array(r->m, uint64_t, (size_t)e->num_ops + 2);
+   if (!ops) {
+      fail(r, "no memory for a record of %u operands", e->num_ops);
+      return NULL;
+   }
    ops[0] = ops[1] = 0;
    memcpy(ops + 2, e->ops, e->num_ops * sizeof(uint64_t));
    *copy = *e;
@@ -1103,6 +1107,8 @@ read_globalvar(struct reader *r, const struct air_bs_entry *e1)
    struct air_module *m = r->m;
    struct air_bs_entry copy;
    const struct air_bs_entry *e = as_version2(r, e1, &copy);
+   if (!e)
+      return false;
    if (e->num_ops < 8)
       return fail(r, "GLOBALVAR too short");
 
@@ -1155,6 +1161,8 @@ read_function_record(struct reader *r, const struct air_bs_entry *e1)
    struct air_module *m = r->m;
    struct air_bs_entry copy;
    const struct air_bs_entry *e = as_version2(r, e1, &copy);
+   if (!e)
+      return false;
    if (e->num_ops < 8)
       return fail(r, "FUNCTION too short");
 
@@ -2316,6 +2324,9 @@ air_module_read(void *mem_ctx, const void *data, size_t size, const char **error
       fail(&r, "no module block");
       goto out;
    }
+   /* once the datalayout is known: it is a module record, and may follow the types */
+   if (!check_types(&r))
+      goto out;
 
    /* The datalayout record can follow the types. */
    if (!check_types(&r))

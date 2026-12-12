@@ -12,14 +12,14 @@
  * pipeline and state objects that hold nothing). It cannot run anything on the GPU yet, and says so: a message it does not know
  * is logged ("HakiosMetal: asked and not implemented: -...") and answers nil/0/NO instead of crashing, so that the question
  * "what does Darwin ask a device first, and in what order?" can be read off the log rather than guessed. The compiler for the shaders is a separate piece and is largely done
- * (docs/air.md: Apple's shader bitcode into Mesa's NIR); the command queue and the kernel side are not started (docs/metal-plan.md).
+ * (components/metal/docs/air.md: Apple's shader bitcode into Mesa's NIR); the command queue and the kernel side are not started (docs/metal-plan.md).
  *
  * _MTLDevice is not in the SDK's Metal.tbd (it lives in the system's own copy of the framework), so the class is made at run
  * time, in the constructor that runs when the bundle is loaded, by objc_allocateClassPair on the _MTLDevice that is there.
  * If there is none, nothing is registered, and Metal drops this plug-in as it does any that is not a _MTLDevice.
  *
  * Status. Step one ran in QEMU (docs/metal-plan.md: what it found). Step two -- buffers, libraries, functions -- was built for
- * Darwin userland 16.5 and run on a Mac only, against the Mac's own Metal (tools/metal-plugin-test.sh, under the address sanitizer: every
+ * Darwin userland 16.5 and run on a Mac only, against the Mac's own Metal (tools/arcturus-plugin-test.sh, under the address sanitizer: every
  * buffer written and read back and freed, the system's five MTLB libraries read, all of their functions by name with their
  * bitcode); it has not run on Darwin yet: metal_test's "what the device makes" is the check for that (QEMU, metal=1).
  */
@@ -29,20 +29,82 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 static Class gBase;                     /* Metal's private _MTLDevice */
 static unsigned int gPort;              /* the IOAcceleratorES service this device was made for */
 static id gDevice;                      /* the device, once made: there is one */
 
+#if TARGET_OS_IPHONE
+static BOOL
+consoleLogAllowed(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static uint64_t window;
+	static unsigned lines;
+	BOOL allowed;
+
+	pthread_mutex_lock(&lock);
+	const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	if (now - window >= 1000000000ULL) {
+		window = now;
+		lines = 0;
+	}
+	allowed = lines < 24;
+	if (allowed) {
+		lines++;
+	}
+	pthread_mutex_unlock(&lock);
+	return allowed;
+}
+#endif
+
+/* Call sites that already limit their diagnostics can reserve their first report. */
 static void
-say(NSString * text)
+sayToLog(NSString *text, __unused BOOL rateLimit)
 {
 	NSLog(@"HakiosMetal: %@", text);
+#if TARGET_OS_IPHONE
+	if (rateLimit && !consoleLogAllowed()) {
+		return;
+	}
+
+	/* The kernel mirrors /dev/console output into the loader's fetched log. */
+	const char *name = getprogname();
+	const char *message = [text UTF8String];
+	char line[512];
+	int n = snprintf(line, sizeof(line), "HakiosMetal[%s %d]: %s",
+	    name != NULL ? name : "unknown", getpid(), message != NULL ? message : "");
+	if (n < 0) {
+		return;
+	}
+	size_t length = strnlen(line, sizeof(line) - 1);
+	for (size_t i = 0; i < length; i++) {
+		if (line[i] == '\r' || line[i] == '\n') {
+			line[i] = ' ';
+		}
+	}
+	line[length++] = '\n';
+
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	if (fd >= 0) {
+		(void)write(fd, line, length);
+		close(fd);
+	}
+#endif
+}
+
+static void
+say(NSString *text)
+{
+	sayToLog(text, YES);
 }
 
 /* -initWithAcceleratorPort: the fifth step of how Metal finds a device. */
@@ -132,7 +194,7 @@ gpu(void)
 	dispatch_once(&once, ^{
 #if !TARGET_OS_IPHONE
 		/* on a Mac, HAKIOS_METAL_FAKE=1: the core's fake GPU, which runs the command streams it is given, so that command
-		 * buffers and blits are tried there too (plugin/tests/metal-plugin-test.sh, GPU=1) */
+		 * buffers and blits are tried there too (plugin/tests/arcturus-plugin-test.sh, GPU=1) */
 		gGPU = getenv("HAKIOS_METAL_FAKE") != NULL ? hakios_metal_open_fake() : hakios_metal_open();
 #else
 		const char *name = getprogname();
@@ -318,7 +380,7 @@ stubFactory(__unused id self, SEL _cmd)
  *   libraries   -newLibraryWithData:error:, -newLibraryWithURL:error:, -newLibraryWithFile:error:, -newDefaultLibrary...:
  *               the .metallib read (hakios_metallib.c, every offset checked), its functions listed by name and type, and
  *               -newFunctionWithName: giving a function that knows its name, its type and its module (the AIR bitcode the
- *               shader compiler of docs/air.md takes). Nothing is compiled yet: a pipeline made of such a function is still
+ *               shader compiler of components/metal/docs/air.md takes). Nothing is compiled yet: a pipeline made of such a function is still
  *               the empty stub above, and the log says so.
  *
  * Each is a class of ours made at load time, as the others are (a subclass of Metal's private _MTLResource, _MTLLibrary and
@@ -397,7 +459,7 @@ deallocWith(id self, SEL _cmd, Class cls, void (*free_state)(void *))
  * -dealloc of the queue (and of what is made like it): the state freed by FREE (NULL: none), then NSObject's own, not Metal's.
  * The queue is made with -init, not with Metal's initializer (-initWithDevice:), and _MTLCommandQueue's -dealloc lets go of what
  * that makes: its dispatch queue, NULL here. dispatch_release(NULL) faulted on the phone as metal_test's blits ended, and does
- * in plugin/tests/metal_plugin_test.m on a Mac (GPU=1).
+ * in plugin/tests/arcturus_plugin_test.m on a Mac (GPU=1).
  */
 static void
 deallocPlain(id self, SEL _cmd, void (*free_state)(void *))
@@ -681,7 +743,7 @@ deviceNewBufferNoCopy(__unused id self, __unused SEL _cmd, void *bytes, unsigned
     void (^deallocator)(void *, NSUInteger))
 {
 	if (bytes == NULL || ((uintptr_t)bytes & (uintptr_t)(getpagesize() - 1)) != 0) {
-		say(@"newBufferWithBytesNoCopy: the memory must start on a page (as Metal says): nil");
+		say(@"newBufferWithBytesNoCopy: the memory must start on a page: nil");
 		return nil;
 	}
 	return bufferMake(bytes, length, options, NO, deallocator);
@@ -754,7 +816,7 @@ functionNoConstants(__unused id self, __unused SEL _cmd)
 	return [NSDictionary dictionary];
 }
 
-/* not Metal's: the function's AIR module, for the shader compiler (docs/air.md) */
+/* not Metal's: the function's AIR module, for the shader compiler (components/metal/docs/air.md) */
 static id
 functionBitcode(id self, __unused SEL _cmd)
 {
@@ -996,8 +1058,8 @@ deviceUnifiedMemory(__unused id self, __unused SEL _cmd)
 
 /*
  * What CoreImage's CIMetalDeviceGetLimits reads of a device and _MTLDevice does not answer (Apple's own GPU devices do): without
- * them every CIContext creation throws, and a process drawing symbols through CoreImage (iconservicesagent) ends. UniXNU's
- * AdrenoMetal found this on iPadOS 17; the answers are the same here: no memory of its own, the system's shared.
+ * them every CIContext creation throws, and a process drawing symbols through CoreImage (iconservicesagent) ends (iPadOS 17
+ * asks the same); the answers: no memory of its own, the system's shared.
  */
 static uint64_t
 deviceNoDedicatedMemory(__unused id self, __unused SEL _cmd)
@@ -1516,10 +1578,22 @@ commandBufferCommit(id self, __unused SEL _cmd)
 		return;
 	}
 	c->committed = YES;
-	for (void (^handler)(id) in c->scheduled) {
-		handler(self);
-	}
 	hakios_metal_cb_commit(c->cb, commandBufferDone, [self retain]);
+	/* the scheduled handlers once the commit has reached the kernel (HakiosMetalCA.m -waitUntilScheduled), not before it */
+	if ([c->scheduled count] != 0) {
+		NSArray *scheduled = [c->scheduled copy];
+		hakios_metal_cb *cb = c->cb;
+
+		[self retain];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+			hakios_metal_cb_wait_scheduled(cb);
+			for (void (^handler)(id) in scheduled) {
+				handler(self);
+			}
+			[scheduled release];
+			[self release];
+		});
+	}
 }
 
 static void
@@ -1538,8 +1612,13 @@ commandBufferWait(id self, __unused SEL _cmd)
 }
 
 static void
-commandBufferWaitScheduled(__unused id self, __unused SEL _cmd)
+commandBufferWaitScheduled(id self, __unused SEL _cmd)
 {
+	struct commandbuffer *c = slotState(self);
+
+	if (c != NULL && c->committed) {
+		hakios_metal_cb_wait_scheduled(c->cb);   /* (deferred recording: until the commit has reached the kernel) */
+	}
 }
 
 static void
@@ -1793,7 +1872,7 @@ registerQueueClass(void)
 /*
  * Whether this process may be shown the device, by the level of boot-arg metal (read from sysctl kern.bootargs):
  *
- *   metal=1  only the program metal_test (userland/src/metal_test.m): the safe level, for seeing what Metal does with the device
+ *   metal=1  only the program metal_test (components/metal/src/metal_test.m): the safe level, for seeing what Metal does with the device
  *   metal=2  every process but backboardd
  *   metal=3  every process, backboardd too, to find out what the window server asks
  *   metal=4  applications only, as hakios-alioth and the OnePlus 8 Pro port: the window server, the home screen and
@@ -1807,7 +1886,7 @@ registerQueueClass(void)
  * is started again. A device that is shown to a process that cannot use it costs that process, so it is shown to as few as the
  * experiment needs.
  *
- * Besides the level, a file HakiosMetal.clients beside the bundle (the way UniXNU's AdrenoMetal chooses its clients) names more
+ * Besides the level, a file HakiosMetal.clients beside the bundle names more
  * processes, one per line, "*" for every one: an image can show the device to the one program being worked on without a boot-arg.
  */
 static BOOL
@@ -1914,7 +1993,7 @@ shownToThisProcess(void)
 		say([NSString stringWithFormat:@"%s is shown the device: HakiosMetal.clients beside the bundle names it", name]);
 		return YES;
 	}
-	say([NSString stringWithFormat:@"%s is not shown the device (metal=%d; 1 is metal_test only, 2 all but backboardd, 3 all)", name, level]);
+	say([NSString stringWithFormat:@"%s is not shown the device (arcturus=%d)", name, level]);
 	return NO;
 }
 
@@ -1959,7 +2038,7 @@ registerDevice(void)
 			class_addProtocol(device, protocol);
 			gProtocols[gProtocolCount++] = protocol;
 		} else {
-			say([NSString stringWithFormat:@"the protocol %s is not in this system's Metal", *name]);
+			say([NSString stringWithFormat:@"the protocol %s is not in this system's runtime", *name]);
 		}
 	}
 	class_addMethod(device, @selector(initWithAcceleratorPort:), (IMP)deviceInit, "@@:I");

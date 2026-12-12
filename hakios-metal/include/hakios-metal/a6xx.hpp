@@ -360,6 +360,8 @@ enum Opcode : uint32_t {
     CP_SET_MODE = 0x63,            // adreno_pm4.xml.h:307  Gallium writes 1 so that CP_SET_DRAW_STATE runs at once, 0 at batch start and pass begin
     CP_SET_VISIBILITY_OVERRIDE = 0x64,  // adreno_pm4.xml.h:298  1 word, 1 at a sysmem pass begin (tu_cmd_buffer.cc:2138-2139); undocumented
     CP_SET_MARKER = 0x65,          // adreno_pm4.xml.h:290
+    CP_REG_TEST = 0x39,            // adreno_pm4.xml.h:306  1 word: a register's bit into the predicate CP_COND_REG_EXEC tests
+    CP_COND_REG_EXEC = 0x47,       // adreno_pm4.xml.h:284  2 words in PRED_TEST mode: the next DWORDS words run only if the predicate holds
     CP_MEM_TO_MEM = 0x73,          // adreno_pm4.xml.h:304
 };
 
@@ -1416,6 +1418,22 @@ inline constexpr uint32_t kGmemCcuColorCacheFraction = 4;          // not-in-hea
 inline constexpr uint32_t kTileAlignW = 32, kTileAlignH = 16;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_align_w/h
 inline constexpr uint32_t kGmemAlignW = 16, kGmemAlignH = 4;       // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_align_w/h (the event blit's granule)
 inline constexpr uint32_t kTileMaxW = 1024, kTileMaxH = 1008;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_max_w/h
+// Chip properties used by sysmem rendering and compute. A650 stays in sysmem, so its tile width is recorded
+// here for reference and the GMEM tile planner continues to use the A635's constants above.
+struct ChipInfo {
+    uint32_t numCcu;
+    uint32_t pcPowerCntl;
+    uint32_t tpl1DbgEcoCntl;
+    uint32_t ucheClientPf;
+    uint32_t spDbgEcoCntl;
+    uint32_t tileAlignW;
+    bool hasLpac;
+};
+inline constexpr ChipInfo kA635 = {
+    kNumCcu, kMagicPcPowerCntl, kMagicTpl1DbgEcoCntl, kMagicUcheClientPf, kMagicSpDbgEcoCntl, kTileAlignW, true
+};
+inline constexpr ChipInfo kA650 = {3, 2, 0x01008000, 0x00000004, 0x01000000, 96, false}; // freedreno_devices.py, GPUId(650)
+
 // the border color table both TP base registers point at: Gallium's is FD6_MAX_BORDER_COLORS (256) entries of
 // sizeof(struct fd6_bcolor_entry) (128 bytes: 32 fp32/fp16/int words); zeros are a valid table (black, transparent)
 inline constexpr uint32_t kBorderColorBytes = 256 * 128;          // not-in-headers: fd6_texture.h FD6_MAX_BORDER_COLORS * FD6_BORDER_COLOR_SIZE
@@ -2261,6 +2279,18 @@ inline constexpr uint32_t A6XX_RB_BLIT_DST_INFO_COLOR_FORMAT__SHIFT = 7;        
 inline constexpr uint32_t REG_A6XX_RB_BLIT_DST = 0x88d8;                                     // a6xx.xml.h:6325  64-bit
 inline constexpr uint32_t REG_A6XX_RB_BLIT_DST_PITCH = 0x88da;                               // a6xx.xml.h:6328  bytes >> 6
 inline constexpr uint32_t REG_A6XX_RB_BLIT_FLAG_DST = 0x88dc;                                // a6xx.xml.h:6348  64-bit, then FLAG_DST_PITCH: 0 without UBWC
+inline constexpr uint32_t REG_A6XX_RB_BLIT_FLAG_DST_PITCH = 0x88de;                          // a6xx.xml.h:6351
+inline constexpr uint32_t A6XX_RB_BLIT_DST_INFO_FLAGS = 0x00000004;                          // a6xx.xml.h:6302  the destination is UBWC (fdl6_view_init's RB_BLIT_DST_INFO)
+inline constexpr uint32_t A6XX_RB_BLIT_DST_INFO_SAMPLES__MASK = 0x00000018;                  // a6xx.xml.h:6303  the destination's samples: fewer than GMEM's resolves
+inline constexpr uint32_t A6XX_RB_BLIT_DST_INFO_SAMPLES__SHIFT = 3;                          // a6xx.xml.h:6304
+constexpr uint32_t A6XX_RB_BLIT_DST_INFO_SAMPLES(a3xx_msaa_samples v) {
+    return field(v, A6XX_RB_BLIT_DST_INFO_SAMPLES__SHIFT, A6XX_RB_BLIT_DST_INFO_SAMPLES__MASK);
+}
+inline constexpr uint32_t A6XX_RB_BLIT_INFO_DEPTH = 0x00000008;                              // a6xx.xml.h:6388  a depth or stencil attachment's load or store (event_blit_setup)
+// the flag buffer's pitch word, as tu_cs_image_flag_ref writes it from fdl6_view_init's FLAG_BUFFER_PITCH: the pitch and the
+// layer, the same fields as RB_MRT_FLAG_BUFFER_PITCH's
+constexpr uint32_t A6XX_RB_BLIT_FLAG_DST_PITCH_PITCH(uint32_t v) { return (v >> 6) & 0x7ffu; }               // a6xx.xml.h:6354
+constexpr uint32_t A6XX_RB_BLIT_FLAG_DST_PITCH_ARRAY_PITCH(uint32_t v) { return ((v >> 7) << 11) & 0x0ffff800u; }   // a6xx.xml.h:6361
 inline constexpr uint32_t REG_A6XX_RB_BLIT_INFO = 0x88e3;                                    // a6xx.xml.h:6380
 inline constexpr uint32_t A6XX_RB_BLIT_INFO_TYPE__MASK = 0x00000003;                         // a6xx.xml.h:6381
 inline constexpr uint32_t A6XX_RB_BLIT_INFO_TYPE__SHIFT = 0;                                 // a6xx.xml.h:6382
@@ -4110,6 +4140,14 @@ constexpr uint32_t vscBinSize(uint32_t w, uint32_t h) { return (w >> 5) | (h >> 
 constexpr uint32_t vscBinCount(uint32_t nx, uint32_t ny) { return nx << 1 | ny << 11; }
 constexpr uint32_t vscPipeConfig(uint32_t x, uint32_t y, uint32_t w, uint32_t h) { return x | y << 10 | w << 20 | h << 26; }
 constexpr uint32_t cpSetBinData5_0(uint32_t vscSize, uint32_t n) { return vscSize << 16 | n << 22; }   // a6xx: VSC_SIZE 16-21, VSC_N 22-26
+// what the binning pass leaves of each pipe: VSC_STATE_REG(pipe), a bit for each of its bins that any primitive reaches
+// (a6xx.xml.h:4231); a tile without one has nothing drawn in it, and its loads and stores may be left out
+// (tu6_emit_cond_for_load_stores: CP_REG_TEST of that bit, then each load's and store's CP_COND_REG_EXEC in PRED_TEST)
+constexpr uint32_t REG_A6XX_VSC_STATE_REG(uint32_t pipe) { return 0x0c38 + pipe; }
+constexpr uint32_t cpRegTest0(uint32_t reg, uint32_t bit, bool skipWaitForMe) {   // adreno_pm4.xml.h:2664-2695: REG 0-17, BIT 20-24, SKIP_WAIT_FOR_ME 25
+    return (reg & 0x3ffffu) | (bit & 31u) << 20 | (skipWaitForMe ? 1u << 25 : 0u);
+}
+inline constexpr uint32_t kCondRegExecPredTest = 1u << 28;   // CP_COND_REG_EXEC_0_MODE(PRED_TEST) (adreno_pm4.xml.h:2725, PRED_TEST = 1 at :558)
 
 // RB_MRT_BUF_INFO[i]: fd6_view.c:408-413 (no UNK10; A6XX has no LOSSLESSCOMPEN)
 constexpr uint32_t rbMrtBufInfo(a6xx_format fmt, a6xx_tile_mode tile, a3xx_color_swap swap) {
@@ -4466,6 +4504,9 @@ inline constexpr uint32_t REG_A6XX_SP_PS_2D_SRC_PITCH = 0xb4c4;                 
 inline constexpr uint32_t A6XX_SP_PS_2D_SRC_PITCH_PITCH__MASK = 0x00fffe00;                 // a6xx.xml.h:9905
 inline constexpr uint32_t A6XX_SP_PS_2D_SRC_PITCH_PITCH__SHIFT = 9;                         // a6xx.xml.h:9906
 inline constexpr uint32_t REG_A6XX_SP_PS_2D_SRC_FLAGS = 0xb4ca;                             // a6xx.xml.h:10017
+inline constexpr uint32_t REG_A6XX_SP_PS_2D_SRC_FLAGS_PITCH = 0xb4cc;                       // a6xx.xml.h:10020
+inline constexpr uint32_t A6XX_SP_PS_2D_SRC_INFO_FLAGS = 0x00001000;                         // a6xx.xml.h:9855  the source is UBWC
+constexpr uint32_t A6XX_SP_PS_2D_SRC_FLAGS_PITCH(uint32_t v) { return (v >> 6) & 0xffu; }                     // a6xx.xml.h:10023
 static_assert(REG_A6XX_SP_PS_2D_SRC_SIZE == REG_A6XX_SP_PS_2D_SRC_INFO + 1 && REG_A6XX_SP_PS_2D_SRC == REG_A6XX_SP_PS_2D_SRC_INFO + 2 &&
                   REG_A6XX_SP_PS_2D_SRC_PITCH == REG_A6XX_SP_PS_2D_SRC_INFO + 4 && REG_A6XX_GRAS_2D_DST_TL == REG_A6XX_GRAS_2D_SRC_BR_Y + 1,
               "INFO, SIZE, BASE lo, hi, PITCH are one pkt4; the four source coordinates run on into GRAS_2D_DST_TL");

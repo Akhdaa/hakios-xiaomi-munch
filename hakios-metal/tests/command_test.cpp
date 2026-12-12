@@ -105,6 +105,31 @@ TEST(fill_any_length) {
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
 
+// A command buffer of more words than one CP_INDIRECT_BUFFER counts (IB_SIZE: 20 bits, 0xfffff words): 180 000 fills
+// of a word each, six words of stream apiece, some 1.08 million words. Handed over as one IB, the command processor ran
+// its size modulo 2^20 (the fake faults such an IB, as the GPU would cut it); as IBs cut between packets every fill
+// lands. The control: the words before the first fill's and after the last one's are left as they were.
+TEST(a_command_buffer_longer_than_one_indirect_buffer_runs_whole) {
+    Rig r;
+    constexpr uint32_t kFills = 180000;
+    auto b = buffer(r, 4ull * (kFills + 2));
+    memset(b->contents(), 0x11, 4ull * (kFills + 2));
+    auto cb = r.queue->commandBuffer();
+    bool recorded = true;
+    for (uint32_t i = 0; i < kFills; i++) recorded = cb->fill(*b, 4ull * (i + 1), 4, uint8_t(i % 251 + 1)) && recorded;
+    CHECK(recorded);
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    if (cb->status() != CommandBuffer::kCompleted) std::printf("       %s | %s\n", cb->error().c_str(), r.fake->stats().lastFault.c_str());
+    const auto* p = static_cast<const uint8_t*>(b->contents());
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < kFills; i++) wrong += p[4ull * (i + 1)] != uint8_t(i % 251 + 1) || p[4ull * (i + 1) + 3] != uint8_t(i % 251 + 1);
+    CHECK_EQ(wrong, 0u);
+    CHECK(p[0] == 0x11 && p[3] == 0x11 && p[4ull * (kFills + 1)] == 0x11);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+}
+
 TEST(copy_then_fill_in_one_buffer_keeps_order) {
     Rig r;
     auto a = buffer(r, 4096), b = buffer(r, 4096);
@@ -218,6 +243,54 @@ TEST(buffers_are_given_back) {
         CHECK(r.fake->liveBuffers() >= 2);
     }
     CHECK_EQ(r.fake->liveBuffers(), 0u);
+}
+
+TEST(gpu_bo_pool_reuses_zeros_and_cleans_up) {
+    struct SharedFakeTransport : Transport {
+        std::shared_ptr<FakeGpu> inner = std::make_shared<FakeGpu>();
+        int call(uint32_t r, void* d, size_t s) override { return inner->call(r, d, s); }
+        void* map(uint32_t h, uint64_t s) override { return inner->map(h, s); }
+        void unmap(uint32_t h, void* a) override { inner->unmap(h, a); }
+        int64_t nowNs() override { return inner->nowNs(); }
+    };
+    auto t = std::make_unique<SharedFakeTransport>();
+    std::shared_ptr<FakeGpu> fake = t->inner;
+    {
+        Gpu gpu(std::move(t));
+        gpu.setPoolEnabled(true);
+        std::string why;
+        uint32_t handle1 = 0;
+        {
+            auto b1 = newBuffer(gpu, 32768, &why, true);
+            CHECK(b1 != nullptr);
+            handle1 = b1->bo().handle();
+            std::memset(b1->contents(), 0xab, 32768);
+        }
+        // Bo is held in pool (1 live buffer on fake) and allocatedBytes dropped to 0
+        CHECK_EQ(gpu.allocatedBytes(), 0ull);
+        CHECK_EQ(fake->liveBuffers(), 1u);
+        {
+            bool reused = false;
+            int err = 0;
+            auto bo2 = gpu.newBo(32768, kBoWriteCombined, &err, true, &reused);
+            CHECK(bo2 != nullptr && reused);
+            CHECK_EQ(bo2->handle(), handle1);
+            const auto* p = static_cast<const uint8_t*>(bo2->cpu());
+            CHECK_EQ(p[0], 0);
+            CHECK_EQ(p[32767], 0);
+        }
+        {
+            // Unzeroed buffer preserves tail padding zeroing when requested via newBuffer(..., false)
+            auto b3 = newBuffer(gpu, 32000, &why, false);
+            CHECK(b3 != nullptr);
+            CHECK_EQ(b3->bo().handle(), handle1);
+            const auto* p = static_cast<const uint8_t*>(b3->contents());
+            CHECK_EQ(p[32000], 0);
+            CHECK_EQ(p[32063], 0);
+        }
+    }
+    // Destruction of Gpu drains the pool and frees all kernel buffers
+    CHECK_EQ(fake->liveBuffers(), 0u);
 }
 
 TEST(a_bad_stream_is_a_hang_the_kernel_resets_the_gpu_for) {

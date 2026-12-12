@@ -1,7 +1,7 @@
 /*
- * The driver's core as C, for hakios's Metal plug-in (userland/src/HakiosMetal.m), which is C and Objective-C and does
- * not take C++ classes. Every object is an opaque pointer, every call says by its result whether it worked, and a
- * failure leaves its reason for hakios_metal_error().
+ * The Arcturus Engine C ABI, for hakios's runtime plug-in (graphics/arcturus/runtime/HakiosMetalCA.m), which is C and
+ * Objective-C and does not take C++ classes. Every object is an opaque pointer, every call says by its result whether
+ * it worked, and a failure leaves its reason for hakios_metal_error().
  *
  *   device          the GPU, or NULL when the kernel has none to give (no gpu=1, no firmware, QEMU)
  *   buffer          GPU memory with its CPU mapping (write-combined) and its GPU address
@@ -63,6 +63,26 @@ typedef struct hakios_metal_sampler hakios_metal_sampler;
 
 /* the last failure on this thread, in words */
 const char *hakios_metal_error(void);
+/* (a diagnostic) what the draws of tiled passes have cost in words since the last call, and the counts cleared: draws,
+ * their words, register packets and those kept (not all already held), registers held and the held one's place
+ * missed, draw-state groups looked at, the same words as last time, the same contents, built, words of them to the GPU,
+ * draws joined to the last's static state, words of contents built */
+void hakios_metal_draw_stats(uint64_t out[13]);
+/* (and by draw-state group: the groups built, the words of their contents, the draw's own words among them) */
+void hakios_metal_draw_group_stats(uint64_t built[8], uint64_t words[8], uint64_t own[8]);
+/* (the N registers most often written with a new value, most first, and the counts cleared: how many found) */
+int hakios_metal_draw_changed(uint32_t *regs, uint32_t *counts, int n);
+/* (the loads of tiled draws by kind: index (opcode & 3) << 6 | STATE_BLOCK << 2 | STATE_TYPE of CP_LOAD_STATE6's word 0,
+ * the counts cleared) */
+void hakios_metal_draw_loads(uint32_t out[256]);
+/* (registers a tiled draw wrote outside its static state's own group that the group holds: 0 unless something is wrong;
+ * the count cleared) */
+uint64_t hakios_metal_draw_static_overlap(void);
+/* kGmemVerifyStatics (metal_gmem_off 1 << 27): draws whose static group, found by its key, held other words than the
+ * draw's own -- since the last call; *checked the draws compared, first the first difference's description */
+uint64_t hakios_metal_draw_static_mismatch(uint64_t *checked, char *first, size_t size);
+/* the static groups' blocks (render.hpp's kStatics*) written with each draw's own words instead: the bisect's, 01.12 */
+void hakios_metal_cb_set_statics_exclude(hakios_metal_cb *cb, uint32_t blocks);
 
 hakios_metal_device *hakios_metal_open(void);
 /* Opens the A650 for the isolated Metal.framework blit probe. */
@@ -113,6 +133,7 @@ uint64_t hakios_metal_gpu_id(hakios_metal_device *device);
 int hakios_metal_has_compiler(void);
 
 hakios_metal_buffer *hakios_metal_buffer_new(hakios_metal_device *device, uint64_t length);
+hakios_metal_buffer *hakios_metal_buffer_new_unzeroed(hakios_metal_device *device, uint64_t length);
 void hakios_metal_buffer_free(hakios_metal_buffer *buffer);
 void *hakios_metal_buffer_contents(hakios_metal_buffer *buffer);
 uint64_t hakios_metal_buffer_length(hakios_metal_buffer *buffer);
@@ -137,9 +158,28 @@ hakios_metal_kernel *hakios_metal_kernel_compile_bitcode(const void *bitcode, si
 typedef struct hakios_metal_constant {
     unsigned index;
     uint64_t bits;
+    uint64_t more[3];   /* bits 64 to 255 of a vector wider than 64 bits (a float3 or float4, a long2), else 0 */
 } hakios_metal_constant;
 hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_constants(const void *bitcode, size_t size,
     const hakios_metal_constant *constants, unsigned count);
+/* The _on_device compile calls use DEVICE's chip. No device or a chip ID of zero uses the Redwood defaults. */
+hakios_metal_kernel *hakios_metal_kernel_compile_on_device(hakios_metal_device *device, hakios_metal_library *library, const char *function);
+hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_on_device(hakios_metal_device *device, const void *bitcode, size_t size,
+    const hakios_metal_constant *constants, unsigned count);
+/* A compute pipeline's MTLStageInputOutputDescriptor, Metal's numbers: where a kernel's [[stage_in]] attributes are
+ * fetched from (MTLAttributeFormat, MTLStepFunction, MTLIndexType). */
+typedef struct hakios_metal_stage_in {
+    unsigned num_attributes;
+    struct { unsigned location, format, offset, buffer_index; } attributes[31];
+    unsigned num_layouts;
+    struct { unsigned buffer_index, stride, step_function, step_rate; } layouts[31];
+    unsigned index_type, index_buffer_index;
+} hakios_metal_stage_in;
+/* as hakios_metal_kernel_compile_bitcode_constants, a kernel with [[stage_in]] fetching as STAGE_IN says (may be NULL) */
+hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_stage_in(const void *bitcode, size_t size,
+    const hakios_metal_constant *constants, unsigned count, const hakios_metal_stage_in *stage_in);
+hakios_metal_kernel *hakios_metal_kernel_compile_bitcode_stage_in_on_device(hakios_metal_device *device, const void *bitcode, size_t size,
+    const hakios_metal_constant *constants, unsigned count, const hakios_metal_stage_in *stage_in);
 void hakios_metal_kernel_free(hakios_metal_kernel *kernel);
 const char *hakios_metal_kernel_name(hakios_metal_kernel *kernel);
 /* the argument buffer at [[buffer(SET)]] of the function in BITCODE, as MTLFunction's -newArgumentEncoderWithBufferIndex:
@@ -147,6 +187,10 @@ const char *hakios_metal_kernel_name(hakios_metal_kernel *kernel);
  * most MAX of them). Returns how many members the set has -- more than MAX means the arrays were too short -- or -1 with
  * hakios_metal_error(): the front end refused the function, or there is no set at that index. Only the front end runs. */
 int hakios_metal_argument_buffer_layout(const void *bitcode, size_t size, unsigned set, unsigned *ids, unsigned *offsets, unsigned max);
+/* A function's arguments as Metal's pipeline reflection lists them, one tab-separated line each (the AIR front end's
+ * air_module_reflection): into OUT, NUL-terminated, at most OUTSIZE bytes. Returns the text's whole length (call with
+ * OUT NULL to size it), -1 with hakios_metal_error() when the bitcode cannot be read. */
+int hakios_metal_function_reflection(const void *bitcode, size_t size, char *out, size_t outSize);
 /* the bytes of GPU memory DEVICE has allocated and not given back: buffers, textures and the driver's own (command
  * streams, tables); not an IOSurface's, which is its owner's. MTLDevice's currentAllocatedSize. */
 uint64_t hakios_metal_device_allocated_bytes(hakios_metal_device *device);
@@ -164,9 +208,11 @@ unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel *kernel);   
  * buffer the command buffers keep alive while they use it) */
 hakios_metal_texture *hakios_metal_texture_new(hakios_metal_device *device, unsigned type, unsigned pixel_format,
     unsigned width, unsigned height, unsigned usage);
-/* a 2D, one-level RGBA8Unorm (70) or BGRA8Unorm (80) texture the GPU reads compressed (UBWC): what replace and read see
- * are its rows, copied in by the GPU before a draw or a dispatch samples it after they changed. For a texture that is
- * sampled and never drawn into or written by a kernel. NULL with the reason. */
+/* a 2D, one-level RGBA8Unorm (70) or BGRA8Unorm (80) texture the GPU reads compressed (UBWC). With ShaderRead usage
+ * alone, what replace and read see are its rows, copied in by the GPU before a draw or a dispatch samples it after they
+ * changed. With RenderTarget usage too, it is a render target the GPU alone draws, clears, copies, samples and fetches,
+ * and it has no rows: replace and read refuse it, as Metal refuses them on a private texture. Never with ShaderWrite (no
+ * kernel stores into UBWC on this GPU). NULL with the reason. */
 hakios_metal_texture *hakios_metal_texture_new_compressed(hakios_metal_device *device, unsigned pixel_format, unsigned width, unsigned height,
     unsigned usage);
 /* where a texture's pixels live: 0 its own memory, 1 an IOSurface, 2 a buffer's rows, 3 compressed (with rows of its own) */
@@ -219,6 +265,12 @@ void hakios_metal_surface_target_mark_whole(hakios_metal_texture *texture);
  * CHROMA_ROW_BYTES its rows; both planes are sampled as one texture. */
 hakios_metal_texture *hakios_metal_texture_new_iosurface2(hakios_metal_device *device, unsigned surface_id, unsigned plane,
     unsigned pixel_format, unsigned width, unsigned height, unsigned usage, uint64_t chroma_offset, unsigned chroma_row_bytes);
+/* one plane of a surface of several ('420f' and the like) as a plain colour texture: PLANE_OFFSET where the plane starts
+ * in the surface's memory (IOSurfaceGetBaseAddressOfPlane less IOSurfaceGetBaseAddress), PLANE_ROW_BYTES its rows,
+ * PLANE_WIDTH x PLANE_HEIGHT elements of ELEMENT_BYTES; a format of the element's bytes (R8 over a luma plane). */
+hakios_metal_texture *hakios_metal_texture_new_iosurface_plane(hakios_metal_device *device, unsigned surface_id, unsigned pixel_format,
+    unsigned width, unsigned height, unsigned usage, uint64_t plane_offset, unsigned plane_row_bytes, unsigned plane_width,
+    unsigned plane_height, unsigned element_bytes);
 /* -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: a texture over BUFFER's bytes from OFFSET, BYTES_PER_ROW apart
  * (the same memory). NULL with the reason: a pitch or start that is not a multiple of 64 bytes, a pitch past the
  * descriptor's field (4 MiB less 64 bytes), rows past the buffer, a format, type or level count a buffer does not take. */
@@ -245,6 +297,9 @@ unsigned hakios_metal_texture_iosurface(hakios_metal_texture *texture);   /* its
 uint64_t hakios_metal_texture_resource_id(hakios_metal_texture *texture);
 uint64_t hakios_metal_sampler_resource_id(hakios_metal_sampler *sampler);
 void hakios_metal_texture_free(hakios_metal_texture *texture);
+/* TEXTURE's memory is the GPU's alone (MTLStorageModePrivate or Memoryless): no processor reads or writes it, so what a
+ * pass leaves undefined in it (a pass in tiles that does not store it) is not loaded by the next (Buffer::setGpuOnly) */
+void hakios_metal_texture_set_gpu_only(hakios_metal_texture *texture, int on);
 void *hakios_metal_texture_contents(hakios_metal_texture *texture);        /* the GPU's rows, write-combined */
 uint64_t hakios_metal_texture_bytes_per_row(hakios_metal_texture *texture); /* the GPU's pitch (MTLTexture.bufferBytesPerRow) */
 uint64_t hakios_metal_texture_gpu_address(hakios_metal_texture *texture);
@@ -357,20 +412,72 @@ hakios_metal_program *hakios_metal_program_new_bitcode_known(const void *vs_bitc
     const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format, unsigned binding,
     const void *bytes, size_t length);
+/* a visible function a pipeline links (MTLLinkedFunctions' functions and privateFunctions): its name and its AIR */
+typedef struct hakios_metal_linked {
+    const char *name;
+    const void *bitcode;
+    size_t size;
+} hakios_metal_linked;
+/* ...with the COUNT functions the two stages link: a call of a function a stage only declares, which the module names
+ * NAME (air.visible_function_references), is a call of LINKED's function called NAME */
+hakios_metal_program *hakios_metal_program_new_bitcode_linked(const void *vs_bitcode, size_t vs_size,
+    const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, const hakios_metal_linked *linked, unsigned count,
+    unsigned color_pixel_format);
+/* ...for a pipeline of SAMPLES (its rasterSampleCount: 1, 2 or 4), with COUNT LINKED functions (0: none): a fragment
+ * function that reads its colour attachments (framebuffer fetch) reads, of a multisample one, the sample it runs for,
+ * and runs once a sample, as Metal runs it. The program's count is SAMPLES, as hakios_metal_program_set_samples would
+ * set it. NULL with the reason (a count other than 1, 2 or 4 among them). */
+hakios_metal_program *hakios_metal_program_new_bitcode_samples(const void *vs_bitcode, size_t vs_size,
+    const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, const hakios_metal_linked *linked, unsigned count,
+    unsigned color_pixel_format, unsigned samples);
+/* Compile all stages for DEVICE's chip, including the built-in fragment stage for depth-only pipelines. */
+hakios_metal_program *hakios_metal_program_new_on_device(hakios_metal_device *device, hakios_metal_library *vs_library, const char *vs,
+    hakios_metal_library *fs_library, const char *fs, unsigned color_pixel_format);
+hakios_metal_program *hakios_metal_program_new_bitcode_on_device(hakios_metal_device *device, const void *vs_bitcode, size_t vs_size,
+    const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format);
+hakios_metal_program *hakios_metal_program_new_bitcode_known_on_device(hakios_metal_device *device, const void *vs_bitcode, size_t vs_size,
+    const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned color_pixel_format, unsigned binding,
+    const void *bytes, size_t length);
+hakios_metal_program *hakios_metal_program_new_bitcode_linked_on_device(hakios_metal_device *device, const void *vs_bitcode, size_t vs_size,
+    const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, const hakios_metal_linked *linked, unsigned count,
+    unsigned color_pixel_format);
+hakios_metal_program *hakios_metal_program_new_bitcode_samples_on_device(hakios_metal_device *device, const void *vs_bitcode, size_t vs_size,
+    const hakios_metal_constant *vs_constants, unsigned vs_count, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, const hakios_metal_linked *linked, unsigned count,
+    unsigned color_pixel_format, unsigned samples);
 /* BASE again with its fragment stage (FS_BITCODE and FS_CONSTANTS, as BASE was made) compiled for the LENGTH BYTES its
  * constant buffer at [[buffer(BINDING)]] holds (compileStage's KnownBuffer): the branches those bytes decide are decided
  * at compile time. Draws whose buffer holds exactly these bytes may use it in BASE's place; BASE's blending, vertex
  * descriptor and sample count come with it. NULL with the reason. */
 hakios_metal_program *hakios_metal_program_specialize(hakios_metal_program *base, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, size_t length);
-/* Specialize using the LENGTH bytes marked by FOLD. NULL FOLD selects every byte. Other bytes
- * are read from the draw's buffer. */
+/* ...the same, but only the bytes FOLD marks (LENGTH of them, non-zero: known) compiled as their values; the others are
+ * read from the draw's buffer as in BASE. Draws whose buffer holds the same marked bytes may use it, whatever the
+ * others hold. FOLD NULL: every byte, as hakios_metal_program_specialize. */
 hakios_metal_program *hakios_metal_program_specialize_part(hakios_metal_program *base, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, const uint8_t *fold, size_t length);
-/* Fill MASK with LENGTH bytes, marking the fragment shader's constant-buffer bytes used by
- * control-flow conditions and memory addresses. Returns 0 or -1 with the reason. */
+/* ...the same only if the stage cache holds that fragment stage already (compiler.hpp: compileStageCached): NULL, and no
+ * reason left, when it does not -- nothing is compiled, so that a draw may ask and wait for the answer */
+hakios_metal_program *hakios_metal_program_specialize_cached(hakios_metal_program *base, const void *fs_bitcode, size_t fs_size,
+    const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, const uint8_t *fold, size_t length);
+/* what the compiler is (compiler.hpp: compilerBuild): a key for what is kept of its answers across boots */
+const char *hakios_metal_compiler_build(void);
+/* the compiled stages of the writable cache (HAKIOS_METAL_CACHE) that are of other builds of the compiler, taken away:
+ * how many */
+unsigned hakios_metal_cache_prune(void);
+/* the stage cache's generation: its files' names begin with it as 8 hex digits (0: no compiler) */
+unsigned hakios_metal_cache_generation(void);
+/* Which of the LENGTH bytes of the fragment function's constant buffer at [[buffer(BINDING)]] its control flow depends on
+ * (compiler.hpp: knownBufferControlBytes): MASK gets LENGTH bytes, 1 where so. 0, or -1 with the reason. */
 int hakios_metal_function_control_bytes(const void *fs_bitcode, size_t fs_size, const hakios_metal_constant *fs_constants,
     unsigned fs_count, unsigned binding, size_t length, uint8_t *mask);
+/* The chip a stage was compiled for. STAGE 0 = vertex, 1 = fragment. 0 if the stage is unavailable. */
+uint32_t hakios_metal_program_stage_chip_id(hakios_metal_program *program, unsigned stage);
 /* STAGE 0 = vertex, 1 = fragment: how many instruction words that stage compiled to */
 unsigned hakios_metal_program_stage_words(hakios_metal_program *program, unsigned stage);
 /* STAGE 0 = vertex, 1 = fragment: how its compiled stage was come by (metal-ca-perf's record): *SOURCE 0 compiled, 1 from
@@ -431,11 +538,16 @@ int hakios_metal_program_set_vertex_layout(hakios_metal_program *program, unsign
 void hakios_metal_program_set_blend(hakios_metal_program *program, int enabled, unsigned rgb_op, unsigned alpha_op,
     unsigned src_rgb, unsigned dst_rgb, unsigned src_alpha, unsigned dst_alpha, unsigned write_mask);
 /* MTLRenderPipelineDescriptor.rasterSampleCount: 1 (the default), 2 or 4; a draw refuses attachments of another count.
- * -1 for any other count */
+ * -1 for any other count. A fragment function that reads its target was compiled for the count it was made with
+ * (hakios_metal_program_new_bitcode_samples): a draw of it into a target of another count is refused by name */
 int hakios_metal_program_set_samples(hakios_metal_program *program, unsigned samples);
 /* ...the same for colour attachment INDEX (0 to 7; 0 is the call above): -1 past 7 */
 int hakios_metal_program_set_blend_at(hakios_metal_program *program, unsigned index, int enabled, unsigned rgb_op, unsigned alpha_op,
     unsigned src_rgb, unsigned dst_rgb, unsigned src_alpha, unsigned dst_alpha, unsigned write_mask);
+
+/* the colour attachments a draw of PROGRAM writes, as a mask: those its fragment function writes ([[color(n)]]) with a
+ * write mask that lets something through (as hakios_metal_program_set_blend_at left it) */
+unsigned hakios_metal_program_color_writes(hakios_metal_program *program);
 
 struct hakios_metal_viewport { double x, y, width, height, znear, zfar; };   /* MTLViewport: origin top left, NDC y up */
 struct hakios_metal_scissor { unsigned x, y, width, height; };              /* MTLScissorRect */
@@ -495,6 +607,12 @@ struct hakios_metal_render_pass {
 	unsigned color0_slice;                    /* color0's layer, face or plane drawn into (MTLRenderPassAttachmentDescriptor.slice) */
 	unsigned depth_level;                     /* the depth attachment's mip level drawn into */
 	unsigned depth_slice;                     /* a depth 2D array's layer drawn into (MTLRenderPassDepthAttachmentDescriptor.slice) */
+	/* each colour attachment's resolveTexture (MTLStoreActionMultisampleResolve or StoreAndMultisampleResolve, as the
+	 * descriptor gives them): RESOLVE[0] colour 0's, RESOLVE[i] more[i - 1]'s, NULL for none; RESOLVE_LEVEL its level.
+	 * The pass resolves into it as it ends -- in tiles as the store, in sysmem by the 2D engine after it -- and the
+	 * attachment's STORE_ACTION says whether its samples are kept besides (Store 1) or not (DontCare 0) */
+	hakios_metal_texture *resolve[8];
+	unsigned resolve_level[8];
 };
 
 /* One draw: PROGRAM over VERTEX_COUNT vertices from VERTEX_START, PRIMITIVE an MTLPrimitiveType (Point 0, Line 1,
@@ -607,6 +725,8 @@ void hakios_metal_cb_set_profile(hakios_metal_cb *cb, int on);
 int hakios_metal_cb_pass_time(hakios_metal_cb *cb, unsigned i, unsigned *kind, unsigned *width, unsigned *height, unsigned *draws, double *us);
 /* what CB holds so far (CommandBuffer::counts): passes opened, draws, dispatches, copies and clears; any pointer NULL */
 void hakios_metal_cb_counts(hakios_metal_cb *cb, unsigned *passes, unsigned *draws, unsigned *dispatches, unsigned *copies, unsigned *clears);
+/* of CB's GMEM passes, those binned by the hardware first (0 once a visibility stream overran: CommandQueue::binningOk) */
+unsigned hakios_metal_cb_binned_passes(hakios_metal_cb *cb);
 /* tiled rendering (render::Options::gmem) for CB's passes from now on, on by default; and of what CB holds, the passes
  * drawn in GMEM and their tiles, and pass I's tiles as profiled (0: in sysmem, -1 past them) */
 void hakios_metal_cb_set_gmem(hakios_metal_cb *cb, int on);
@@ -616,6 +736,8 @@ void hakios_metal_cb_set_gmem_off(hakios_metal_cb *cb, unsigned bits);
 void hakios_metal_cb_set_gmem_tuned(hakios_metal_cb *cb, int on);
 /* GMEM only for a pass whose like had at least DRAWS draws the last time (CommandBuffer::setGmemMinDraws); 0: off */
 void hakios_metal_cb_set_gmem_min_draws(hakios_metal_cb *cb, unsigned draws);
+/* GMEM only when a single-sample pass spans at most TILES tiles (CommandBuffer::setGmemMaxTiles); 0: no limit */
+void hakios_metal_cb_set_gmem_max_tiles(hakios_metal_cb *cb, unsigned tiles);
 /* CB's GMEM passes binned by the hardware first, each tile drawing only the draws that reach it (CommandBuffer::setGmemBinning) */
 void hakios_metal_cb_set_gmem_binning(hakios_metal_cb *cb, int on);
 /* every fragment texture of CB's draws the null texture (CommandBuffer::setNullFsTextures): for measuring only */
@@ -630,6 +752,8 @@ void hakios_metal_cb_gmem_counts(hakios_metal_cb *cb, unsigned *passes, unsigned
 /* pass I's colour attachments as a mask, and those its draws wrote or read (a GMEM pass's; 0 for a sysmem one): -1 past the passes */
 int hakios_metal_cb_pass_attachments(hakios_metal_cb *cb, unsigned i, unsigned *attached, unsigned *touched);
 int hakios_metal_cb_pass_tiles(hakios_metal_cb *cb, unsigned i);
+/* pass I's draws that read their attachments (framebuffer fetches) and those of them that had the fetch barrier: -1 past the passes */
+int hakios_metal_cb_pass_fetches(hakios_metal_cb *cb, unsigned i, unsigned *fetches, unsigned *barriers);
 /* why CB's last pass refused for GMEM was refused ("" when none was); valid while CB lives */
 const char *hakios_metal_cb_gmem_refusal(hakios_metal_cb *cb);
 /* why profiled pass I (hakios_metal_cb_pass_time's) of draws was drawn in sysmem, "" for a GMEM pass or past the passes;
@@ -670,11 +794,21 @@ int hakios_metal_cb_append(hakios_metal_cb *cb, hakios_metal_cb *other);
 /* setThreadgroupMemoryLength:atIndex: 0 for the dispatches that follow on CB: LENGTH bytes for a kernel's
  * [[threadgroup(0)]] argument, given past its static threadgroup arrays (a kernel without the argument ignores it) */
 void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb *cb, unsigned length);
+/* setThreadgroupMemoryLength:atIndex: for any INDEX below 8 (0 as above): a kernel with more than one [[threadgroup(n)]]
+ * argument has them end to end past its static arrays in index order, each LENGTH rounded up to 16 */
+void hakios_metal_cb_set_threadgroup_length_at(hakios_metal_cb *cb, unsigned index, unsigned length);
 /* something the caller could not record: the command buffer will end in HAKIOS_METAL_ERROR, saying WHY */
 void hakios_metal_cb_fail(hakios_metal_cb *cb, const char *why);
 /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */
 void hakios_metal_cb_commit(hakios_metal_cb *cb, void (*callback)(hakios_metal_cb *cb, void *context), void *context);
 void hakios_metal_cb_wait(hakios_metal_cb *cb);
+/* until the commit has reached the kernel (Metal's waitUntilScheduled): with deferred recording hakios_metal_cb_commit
+ * only posts it to the queue's recording thread, and the GPU has nothing of it when that call returns */
+void hakios_metal_cb_wait_scheduled(hakios_metal_cb *cb);
+/* (metal_canary) the submission number a committed buffer was given, 0 before; whether QUEUE's submission FENCE has
+ * been passed by the GPU, now, without waiting */
+uint32_t hakios_metal_cb_fence(hakios_metal_cb *cb);
+int hakios_metal_queue_fence_passed(hakios_metal_queue *queue, uint32_t fence);
 enum hakios_metal_status hakios_metal_cb_status(hakios_metal_cb *cb);
 /* why it ended in HAKIOS_METAL_ERROR, or "" */
 const char *hakios_metal_cb_error(hakios_metal_cb *cb);
