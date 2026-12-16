@@ -162,6 +162,10 @@ cpuload	k
 cpumask	l
 cpus	l
 ddr	k
+ddr_cpu_pct	k
+ddr_demand	k
+ddr_hold_ms	k
+ddr_low	k
 ddr_off	k
 ddr_rest	k
 ddr_sleep_tcs	k

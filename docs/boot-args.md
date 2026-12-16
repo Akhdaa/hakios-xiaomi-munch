@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **894 arguments**: 666 read by the kernel, 43 by the loader, 254 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **898 arguments**: 670 read by the kernel, 43 by the loader, 254 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -25,6 +25,10 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cc_d22` | 0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1. |
 | `corenfc` | Core NFC service is enabled when nfc=2. Set 0 to disable the service. |
 | `corenfc_ndef` | 1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0. |
+| `ddr_cpu_pct` | Busiest core load in a CPU group that requests full memory bandwidth with demand enabled. Range 10–100 percent. Default 70. |
+| `ddr_demand` | 1 adjusts the display-on MC0 and SH0 vote to GPU load, CPU load and input. Requires cpufreq=1, ddr=2 and a running CPU governor. kern.hakios.ddr_demand toggles it and kern.hakios.ddr_vote reports the vote. Default 0. |
+| `ddr_hold_ms` | Time a busy sample or display wake holds the full memory vote with demand enabled. Clamped to 250–60000 ms. Default 2000. |
+| `ddr_low` | Idle display-on memory vote while demand voting is enabled. Range 1 to one below the full boot vote. Default 1024. |
 | `disp_census` | 1 logs frame delivery while the panel sleeps and measures panel wake time. Default 0. |
 | `disp_off_ar` | 1 pauses display autorefresh while the panel sleeps. Default 0. |
 | `dsu_boot` | 1 loads a plaintext DSU system into RAM for an explicit one-shot boot. Default 0. |
@@ -666,7 +670,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `thermal_slow` | K | `hakios.thermal.c` | `CONFIG_THERMAL_SLOW` |  |
 | `thermal_stop` | K | `hakios.thermal.c` | `CONFIG_THERMAL_STOP` |  |
 
-## CPU, memory and boot (43)
+## CPU, memory and boot (47)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -680,6 +684,10 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cpugov` | K | `hakios.cpufreq.c` | `CONFIG_CPUGOV` |  |
 | `cpuload` | K | `hakios.cpufreq.c` | `CONFIG_CPULOAD` |  |
 | `ddr` | K | `hakios.cpufreq.c` | `CONFIG_DDR` |  |
+| `ddr_cpu_pct` | K | `hakios.cpufreq.c` | `CONFIG_DDR_CPU_PCT` |  |
+| `ddr_demand` | K | `hakios.cpufreq.c` | `CONFIG_DDR_DEMAND` |  |
+| `ddr_hold_ms` | K | `hakios.cpufreq.c` | `CONFIG_DDR_HOLD_MS` |  |
+| `ddr_low` | K | `hakios.cpufreq.c` | `CONFIG_DDR_LOW` |  |
 | `ddr_off` | K | `hakios.cpufreq.c` | `CONFIG_DDR_OFF` |  |
 | `ddr_rest` | K | `hakios.cpufreq.c` | `CONFIG_DDR_REST` |  |
 | `ddr_sleep_tcs` | K | `hakios.cpufreq.c` | `CONFIG_DDR_SLEEP_TCS` |  |

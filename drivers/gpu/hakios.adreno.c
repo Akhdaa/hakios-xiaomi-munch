@@ -1,3 +1,4 @@
+/* Based on xiongnemo/hakios-alioth 29f29481, itself after lingchenma/hackios-xnu-kernel-umi 32ca205 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adreno.c). */
 /* Based on xiongnemo/hakios-alioth a26de6c devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adreno.c. */
 /* Ported from xiongnemo/hakios-alioth 78a91a4 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.adreno.c), APSL 2.0. */
 /*
@@ -4245,6 +4246,9 @@ hakios_gpu_wake(void)
  */
 #define DCVS_ANIM_SUBMISSIONS   2
 #define DCVS_ANIM_HOLD_MS       250
+#define GPU_GOV_DDR_BUSY 15
+extern void hakios_ddr_busy(void) __attribute__((weak));
+
 static uint32_t gpugov, gov_up = 80, gov_down = 30, gov_down_ms = 150, gov_touch_ms = 500, gov_jump;
 #define GPU_GOV_IDLE_MS         100
 #define GPU_GOV_NAP_MS          1000
@@ -4561,8 +4565,12 @@ gpu_gov_thread(void *arg __unused, wait_result_t wr __unused)
 		busy_then = busy_now;
 		fence_then = fence_now;
 		bool running = gov_running;
+		bool ddr_busy = dcvs_index > dcvs_low || pct >= GPU_GOV_DDR_BUSY;
 
 		HakiosGPUGovernorUnlock();
+		if (ddr_busy && hakios_ddr_busy != NULL) {
+			hakios_ddr_busy();
+		}
 		if (!running) {
 			break;
 		}

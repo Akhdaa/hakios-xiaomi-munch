@@ -154,6 +154,10 @@ CPUGOV	arg	cpugov	CPU, memory and boot	k	hakios.cpufreq.c
 CPULOAD	arg	cpuload	CPU, memory and boot	k	hakios.cpufreq.c	every MS milliseconds, how busy each of our cores was meanwhile, in percent, to the loader's log (tools/frames.py shows it per gesture)
 CPUMASK	arg	cpumask	Loader	l	loader.c	
 DDR	arg	ddr	CPU, memory and boot	k	hakios.cpufreq.c	the memory's bus clock managers ("BCM") in the command database the boot loader left, with what is needed to vote for bandwidth on them -- only read
+DDR_CPU_PCT	arg	ddr_cpu_pct	CPU, memory and boot	k	hakios.cpufreq.c	Busiest core load in a CPU group that requests full memory bandwidth with demand enabled. Range 10–100 percent. Default 70.
+DDR_DEMAND	arg	ddr_demand	CPU, memory and boot	k	hakios.cpufreq.c	1 adjusts the display-on MC0 and SH0 vote to GPU load, CPU load and input. Requires cpufreq=1, ddr=2 and a running CPU governor. kern.hakios.ddr_demand toggles it and kern.hakios.ddr_vote reports the vote. Default 0.
+DDR_HOLD_MS	arg	ddr_hold_ms	CPU, memory and boot	k	hakios.cpufreq.c	Time a busy sample or display wake holds the full memory vote with demand enabled. Clamped to 250–60000 ms. Default 2000.
+DDR_LOW	arg	ddr_low	CPU, memory and boot	k	hakios.cpufreq.c	Idle display-on memory vote while demand voting is enabled. Range 1 to one below the full boot vote. Default 1024.
 DDR_OFF	arg	ddr_off	CPU, memory and boot	k	hakios.cpufreq.c	Display-off MC0/SH0 vote after panel sleep
 DDR_REST	arg	ddr_rest	CPU, memory and boot	k	hakios.cpufreq.c	
 DDR_SLEEP_TCS	arg	ddr_sleep_tcs	CPU, memory and boot	k	hakios.cpufreq.c	Arm Munch APPS RSC sleep/wake votes after panel sleep (default 0)

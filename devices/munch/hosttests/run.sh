@@ -11,7 +11,7 @@
 #   --worktree   the files as they are in the working tree (a change checked before it is committed)
 #   --rev REV    as committed at REV
 #   --mutations  instead of the tests: every deliberate break of mutations.sh, each of which a test must catch
-#   TEST         only these (psci_sleep_test gic_v3_irq_test buttons_test cpufreq_sleep_test battery_time_test charge_cp_test pd_pe_test)
+#   TEST         only these (psci_sleep_test gic_v3_irq_test buttons_test cpufreq_sleep_test ddr_demand_test battery_time_test charge_cp_test pd_pe_test)
 #
 # CC / CXX choose the compilers (cc, c++); HOSTTESTS_LOG=1 prints the kernel's log after a failed scenario.
 set -uo pipefail
@@ -34,6 +34,10 @@ while [ $# -gt 0 ]; do
 done
 if [ ${#tests[@]} -eq 0 ]; then
 	read -r -a tests <<< "$HT_TESTS"
+	# Based on xiongnemo/hakios-alioth 29f29481, itself after lingchenma/hackios-xnu-kernel-umi 32ca205 (devices/redmi-k40/hosttests/run.sh).
+	if [ "$what" = worktree ] || git -C "$HT_ROOT" cat-file -e "$what:devices/munch/hosttests/ddr_demand_test.c" 2>/dev/null; then
+		tests+=(ddr_demand_test)
+	fi
 	if ht_has_cp "$what"; then
 		tests+=(charge_cp_test)
 	fi

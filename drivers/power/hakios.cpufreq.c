@@ -1,3 +1,4 @@
+/* Based on xiongnemo/hakios-alioth 29f29481, itself after lingchenma/hackios-xnu-kernel-umi 32ca205 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.cpufreq.c). */
 /* Based on xiongnemo/hakios-alioth 88691a0 devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.cpufreq.c. */
 /* Ported from xiongnemo/hakios-alioth 86bf981 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.cpufreq.c), APSL 2.0. */
 /*
@@ -46,12 +47,12 @@
 #include <sys/sysctl.h>
 #include <sys/hakios.version.h>
 #include <vm/vm_kern.h>
+SYSCTL_DECL(_kern_hakios);
 #if defined(GENERIC_PSCI_SMP)
 /* osfmk/arm64/psci_smp.c (its header is not visible to BSD code) */
 extern void psci_idle_start(void);
 extern size_t psci_idle_text(char *buf, size_t size);
 
-SYSCTL_DECL(_kern_hakios);
 
 static int
 cpuidle_sysctl SYSCTL_HANDLER_ARGS
@@ -416,6 +417,10 @@ hakios_cpufreq_thermal(uint32_t domain, int step, unsigned ceiling_pct, bool *lo
 	return limited;
 }
 
+static _Atomic uint32_t ddr_on_demand;
+static void ddr_cpu_look(const uint32_t busy_pct[EPSS_DOMAINS], bool touched);
+static void ddr_report(void);
+
 static void
 gov_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -428,7 +433,7 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 	unsigned period = gov_input_policy ? GOV_ALIOTH_MS : GOV_EVERY_MS;
 	unsigned report_seconds = gov_input_policy ? GOV_ALIOTH_NOTE_SECONDS : GOV_NOTE_SECONDS;
 	uint32_t gov_idle = 0, looks = 0, naps = 0, nap_touches = 0;
-	uint64_t last_input = hakios_input_activity(), touch_lag_max = 0;
+	uint64_t last_input = hakios_input_activity(), touch_lag_max = 0, last_ddr_note, ddr_note_every;
 	bool nap_next = false;
 	/*
 	 * (gov_why, 2026-12-06: why gov_idle never naps -- the 12-05 power test: 2874 looks a minute, not one after a nap.
@@ -463,7 +468,8 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
 		(void)ml_cpu_idle_time((int)i, &idle_before[i]);
 	}
-	then = last_note = mach_absolute_time();
+	nanoseconds_to_absolutetime(60ull * NSEC_PER_SEC, &ddr_note_every);
+	then = last_note = last_ddr_note = mach_absolute_time();
 	tell("cpugov: sampling every %u ms, input boost %s\n", period, gov_input_policy ? "enabled" : "off");
 	for (;;) {
 		uint32_t busy_pct[EPSS_DOMAINS] = { 0 };
@@ -585,6 +591,15 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 		refused += can_nap && !nap_next;
 		lck_spin_unlock(&cpufreq_lock);
 
+		if (ddr_on_demand) {
+			uint32_t pct[EPSS_DOMAINS];
+			uint64_t touch = hakios_input_activity();
+
+			for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+				pct[d] = busy_pct[d] * 100 / 1024;
+			}
+			ddr_cpu_look(pct, touch != 0 && now >= touch && now - touch < touch_window);
+		}
 		then = now;
 		window_time += span;
 		if (now - last_note >= note_every) {
@@ -628,6 +643,10 @@ gov_thread(void *arg __unused, wait_result_t wr __unused)
 					w += snprintf(why + w, sizeof(why) - w, " cpu%u %llu.%llu%%", i, permille / 10, permille % 10);
 				}
 				tell("%s\n", why);
+			}
+			if (ddr_on_demand && now - last_ddr_note >= ddr_note_every) {
+				ddr_report();
+				last_ddr_note = now;
 			}
 			refused = 0;
 			bzero(why_row, sizeof(why_row));
@@ -1003,6 +1022,25 @@ static uint32_t ddr_on_vote;
 /* A timed-out low vote may have reached RPMh. Restore the on vote before waking either way. */
 static bool ddr_restore_needed, ddr_off_confirmed;
 static bool ddr_sleep_tcs_armed;
+static _Atomic bool ddr_display_off;
+static bool ddr_restore_full, ddr_boot_voted;
+#define DDR_HOLD_MS             2000            /* ddr_hold_ms=N: how long a busy moment holds the full vote */
+#define DDR_HOLD_MS_LEAST       250
+#define DDR_HOLD_MS_MOST        60000
+#define DDR_CPU_PCT             70              /* ddr_cpu_pct=N: a group's busiest core from this share on is busy */
+#define DDR_SWITCH_LINES        40              /* a line for each of the first switches, then the minute's line */
+static LCK_GRP_DECLARE(ddr_lck_grp, "hakios.ddr");
+static LCK_MTX_DECLARE(ddr_mtx, &ddr_lck_grp);  /* the books below, ddr_demand's votes (taken before hakios_rsc_lock) */
+static uint32_t ddr_low_vote = DDR_REST, ddr_cpu_pct = DDR_CPU_PCT;
+static uint64_t ddr_hold;                       /* (mach time) */
+static bool ddr_gov;                            /* the CPU governor runs: its looks lower the vote */
+static volatile uint64_t ddr_busy_until;        /* (mach time) the full vote is wanted until then */
+static volatile uint32_t ddr_current;           /* the vote in force as far as the books know; 0: not known */
+static unsigned ddr_failures, ddr_switch_lines;
+static uint64_t ddr_full_from, ddr_full_abs, ddr_report_from;
+static uint32_t ddr_raises, ddr_lowers;
+static volatile uint32_t ddr_busy_gpu, ddr_busy_cpu, ddr_busy_touch;
+static void ddr_books(uint32_t vote, uint64_t now);
 
 static uint32_t
 cmd_db_address(const char *name)
@@ -1103,7 +1141,7 @@ ddr_raise(void)
 		return;
 	}
 	lck_mtx_lock(&hakios_rsc_lock);
-	ddr_voted = ddr_vote(vote);
+	ddr_boot_voted = ddr_voted = ddr_vote(vote);
 	if (ddr_voted) {
 		ddr_on_vote = vote;
 	}
@@ -1203,6 +1241,297 @@ hakios_ddr_quiesce(void)
 	tell("ddr: memory bandwidth vote %u for the loader: %s\n", rest, done ? "done" : "FAILED");
 }
 
+/* The framebuffer also takes this path when panel power coordination is disabled. */
+static bool ddr_switch(uint32_t want, uint64_t now, const char *why);
+void hakios_ddr_display(bool on);
+void
+hakios_ddr_display(bool on)
+{
+	lck_mtx_lock(&ddr_mtx);
+	if (on && ((ddr_display_off && ddr_on_demand) || ddr_restore_full)) {
+		uint64_t now = mach_absolute_time();
+
+		os_atomic_store(&ddr_busy_until, now + ddr_hold, relaxed);
+		if (ddr_current != ddr_on_vote && ddr_voted) {
+			ddr_restore_full = !ddr_switch(ddr_on_vote, now, "display wake") && ddr_failures < 10;
+		} else {
+			ddr_restore_full = false;
+		}
+	}
+	ddr_display_off = !on;
+	lck_mtx_unlock(&ddr_mtx);
+}
+
+/*
+ * With ddr_demand=1 the running CPU governor lowers the MC0 and SH0 votes after
+ * ddr_hold_ms of inactivity. A busy CPU group, GPU sample, hardware input or display
+ * wake extends the full vote. The panel owns the votes while the display is off.
+ * Both paths take ddr_mtx before hakios_rsc_lock. Only the panel path programs
+ * sleep and wake TCS slots. The first 40 demand switches and a minute summary are logged.
+ */
+static uint32_t ddr_hold_ms = DDR_HOLD_MS;
+
+/* (ddr_mtx held) the vote now in force, for the books: the time at the full vote */
+static void
+ddr_books(uint32_t vote, uint64_t now)
+{
+	if (ddr_full_from != 0) {
+		ddr_full_abs += now - ddr_full_from;
+	}
+	ddr_full_from = vote == ddr_on_vote ? now : 0;
+	os_atomic_store(&ddr_current, vote, relaxed);
+}
+
+/* (ddr_mtx held) MC0 and SH0 to `want`, as ddr_raise() voted them; false: RPMh did not take it */
+static bool
+ddr_switch(uint32_t want, uint64_t now, const char *why)
+{
+	uint32_t address[2] = { ddr_mc0, ddr_sh0 }, data[2] = { BCM_VOTE(want, want), BCM_VOTE(want, want) };
+	uint32_t was = ddr_current;
+	bool done;
+
+	lck_mtx_lock(&hakios_rsc_lock);
+	done = ddr_voted && ddr_rpmh_write(address, data, 2);
+	lck_mtx_unlock(&hakios_rsc_lock);
+	if (!done) {
+		ddr_failures++;
+		if (ddr_failures <= 3) {
+			tell("ddr_demand: memory vote %u (%s): FAILED%s\n", want, why,
+			    ddr_failures == 3 ? "; no more lowering (the full vote is still put back)" : "");
+		} else if (ddr_failures == 10 && ddr_on_demand) {
+			ddr_on_demand = 0;
+			tell("ddr_demand: ten votes FAILED: off for this boot\n");
+		}
+		return false;
+	}
+	if (want == ddr_on_vote) {
+		ddr_raises++;
+	} else {
+		ddr_lowers++;
+	}
+	if (ddr_switch_lines < DDR_SWITCH_LINES) {
+		ddr_switch_lines++;
+		tell("ddr_demand: memory vote %u -> %u (%s)%s\n", was, want, why,
+		    ddr_switch_lines == DDR_SWITCH_LINES ? "; from here on a line a minute" : "");
+	}
+	ddr_books(want, now);
+	return true;
+}
+
+/* the vote wanted now (the display on): the full one until ddr_busy_until, ddr_low after it; written if it differs */
+static void
+ddr_update(void)
+{
+	uint64_t now;
+	uint32_t want;
+
+	if (!ddr_on_demand || ddr_display_off || !ddr_voted) {
+		return;
+	}
+	want = mach_absolute_time() < os_atomic_load(&ddr_busy_until, relaxed) ? ddr_on_vote : ddr_low_vote;
+	if (want == os_atomic_load(&ddr_current, relaxed)) {
+		return;                         /* (the usual look: nothing to change, no lock) */
+	}
+	lck_mtx_lock(&ddr_mtx);
+	/* (again under the lock: the display's power, the switch or the other governor may have voted meanwhile) */
+	now = mach_absolute_time();
+	want = now < os_atomic_load(&ddr_busy_until, relaxed) ? ddr_on_vote : ddr_low_vote;
+	if (ddr_on_demand && !ddr_display_off && ddr_voted && want != ddr_current &&
+	    (want == ddr_on_vote || ddr_failures < 3)) {
+		(void)ddr_switch(want, now, want == ddr_on_vote ? "busy" : "idle");
+	}
+	lck_mtx_unlock(&ddr_mtx);
+}
+
+/* busy now: the full vote wanted for ddr_hold_ms from here (a later wish is never shortened) */
+static void
+ddr_busy_mark(void)
+{
+	uint64_t until = mach_absolute_time() + ddr_hold;
+
+	uint64_t previous = os_atomic_load(&ddr_busy_until, relaxed);
+	while (until > previous && !os_atomic_cmpxchg(&ddr_busy_until, previous, until, relaxed)) {
+		previous = os_atomic_load(&ddr_busy_until, relaxed);
+	}
+}
+
+/* (hakios.adreno.c, the GPU governor's look that finds the GPU at work) the full vote now and for ddr_hold_ms */
+void hakios_ddr_busy(void);
+
+void
+hakios_ddr_busy(void)
+{
+	if (!ddr_on_demand || ddr_display_off) {
+		return;
+	}
+	ddr_busy_mark();
+	os_atomic_inc(&ddr_busy_gpu, relaxed);
+	if (os_atomic_load(&ddr_current, relaxed) != ddr_on_vote) {
+		ddr_update();                   /* (raised now, not at the CPU governor's next look) */
+	}
+}
+
+/* (the CPU governor's thread, every look) a group's busiest core at ddr_cpu_pct or more, or a touch: busy; then the vote */
+static void
+ddr_cpu_look(const uint32_t busy_pct[EPSS_DOMAINS], bool touched)
+{
+	bool busy = false;
+
+	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+		busy = busy || (gov_base[d] != 0 && busy_pct[d] >= ddr_cpu_pct);
+	}
+	if (!ddr_display_off && (busy || touched)) {
+		ddr_busy_mark();
+		if (busy) {
+			os_atomic_inc(&ddr_busy_cpu, relaxed);
+		} else {
+			os_atomic_inc(&ddr_busy_touch, relaxed);
+		}
+	}
+	ddr_update();
+}
+
+/* (the CPU governor's minute line) the time at the full vote, the switches, what was busy */
+static void
+ddr_report(void)
+{
+	uint64_t now, window_ns, full_ns;
+	uint32_t raises, lowers, current;
+
+	lck_mtx_lock(&ddr_mtx);
+	now = mach_absolute_time();
+	if (ddr_full_from != 0) {
+		ddr_full_abs += now - ddr_full_from;
+		ddr_full_from = now;
+	}
+	absolutetime_to_nanoseconds(now - ddr_report_from, &window_ns);
+	absolutetime_to_nanoseconds(ddr_full_abs, &full_ns);
+	raises = ddr_raises;
+	lowers = ddr_lowers;
+	current = ddr_current;
+	ddr_full_abs = 0;
+	ddr_raises = ddr_lowers = 0;
+	ddr_report_from = now;
+	lck_mtx_unlock(&ddr_mtx);
+	tell("ddr_demand: the last %llu s: the full vote (%u) %llu%% of the time, %u raises, %u lowerings; busy looks: GPU %u, "
+	    "CPU %u, touch %u; now %u%s\n", (unsigned long long)(window_ns / NSEC_PER_SEC), ddr_on_vote,
+	    (unsigned long long)(window_ns != 0 ? 100 * full_ns / window_ns : 0), raises, lowers,
+	    os_atomic_xchg(&ddr_busy_gpu, 0, relaxed), os_atomic_xchg(&ddr_busy_cpu, 0, relaxed),
+	    os_atomic_xchg(&ddr_busy_touch, 0, relaxed), current, ddr_display_off ? " (the display off: its own vote)" : "");
+}
+
+/*
+ * ddr_demand on or off: the boot-arg (ddr_demand_start()) or kern.hakios.ddr_demand. On needs the memory's vote (ddr=2
+ * and cpufreq=1, and ddr_raise()'s vote done), the CPU governor's looks (cpugov=1) and a ddr_low under the
+ * full vote; the full vote is then wanted for ddr_hold_ms. Off puts the full vote back while the display is on: as
+ * before, the full vote whenever it is on. 0, or why not: ENODEV (no vote of ours), ENOTSUP (no governor), EINVAL.
+ */
+static int
+ddr_demand_switch(bool on, bool at_boot)
+{
+	const char *by = at_boot ? "boot-arg" : "kern.hakios.ddr_demand";
+	uint64_t now;
+	bool was;
+	int error = 0;
+
+	lck_mtx_lock(&ddr_mtx);
+	now = mach_absolute_time();
+	was = ddr_on_demand != 0;
+	if (on && !was) {
+		if (!ddr_boot_voted || !ddr_voted) {
+			error = ENODEV;
+		} else if (ddr_failures >= 10) {
+			error = EIO;
+		} else if (!ddr_gov) {
+			error = ENOTSUP;
+		} else if (ddr_low_vote == 0 || ddr_low_vote >= ddr_on_vote) {
+			error = EINVAL;
+		} else {
+			os_atomic_store(&ddr_busy_until, now + ddr_hold, relaxed);
+			ddr_full_from = 0;
+			ddr_full_abs = 0;
+			ddr_raises = ddr_lowers = 0;
+			ddr_report_from = now;
+			/* (at boot ddr_raise()'s vote is the last one; later, what the display's power left is not known here) */
+			ddr_books(at_boot && !ddr_display_off ? ddr_on_vote : 0, now);
+			ddr_on_demand = 1;
+		}
+	} else if (!on && was) {
+		ddr_restore_full = ddr_display_off && ddr_current != ddr_on_vote;
+		if (!ddr_display_off && ddr_voted && ddr_current != ddr_on_vote) {
+			if (!ddr_switch(ddr_on_vote, now, "ddr_demand off")) {
+				error = EIO;
+			}
+		}
+		if (error == 0) {
+			ddr_on_demand = 0;
+		}
+	}
+	lck_mtx_unlock(&ddr_mtx);
+	if (on && !was && error == 0) {
+		tell("ddr_demand: on (%s): with the display on, the memory vote %u while the GPU or the CPU was busy in the last "
+		    "%u ms, else %u (after lingchenma/hackios-xnu-kernel-umi 32ca205)\n", by, ddr_on_vote, ddr_hold_ms, ddr_low_vote);
+		tell("ddr_demand: busy: the GPU above its lowest speed or from 15%%, a group's busiest core from %u%%, a touch, the "
+		    "display coming on\n", ddr_cpu_pct);
+	} else if (on && !was) {
+		tell("ddr_demand: not taken (%s): %s\n", by, error == ENODEV ? "no memory vote of ours (ddr=2 and cpufreq=1, and "
+		    "the vote at boot done)" : error == ENOTSUP ? "the CPU governor does not run (cpugov=1)" :
+		    error == EIO ? "ten failed votes this boot" : "ddr_low must be 1 .. the full vote - 1");
+	} else if (!on && was && error == 0) {
+		tell("ddr_demand: off (%s): the full vote whenever the display is on, as before\n", by);
+	}
+	return error;
+}
+
+static int
+ddr_demand_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int value = ddr_on_demand ? 1 : 0, error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error != 0 || req->newptr == 0) {
+		return error;
+	}
+	if (value != 0 && value != 1) {
+		return EINVAL;
+	}
+	return ddr_demand_switch(value == 1, false);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ddr_demand, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, ddr_demand_sysctl,
+    "I", "1: the memory's full vote only while the GPU or the CPU is busy (display on); 0: whenever it is on");
+
+static int
+ddr_vote_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int value = ddr_on_demand ? (int)os_atomic_load(&ddr_current, relaxed) : 0;
+
+	return sysctl_handle_int(oidp, &value, 0, req);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, ddr_vote, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, ddr_vote_sysctl, "I",
+    "with ddr_demand on, the memory vote in force (0: not known, or ddr_demand off)");
+
+/* (hakios_cpufreq_init(), after the governor) ddr_demand's numbers, and ddr_demand=1 */
+static void
+ddr_demand_start(bool governor_running)
+{
+	uint32_t on = 0, hold_ms = DDR_HOLD_MS, pct = DDR_CPU_PCT, low = DDR_REST;
+
+	PE_parse_boot_argn("ddr_low", &low, sizeof(low));
+	PE_parse_boot_argn("ddr_hold_ms", &hold_ms, sizeof(hold_ms));
+	PE_parse_boot_argn("ddr_cpu_pct", &pct, sizeof(pct));
+	lck_mtx_lock(&ddr_mtx);
+	ddr_low_vote = MIN(low, 0x3fff);
+	ddr_hold_ms = MIN(MAX(hold_ms, DDR_HOLD_MS_LEAST), DDR_HOLD_MS_MOST);
+	nanoseconds_to_absolutetime((uint64_t)ddr_hold_ms * NSEC_PER_MSEC, &ddr_hold);
+	ddr_cpu_pct = pct >= 10 && pct <= 100 ? pct : DDR_CPU_PCT;
+	ddr_gov = governor_running;
+	lck_mtx_unlock(&ddr_mtx);
+	if (PE_parse_boot_argn("ddr_demand", &on, sizeof(on)) && on != 0) {
+		(void)ddr_demand_switch(true, true);
+	}
+}
+
 /* The MDP startup can establish the on vote even when ddr=2 was not requested. */
 void
 hakios_screen_note_ddr_vote(uint32_t vote)
@@ -1210,9 +1539,15 @@ hakios_screen_note_ddr_vote(uint32_t vote)
 	if (vote == 0 || vote > 0x3fff) {
 		return;
 	}
+	lck_mtx_lock(&ddr_mtx);
 	lck_mtx_lock(&hakios_rsc_lock);
 	ddr_on_vote = vote;
 	lck_mtx_unlock(&hakios_rsc_lock);
+	if (ddr_on_demand) {
+		/* MDP submitted its two commands before notifying us. Reconcile on the next sample. */
+		ddr_books(0, mach_absolute_time());
+	}
+	lck_mtx_unlock(&ddr_mtx);
 }
 
 /* Also called by the panel's loader-return path, which bypasses the framebuffer. */
@@ -1225,6 +1560,7 @@ hakios_screen_restore_ddr(void)
 	if (!__atomic_load_n(&ddr_restore_needed, __ATOMIC_ACQUIRE)) {
 		return true;
 	}
+	lck_mtx_lock(&ddr_mtx);
 	lck_mtx_lock(&hakios_rsc_lock);
 	if (ddr_sleep_tcs_armed) {
 		(void)hakios_munch_rpmh_sleep_wake_locked(false, 0);
@@ -1233,12 +1569,20 @@ hakios_screen_restore_ddr(void)
 	if (__atomic_load_n(&ddr_restore_needed, __ATOMIC_RELAXED)) {
 		vote = ddr_on_vote;
 		error = hakios_munch_rpmh_ddr_vote_locked(vote, NULL);
+		if (ddr_on_demand || ddr_restore_full) {
+			uint64_t now = mach_absolute_time();
+			ddr_books(error == 0 ? vote : 0, now);
+			if (error == 0) {
+				ddr_restore_full = false;
+			}
+		}
 		if (error == 0) {
 			ddr_off_confirmed = false;
 			__atomic_store_n(&ddr_restore_needed, false, __ATOMIC_RELEASE);
 		}
 	}
 	lck_mtx_unlock(&hakios_rsc_lock);
+	lck_mtx_unlock(&ddr_mtx);
 	if (vote != 0) {
 		tell("power: display wake DDR vote %u (error %d)\n", vote, error);
 	}
@@ -1252,13 +1596,16 @@ hakios_screen_ddr_off(void)
 	uint32_t off_vote = DDR_REST, sleep_tcs = 0;
 	int error;
 
+	hakios_ddr_display(false);
 	PE_parse_boot_argn("ddr_off", &off_vote, sizeof(off_vote));
 	if (off_vote == 0 || hakios_munch_rpmh_ddr_vote_locked == NULL) {
 		return;
 	}
+	lck_mtx_lock(&ddr_mtx);
 	lck_mtx_lock(&hakios_rsc_lock);
 	if (off_vote >= ddr_on_vote || ddr_off_confirmed) {
 		lck_mtx_unlock(&hakios_rsc_lock);
+		lck_mtx_unlock(&ddr_mtx);
 		return;
 	}
 	bool triggered;
@@ -1268,6 +1615,9 @@ hakios_screen_ddr_off(void)
 		__atomic_store_n(&ddr_restore_needed, true, __ATOMIC_RELEASE);
 	}
 	ddr_off_confirmed = error == 0;
+	if (ddr_on_demand) {
+		ddr_books(error == 0 ? off_vote : 0, mach_absolute_time());
+	}
 	PE_parse_boot_argn("ddr_sleep_tcs", &sleep_tcs, sizeof(sleep_tcs));
 	if (ddr_off_confirmed && sleep_tcs == 1 && hakios_munch_rpmh_sleep_wake_locked != NULL) {
 		int tcs_error = hakios_munch_rpmh_sleep_wake_locked(true, off_vote);
@@ -1278,6 +1628,7 @@ hakios_screen_ddr_off(void)
 		}
 	}
 	lck_mtx_unlock(&hakios_rsc_lock);
+	lck_mtx_unlock(&ddr_mtx);
 	tell("power: display off DDR vote %u (error %d)\n", off_vote, error);
 }
 
@@ -1303,6 +1654,7 @@ hakios_screen_power(bool on)
 	if (on && !hakios_screen_restore_ddr()) {
 		return false;
 	}
+	hakios_ddr_display(on);
 	PE_parse_boot_argn("screen_off_mhz", &mhz, sizeof(mhz));
 	lck_spin_lock(&cpufreq_lock);
 	changed = screen_policy_off != !on;
@@ -1404,6 +1756,7 @@ hakios_cpufreq_init(void)
 			lck_spin_unlock(&cpufreq_lock);
 		}
 	}
+	ddr_demand_start(gov_on);
 	/* membench has its own variable: when the boot-arg is absent, the cpufreq value (2 means on) must not start the benchmark */
 	PE_parse_boot_argn("membench", &membench, sizeof(membench));
 	if (membench == 1) {

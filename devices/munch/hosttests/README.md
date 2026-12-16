@@ -19,3 +19,5 @@ Without `--worktree`, the runner reads the kernel sources from `HEAD`. Use `--re
 | `battery_time_test` | Default off, unplugged and charging estimates, reset on charger or clock change, warm-up, minimum current, unavailable data, bounds, and the microamp averaging fix. |
 
 The mutation runner changes one line in a scratch copy and expects at least one scenario to fail. A live RAM boot is needed to verify the IOKit sleep callbacks, calendar updates, actual PSCI firmware, PMIC and interrupt timing.
+
+The DDR demand test runs the full frequency driver against modeled EPSS, command database and RPMh registers. It exercises idle, CPU, GPU, touch, sleep, wake, runtime control and failed votes. Run `bash devices/munch/hosttests/run.sh --worktree ddr_demand_test` and repeat with `--mutations`. Based on xiongnemo/hakios-alioth 29f29481, itself after lingchenma/hackios-xnu-kernel-umi 32ca205 (devices/redmi-k40/hosttests/README.md).

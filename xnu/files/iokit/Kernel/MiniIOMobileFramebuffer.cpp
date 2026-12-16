@@ -314,6 +314,8 @@ static IOMobileFramebufferUserClient * gFrameInfoClient;
 static void frameInfoPresented(uint32_t id, uint64_t when);
 static void resumeVSyncClients(void);
 extern "C" void hakios_gpu_screen(bool on);
+/* Based on xiongnemo/hakios-alioth 29f29481, itself after lingchenma/hackios-xnu-kernel-umi 32ca205 (devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.cpufreq.c). */
+extern "C" void hakios_ddr_display(bool on) __attribute__((weak));
 extern "C" bool hakios_screen_power(bool on) __attribute__((weak));
 /* screen_power=1  Coordinate CPU, GPU and DDR transitions with the Munch panel. */
 static TUNABLE(uint32_t, gScreenPower, "screen_power", 0);
@@ -2842,6 +2844,9 @@ IOMobileFramebuffer::power(bool on, bool notifyGPU)
 	updateScanGuard();
 	IOLockUnlock(fSwapLock);
 	if (notifyGPU) {
+		if (hakios_ddr_display != NULL) {
+			hakios_ddr_display(on);
+		}
 		hakios_gpu_screen(on);
 	}
 	if (on) {
