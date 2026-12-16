@@ -40,8 +40,12 @@ needed. Then assembly
 Then run `start.bat` in `ios-munch/` with the phone in Android or fastboot and press Enter: it boots iOS in RAM (with
 Sileo in the package it asks first whether to boot with it). Its menu also boots with the system image from Android's
 DSU slot and installs, updates or removes that DSU (Magisk root; see `DSU.md`), fetches the phone's whole console log
-over Wi-Fi (`fetch-phone-log.bat`) and opens `settings.txt` (`settings.bat`): boot arguments added at every start. A reboot brings Android back. `get-log.bat` saves the log, with the Wi-Fi address, serial number
+over Wi-Fi (`fetch-phone-log.bat`) and opens `settings.txt` (`settings.bat`): boot arguments added at every start. A reboot brings Android back. `get-log.bat` saves the log, with the Wi-Fi MAC address, serial number
 and app session token blanked out. The five-finger hold that ended a test run is off (`touch_exit=1` turns it on).
+
+The assembled RAM image includes the paired USB log service. For a RAM boot with the Windows Apple USB driver,
+add `usb=3 usb_syslog=1 usb_gadget=3 usb_host=0` to the assembled package's `settings.txt`. The live reader and its Windows prerequisites are described
+in `README-package.txt`. The USB feature defaults to off.
 
 **Keep `ios-munch/` to yourself**: it holds Apple's files, the vendor's firmware and your Wi-Fi password.
 

@@ -14,7 +14,7 @@
 # The address the phone was last found at is kept in phone-ip.txt and tried first. When the phone is not found it
 # says why: the PC on another network than the phone was, the phone answering but refusing the token (it rebooted
 # since start.bat), or nothing answering.
-param([int]$Boots = 2, [string]$Phone = '')
+param([int]$Boots = 2, [string]$Phone = '', [string]$UsbHint = '')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'apps-push.ps1')
 
@@ -77,14 +77,18 @@ if ($Phone) {
     $hosts = @($Phone)
     Write-Host "Connecting to $Phone"
     $found = Find-AppsPhone $hosts $token $clock 5000
-} else {
+} elseif ($UsbHint) {
+    $found = Find-AppsPhone @($UsbHint) $token $clock 3000
+}
+if (!$Phone -and !$found) {
     if (!$addr) {
         Write-Host 'This PC has no local network address: connect it to the same Wi-Fi as the phone (or give the phone''s with -Phone IP).' -ForegroundColor Yellow
         exit 1
     }
     $hosts = @(1..254 | ForEach-Object { "$prefix$_" } | Where-Object { $_ -ne $addr.IPAddress })
-    if ($last -and $last.StartsWith($prefix)) {
+    if ($last -and $last -ne $UsbHint -and $last.StartsWith($prefix)) {
         Write-Host "Trying the phone's last address, $last..."
+        $clock.Restart()
         $found = Find-AppsPhone @($last) $token $clock 3000
     }
     if (!$found) {

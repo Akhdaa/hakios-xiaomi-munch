@@ -33,7 +33,7 @@ check_revision() {
         die "tracked sources differ from the selected commit"
 }
 
-user_flags=(HAKIOS_DEVICE=munch MUNCH_BT_AUDIO=1 GL=1 METAL=1 REST=1 GNSS=1
+user_flags=(KIT_USB_TOOLS=1 HAKIOS_DEVICE=munch MUNCH_BT_AUDIO=1 GL=1 METAL=1 REST=1 GNSS=1
     WIFI_AUTOJOIN=1 WEATHER=1 MUNCH_COMMCENTER=1 MUNCH_DATA=1 MUNCH_SMS=1 MUNCH_VOICE=1 INCLUDE_WIFI_NETWORK=0)
 if [[ -z ${KIT_PREPARED_REF:-} ]]; then
     [[ -x "$THEOS/toolchain/linux/iphone/bin/ld" && -d "$THEOS/sdks/iPhoneOS16.5.sdk/usr/include" ]] ||

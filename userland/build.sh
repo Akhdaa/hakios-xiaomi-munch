@@ -83,7 +83,7 @@
 #                                   kernel's adsp_step=N, drivers/audio/hakios.adsp.c, which runs before the root is
 #                                   mounted). Not beside GL=1: the two do not fit the 64 MB the loader takes with
 #                                   the kernel. adsp=1 needs none of it: the system image has the firmware in /fw.
-#                      USB_IPHONE=1 build USB serial and iPhone pairing support for RAM boots.
+#                      USB_IPHONE=mux stages paired USB services for RAM boots. USB_IPHONE=1 also stages the CDC shell.
 #                      MUNCH_BT_AUDIO=1  stage the stock Bluetooth HAL for munch_bt_audio=1 in RAM boots.
 #                      MUNCH_ABM_LOG=1   with MUNCH_COMMCENTER=1, CommCenter/ABM os_log to the console, masked
 #                                   (com.hakios.abm-log tails /private/var/log/abm). Off by default.
@@ -259,15 +259,25 @@ mkdir -p obj
 rm -f obj/kit-files.list
 
 USB_IPHONE=${USB_IPHONE:-0}
+usb_serial_shell=$USB_IPHONE
+if [ "$USB_IPHONE" = mux ]; then USB_IPHONE=1; fi
 if [ "$USB_IPHONE" = 1 ]; then
 	if [ -n "$FLASHBOOT" ] || [ ! -d "$DARWIN/rootfs/usr/lib" ] ||
 	    [ ! -x "$DARWIN/rootfs/usr/libexec/lockdownd" ] ||
 	    [ ! -x "$DARWIN/rootfs/usr/libexec/remotepairingdeviced" ] ||
-	    [ ! -x "$DARWIN/rootfs/usr/libexec/afcd" ]; then
-		echo "build.sh: USB_IPHONE=1 requires the Darwin RAM system with lockdownd, remotepairingdeviced and afcd" >&2
+	    [ ! -x "$DARWIN/rootfs/usr/libexec/afcd" ] ||
+	    [ ! -x "$DARWIN/rootfs/usr/libexec/diagnosticd" ]; then
+		echo "build.sh: USB_IPHONE=1 requires the Darwin RAM system with lockdownd, remotepairingdeviced, afcd and diagnosticd" >&2
 		exit 1
 	fi
 	DARWIN_JOBS="$DARWIN_JOBS com.apple.mobile.lockdown com.apple.dt.remotepairingdeviced com.apple.afcd"
+	case " $DARWIN_JOBS " in
+	*com.apple.diagnosticd*) ;;
+	*) DARWIN_JOBS="$DARWIN_JOBS com.apple.diagnosticd" ;;
+	esac
+	# launchd strips DYLD variables from job plists. init installs this per-program injection.
+	INJECT="$INJECT
+/redwood/lib/libhakios.usb-syslog.dylib diagnosticd"
 fi
 # lockdownd keeps the name Settings > General > About > Name sets: without it the name goes back to "iPhone" as the
 # page closes. xiongnemo/hakios-alioth runs it in every image (devices/redmi-k40/overlays/userland/build.sh); here
@@ -529,15 +539,27 @@ if [ "${MUNCH_SMS:-0}" = 1 ]; then
 		    -install_name /redwood/lib/libhakios.sms.dylib -o root/lib/libhakios.sms.dylib src/inject_sms.m
 	fi
 fi
-if [ "$USB_IPHONE" = 1 ]; then
-	$DYN -iwithsysroot /usr/include/libxml2 -lxml2 -o obj/usbmux src/usbmux.c src/usb_plist.c
+if [ "$usb_serial_shell" = 1 ] || [ "${KIT_USB_TOOLS:-0}" = 1 ]; then
 	$DYN -o obj/usbsh src/usbsh.c
+fi
+if [ "$USB_IPHONE" = 1 ] || [ "${KIT_USB_TOOLS:-0}" = 1 ]; then
+	$DYN -iwithsysroot /usr/include/libxml2 -lxml2 -o obj/usbmux src/usbmux.c src/usb_plist.c
 	$DYN -dynamiclib -framework CoreFoundation -lMobileGestalt -install_name /redwood/lib/libhakios.usbid.dylib \
 	    -o obj/libhakios.usbid.dylib src/usb_lockdown_id.c
+	$DYN -dynamiclib -fblocks -I../drivers/core -llockdown -framework CoreFoundation \
+	    -install_name /redwood/lib/libhakios.usb-syslog.dylib -o obj/libhakios.usb-syslog.dylib \
+	    src/usb-syslog.c src/syslog-kmsg.c
+	"${LDID:-ldid}" -S obj/libhakios.usb-syslog.dylib
+fi
+if [ "$USB_IPHONE" = 1 ]; then
 	mkdir -p root/lib
-	cp obj/usbmux obj/usbsh root/bin/
-	cp obj/libhakios.usbid.dylib root/lib/
-	install -m 0644 com.hakios.usbmux.plist com.hakios.usbsh.plist root/LaunchDaemons/
+	cp obj/usbmux root/bin/
+	cp obj/libhakios.usbid.dylib obj/libhakios.usb-syslog.dylib root/lib/
+	install -m 0644 com.hakios.usbmux.plist root/LaunchDaemons/
+	if [ "$usb_serial_shell" = 1 ]; then
+		cp obj/usbsh root/bin/
+		install -m 0644 com.hakios.usbsh.plist root/LaunchDaemons/
+	fi
 	python3 mkusb-udid.py ../fw-usb/udid root/fw/usb-udid
 fi
 # APPLEID=1: Apple ID, iCloud and App Store sign-in without a Secure Enclave (src/appleid/: buhuo666/xiaomi-pad5-nabu-ipad-os's

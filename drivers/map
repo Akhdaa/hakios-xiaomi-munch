@@ -62,6 +62,7 @@ modem    bsd/dev/hakios.ipa.c
 net      bsd/dev/hakios.net.c
 net      bsd/dev/hakios.virtio_net.c
 
+core     bsd/dev/hakios.kmsg.h
 core     bsd/dev/hakios.version.c
 core     bsd/dev/hakios.platform.c
 core     bsd/dev/hakios.ipcc.c

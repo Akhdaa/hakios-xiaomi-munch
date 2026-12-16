@@ -532,7 +532,7 @@ fi
 		mv -- "$ROOT/fw-sensors" "$sensor_cache/" || exit 1
 	fi
 	# The system image cache does not track apps/ or SLPI firmware as inputs.
-	cd "$ROOT/userland" && env HAKIOS_DEVICE=munch PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 INCLUDE_WIFI_NETWORK="$wifi_file" \
+	cd "$ROOT/userland" && env HAKIOS_DEVICE=munch USB_IPHONE="${USB_IPHONE:-mux}" PREBUILT=1 GL=1 REST=1 METAL=1 SYSTEM=1 INCLUDE_WIFI_NETWORK="$wifi_file" \
 		MUNCH_BT_AUDIO="$bt_audio" MUNCH_BT_AUDIO_DMG="$rootfs_dmg" MUNCH_BT_AUDIO_OPTIONAL=1 WIFI_AUTOJOIN="$wifi_file" WEATHER=1 GNSS=1 \
 		${seed_flags[@]+"${seed_flags[@]}"} ${cell_flags[@]+"${cell_flags[@]}"} bash build.sh
 ) > "$KIT/userland.log" 2>&1 ||
@@ -671,7 +671,7 @@ cp "$U/system.apfs" "$OUT/system.apfs"
 cp "$ROOT/devices/munch/kit/start.bat" "$ROOT/devices/munch/kit/get-log.bat" \
 	"$ROOT/devices/munch/kit/README-package.txt" "$OUT/"
 cp "$ROOT/docs/porting/munch-dsu.md" "$OUT/DSU.md"
-for launcher in boot-ios.ps1 apps-push.ps1 get-log.ps1 fetch-phone-log.ps1 fetch-phone-log.bat dsu-common.ps1 dsu.ps1 install-dsu.bat \
+for launcher in boot-ios.ps1 apps-push.ps1 get-log.ps1 usbmux-winusb.py fetch-phone-log.ps1 fetch-phone-log.bat dsu-common.ps1 dsu.ps1 install-dsu.bat \
 	dsu-status.bat remove-dsu.bat \
 	reset-dsu-data.bat update-dsu.bat start-keep-data.bat; do
 	cp "$ROOT/devices/munch/kit/$launcher" "$OUT/"

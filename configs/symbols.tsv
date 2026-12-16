@@ -761,7 +761,7 @@ UFS_NATIVE_SLOTS	arg	ufs_native_slots	Storage and APFS	k	hakios.ufshc.c
 UFS_NATIVE_SPIN	arg	ufs_native_spin	Storage and APFS	k	hakios.ufshc.c	
 UFS_PROBE	arg	ufs_probe	Loader	lu	init.c,loader.c	
 UI_LITE	arg	ui_lite	User space	u	inject_sb.c	the system's own "Reduce Transparency" and "Reduce Motion" (Settings, Accessibility), for this
-USB	arg	usb	USB	kl	hakios.otg.c,hakios.usb.c,loader.c	Select the SM8250 USB mode (0 off, 1 read-only, 2 CDC ACM, 3 iPhone usbmux)
+USB	arg	usb	USB	kl	(patch),hakios.otg.c,hakios.usb.c,loader.c	Select the SM8250 USB mode (0 off, 1 read-only, 2 CDC ACM, 3 iPhone usbmux)
 USB_GADGET	arg	usb_gadget	USB	kl	hakios.usb.c,loader.c	
 USB_HOST	arg	usb_host	USB	kl	hakios.otg.c,loader.c	
 USB_HSPHY	arg	usb_hsphy	USB	k	hakios.usbhost.c	1 reads USB HS PHY tuning. 2 also votes on its existing rail. Default 0.
@@ -769,6 +769,7 @@ USB_IDLE_MS	arg	usb_idle_ms	USB	k	hakios.usb.c	Poll USB every 5–200 ms while d
 USB_LIVE	arg	usb_live	USB	ku	hakios.usbmsc.c,inject_uvfs.m,usbmount.c	1 publishes USB volumes as separate Files locations. Build with LIVEFS=1. Default 0.
 USB_NAME	arg	usb_name	USB	k	hakios.usb.c	CDC product string, with underscores standing for spaces
 USB_PD	arg	usb_pd	USB	k	hakios.otg.c	Set to 1 for fixed 5 V and USB host data role with a powered hub (usb=2/3, usbfree=1)
+USB_SYSLOG	arg	usb_syslog	CPU, memory and boot	k	(patch)	Stream live kernel messages and report the Wi-Fi IPv4 address over paired USB (usb=3, default off).
 USB_TRUST_RETRY	arg	usb_trust_retry	User space	u	usbmux.c	
 USBMSC	arg	usbmsc	USB	klu	hakios.fs.c,hakios.usbmsc.c,loader.c,usbmount.c	
 USBMSC_QUIET	arg	usbmsc_quiet	USB	k	hakios.usbmsc.c	1 delays commands after attach and reduces health-check traffic. Default 0.

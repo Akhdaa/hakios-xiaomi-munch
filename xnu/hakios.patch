@@ -4134,3 +4134,122 @@ index 769a733..d4418b1 100644
  extern boolean_t PE_parse_boot_argn(
  	const char      *arg_string,
  	void            *arg_ptr,
+diff --git a/bsd/kern/subr_log.c b/bsd/kern/subr_log.c
+index 3ff7646..059d022 100644
+--- a/bsd/kern/subr_log.c
++++ b/bsd/kern/subr_log.c
+@@ -79,6 +79,7 @@
+ #include <os/log_private.h>
+ #include <sys/ioctl.h>
+ #include <sys/msgbuf.h>
++#include <dev/hakios.kmsg.h>
+ #include <sys/file_internal.h>
+ #include <sys/errno.h>
+ #include <sys/select.h>
+@@ -145,6 +146,10 @@ struct firehose_chunk_s oslog_boot_buf = {
+ firehose_chunk_t firehose_boot_chunk = &oslog_boot_buf;
+ struct msgbuf msgbuf = {.msg_magic  = MSG_MAGIC, .msg_size = sizeof(smsg_bufc), .msg_bufx = 0, .msg_bufr = 0, .msg_bufc = smsg_bufc};
+ struct msgbuf *msgbufp __attribute__((used)) = &msgbuf;
++/* Based on printlndarling/hakios-thyme c7511a7 (xnu/hakios.patch) */
++static int usb_syslog;
++static uint64_t usb_log_tail;
++static size_t usb_log_valid;
+ 
+ int     oslog_open = 0;
+ bool    os_log_wakeup = false;
+@@ -569,6 +574,12 @@ STARTUP(OSLOG, STARTUP_RANK_SECOND, oslog_init_firehose);
+ void
+ log_putc_locked(struct msgbuf *mbp, char c)
+ {
++	if (__improbable(usb_syslog == 1 && mbp == msgbufp)) {
++		usb_log_tail++;
++		if (usb_log_valid < (size_t)mbp->msg_size) {
++			usb_log_valid++;
++		}
++	}
+ 	mbp->msg_bufc[mbp->msg_bufx++] = c;
+ 	if (mbp->msg_bufx >= mbp->msg_size) {
+ 		mbp->msg_bufx = 0;
+@@ -678,6 +689,7 @@ log_setsize(size_t size)
+ 	msgbufp->msg_bufr = new_bufr;
+ 
+ 	msgbufp->msg_size = new_logsize;
++	usb_log_valid = MIN(usb_log_valid, (size_t)new_logsize);
+ 	msgbufp->msg_bufc = new_logdata;
+ 
+ 	bsd_log_unlock();
+@@ -728,6 +740,56 @@ sysctl_kern_msgbuf(struct sysctl_oid *oidp __unused,
+ 	return error;
+ }
+ 
++/* Non-destructive, independent cursors over kernel messages in an explicit debug boot. */
++static int
++sysctl_hakios_usb_kmsg(struct sysctl_oid *oidp __unused,
++    void *arg1 __unused, int arg2 __unused, struct sysctl_req *req)
++{
++	if (usb_syslog != 1) {
++		return ENOENT;
++	}
++	if (req->p == NULL || proc_suser(req->p) != 0) {
++		return EPERM;
++	}
++	uint64_t cursor = HAKIOS_KMSG_LIVE;
++	if (req->newlen != sizeof(cursor) || req->newptr == USER_ADDR_NULL) {
++		return EINVAL;
++	}
++	int error = SYSCTL_IN(req, &cursor, sizeof(cursor));
++	if (error) {
++		return error;
++	}
++
++	struct hakios_kmsg_batch *batch = kalloc_data(sizeof(*batch), Z_WAITOK);
++	if (!batch) {
++		return ENOMEM;
++	}
++	bsd_log_lock_safe();
++	uint64_t tail = usb_log_tail;
++	uint64_t earliest = tail - usb_log_valid;
++	uint64_t first = cursor == HAKIOS_KMSG_LIVE ? tail : MAX(cursor, earliest);
++	if (first <= tail) {
++		size_t available = (size_t)(tail - first);
++		size_t count = MIN(available, sizeof(batch->bytes));
++		batch->first = first;
++		batch->next = first + count;
++		size_t ring_size = (size_t)msgbufp->msg_size;
++		size_t offset = ((size_t)msgbufp->msg_bufx + ring_size - available) % ring_size;
++		size_t chunk = MIN(count, ring_size - offset);
++		memcpy(batch->bytes, msgbufp->msg_bufc + offset, chunk);
++		memcpy(batch->bytes + chunk, msgbufp->msg_bufc, count - chunk);
++		bsd_log_unlock();
++		error = SYSCTL_OUT(req, batch, offsetof(struct hakios_kmsg_batch, bytes) + count);
++	} else {
++		bsd_log_unlock();
++		error = EINVAL;
++	}
++	kfree_data(batch, sizeof(*batch));
++	return error;
++}
++SYSCTL_PROC(_kern, OID_AUTO, hakios_usb_kmsg, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_WR | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_hakios_usb_kmsg, "S,hakios_kmsg_batch", "debug kernel message cursor");
++
+ /*
+  * This should be called by /sbin/dmesg only via libproc.
+  * It returns as much data still in the buffer as possible.
+@@ -863,3 +925,17 @@ oslog_init_msgbuf(void)
+ STARTUP(OSLOG, STARTUP_RANK_SECOND, oslog_init_msgbuf);
+ 
+ #endif
++
++__startup_func
++static void
++hakios_usb_kmsg_init(void)
++{
++	int mode = 0;
++	int requested = 0;
++	PE_parse_boot_argn("usb", &mode, sizeof(mode));
++	PE_parse_boot_argn("usb_syslog", &requested, sizeof(requested));
++	bsd_log_lock_safe();
++	usb_syslog = mode == 3 && requested == 1;
++	bsd_log_unlock();
++}
++STARTUP(OSLOG, STARTUP_RANK_SECOND, hakios_usb_kmsg_init);

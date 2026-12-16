@@ -7,11 +7,17 @@ iOS 16.5 on the POCO F4 (munch), in RAM
   3. A reboot (hold Power) brings Android back. Nothing is ever flashed or written to the phone's storage.
 
 Logs: get-log.bat saves the phone's log into logs\ by USB or by Wi-Fi, whichever is there (only one is needed):
-  - the phone in HakiOS's loader on USB (after iOS ended): the loader's copy of the log, with the Wi-Fi address,
+  - the phone in HakiOS's loader on USB (after iOS ended): the loader's copy of the log, with the Wi-Fi MAC address,
     serial number and app session token blanked out;
+  - For live USB logs on Windows, put this line in settings.txt before starting the updated RAM package.
+      usb=3 usb_syslog=1 usb_gadget=3 usb_host=0
+    Use the Apple USB driver and Apple Mobile Device Service, Python 3.8+, and libimobiledevice DLLs
+    matching Python's architecture (in bin or on PATH). Connect the phone and accept the Trust prompt.
+    get-log.bat -Usb captures new kernel messages for ten seconds in logs\phone-usb-<time>.log, even
+    with Wi-Fi off. To print the phone's current Wi-Fi IPv4 address, run python usbmux-winusb.py --address.
   - iOS running, the PC on the same Wi-Fi: the whole console log (kernel and programs) of the newest boots, as
     logs\phone-console-<time>.zip. It may hold your Wi-Fi network's name: look before you share it.
-If neither works it says why. Not after a reboot to Android: the log lives in RAM. fetch-phone-log.bat is the
+If all attempts fail, get-log reports why. Not after a reboot to Android: the log lives in RAM. fetch-phone-log.bat is the
 Wi-Fi way alone; the phone's last address is kept in phone-ip.txt.
 
 start.bat's menu, optional entries:

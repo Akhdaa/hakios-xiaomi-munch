@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **898 arguments**: 670 read by the kernel, 43 by the loader, 254 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **899 arguments**: 671 read by the kernel, 43 by the loader, 254 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -70,6 +70,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `usb_hsphy` | 1 reads USB HS PHY tuning. 2 also votes on its existing rail. Default 0. |
 | `usb_idle_ms` | Poll USB every 5–200 ms while detached. Omit to keep the normal interval. |
 | `usb_live` | 1 publishes USB volumes as separate Files locations. Build with LIVEFS=1. Default 0. |
+| `usb_syslog` | Stream live kernel messages and report the Wi-Fi IPv4 address over paired USB (usb=3, default off). |
 | `usbmsc_quiet` | 1 delays commands after attach and reduces health-check traffic. Default 0. |
 | `var_hfs_new` | 1 permits DSU HFS+ formatting when the first block is empty. The loader injects 2 on a fresh claim. Default 0. |
 | `wifi_leave_quiet` | 1 suppresses link-down when a Wi-Fi leave finds no active link. Default 0. |
@@ -611,7 +612,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `otg_step_ms` | K | `hakios.usbhost.c` | `CONFIG_OTG_STEP_MS` |  |
 | `otg_verbose` | K | `hakios.otg.c` | `CONFIG_OTG_VERBOSE` |  |
 | `otg_xhci` | K | `hakios.otg.c` | `CONFIG_OTG_XHCI` |  |
-| `usb` | KL | `hakios.otg.c`, `hakios.usb.c`, `loader.c` | `CONFIG_USB` |  |
+| `usb` | KL | `(patch)`, `hakios.otg.c`, `hakios.usb.c`, `loader.c` | `CONFIG_USB` |  |
 | `usb_gadget` | KL | `hakios.usb.c`, `loader.c` | `CONFIG_USB_GADGET` |  |
 | `usb_host` | KL | `hakios.otg.c`, `loader.c` | `CONFIG_USB_HOST` |  |
 | `usb_hsphy` | K | `hakios.usbhost.c` | `CONFIG_USB_HSPHY` |  |
@@ -670,7 +671,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `thermal_slow` | K | `hakios.thermal.c` | `CONFIG_THERMAL_SLOW` |  |
 | `thermal_stop` | K | `hakios.thermal.c` | `CONFIG_THERMAL_STOP` |  |
 
-## CPU, memory and boot (47)
+## CPU, memory and boot (48)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -719,6 +720,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `systrace_name` | K | `(patch)` | `CONFIG_SYSTRACE_NAME` |  |
 | `tcp_log` | K | `loader_return.c` | `CONFIG_TCP_LOG` |  |
 | `test_hang` | K | `loader_return.c` | `CONFIG_TEST_HANG` |  |
+| `usb_syslog` | K | `(patch)` | `CONFIG_USB_SYSLOG` |  |
 | `xpcproxy_idversion` | K | `(patch)` | `CONFIG_XPCPROXY_IDVERSION` |  |
 | `xpcproxy_strict` | K | `(patch)` | `CONFIG_XPCPROXY_STRICT` |  |
 

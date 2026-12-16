@@ -290,6 +290,7 @@ MUNCH_FEATURE_ARGS = {
     "touch_wake": "0 disables wake, 1 allows a tap, 2 requires two taps, and 3 follows the iOS setting. Default 3 on Munch.",
     "usb_hsphy": "1 reads USB HS PHY tuning. 2 also votes on its existing rail. Default 0.",
     "usb_idle_ms": "Poll USB every 5–200 ms while detached. Omit to keep the normal interval.",
+    "usb_syslog": "Stream live kernel messages and report the Wi-Fi IPv4 address over paired USB (usb=3, default off).",
     "usb_live": "1 publishes USB volumes as separate Files locations. Build with LIVEFS=1. Default 0.",
     "usbmsc_quiet": "1 delays commands after attach and reduces health-check traffic. Default 0.",
     "wifi_leave_quiet": "1 suppresses link-down when a Wi-Fi leave finds no active link. Default 0.",

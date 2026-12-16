@@ -2,6 +2,7 @@
 setlocal
 rem get-log.bat: the phone's log into logs\, by USB or by Wi-Fi, whichever is there (get-log.ps1):
 rem   the phone in HakiOS's loader on USB (after iOS ended): the loader's copy of the log;
+rem   iOS running with USB syslog enabled: live kernel messages over USB;
 rem   iOS running, the PC on the same Wi-Fi: the whole console log (fetch-phone-log.ps1).
 rem The Wi-Fi address, serial number and app session token are blanked out of the loader's log. A phone that rebooted
 rem to Android has lost it: the log lives in RAM.
