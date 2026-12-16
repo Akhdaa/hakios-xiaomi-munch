@@ -396,6 +396,12 @@ for label in labels:
         sockets['MyIPv4Socket']['SockNodeName'] = '127.0.0.1'
         job.pop('StandardErrorPath', None)  # Keep Apple's detailed pairing messages out of the loader log.
         job.get('EnvironmentVariables', {}).pop('OS_ACTIVITY_DT_MODE', None)
+    elif label == 'com.apple.mobile.lockdown':
+        # Stock lockdownd keeps the device name; its socket stays on this phone (not on the Wi-Fi network).
+        sockets = job.get('Sockets', {})
+        sockets.pop('MyIPv6Socket', None)
+        if 'MyIPv4Socket' in sockets:
+            sockets['MyIPv4Socket']['SockNodeName'] = '127.0.0.1'
     with open(f'{dest}/{label}.plist', 'wb') as f:
         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
     # launchd refuses job files with group or world write permission.

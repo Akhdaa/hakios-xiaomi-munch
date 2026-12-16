@@ -269,6 +269,14 @@ if [ "$USB_IPHONE" = 1 ]; then
 	fi
 	DARWIN_JOBS="$DARWIN_JOBS com.apple.mobile.lockdown com.apple.dt.remotepairingdeviced com.apple.afcd"
 fi
+# lockdownd keeps the name Settings > General > About > Name sets: without it the name goes back to "iPhone" as the
+# page closes. xiongnemo/hakios-alioth runs it in every image (devices/redmi-k40/overlays/userland/build.sh); here
+# mkjobs.py keeps its socket on 127.0.0.1.
+LOCKDOWN=0
+if [ "$USB_IPHONE" != 1 ] && [ -z "$FLASHBOOT" ] && is_munch && [ -x "$DARWIN/rootfs/usr/libexec/lockdownd" ]; then
+	DARWIN_JOBS="$DARWIN_JOBS com.apple.mobile.lockdown"
+	LOCKDOWN=1
+fi
 
 if [ -z "$PREBUILT" ] && ! command -v ld64 >/dev/null; then PREBUILT=1; fi
 # the prebuilt copies are signed already (and a kit has no ldid)
@@ -1054,7 +1062,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 	sed -i.bak -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|' \
 		-e "s|^l\t/var/db/timezone/zoneinfo/[^\t]*\t/private/var/db/timezone/localtime\$|l\t/var/db/timezone/zoneinfo/$zone\t/private/var/db/timezone/localtime|" root/etc/var.skel
 	rm -f root/etc/var.skel.bak
-	if [ "$USB_IPHONE" = 1 ]; then
+	if [ "$USB_IPHONE" = 1 ] || [ "$LOCKDOWN" = 1 ]; then
 		grep -q '	/private/var/root/Library/Lockdown$' root/etc/var.skel ||
 		    printf 'd\t700\t0\t0\t/private/var/root/Library/Lockdown\n' >> root/etc/var.skel
 		grep -q '	/private/var/db/lockdown$' root/etc/var.skel ||
