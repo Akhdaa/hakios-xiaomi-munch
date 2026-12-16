@@ -657,6 +657,17 @@ main(int argc, char **argv)
 	size_t used = 0;
 	struct hakios_usb_iphone ask = { 0 };
 
+	if (argc == 2 && strcmp(argv[1], "--lockdownd") == 0) {
+		/*
+		 * Keep launchd's socket activation and the signing identity of lockdownd. lockdownd runs in every boot
+		 * (Settings keeps the device name through it); our USB identity goes into it only with usb=3.
+		 */
+		if (hakios_usb_mode() != 3 || setenv("DYLD_INSERT_LIBRARIES", "/redwood/lib/libhakios.usbid.dylib", 1) == 0) {
+			execl("/usr/libexec/lockdownd", "/usr/libexec/lockdownd", NULL);
+		}
+		perror("usbmux: exec lockdownd");
+		return 1;
+	}
 	if (hakios_usb_mode() != 3) {
 		return 0;
 	}
@@ -665,14 +676,6 @@ main(int argc, char **argv)
 	}
 	if (hakios_usb_read_udid(ask.serial) != 0) {
 		fprintf(stderr, "usbmux: missing or invalid local USB identity\n");
-		return 1;
-	}
-	if (argc == 2 && strcmp(argv[1], "--lockdownd") == 0) {
-		/* Keep launchd's socket activation and the signing identity of lockdownd. */
-		if (setenv("DYLD_INSERT_LIBRARIES", "/redwood/lib/libhakios.usbid.dylib", 1) == 0) {
-			execl("/usr/libexec/lockdownd", "/usr/libexec/lockdownd", NULL);
-		}
-		perror("usbmux: exec lockdownd");
 		return 1;
 	}
 	char args[2048] = "";

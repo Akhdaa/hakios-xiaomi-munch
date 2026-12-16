@@ -388,7 +388,7 @@ for label in labels:
         job.setdefault('EnvironmentVariables', {}).update(OS_ACTIVITY_DT_MODE='YES', OS_ACTIVITY_MODE='debug')
     program = job.get('Program') or job['ProgramArguments'][0]
     if os.environ.get('USB_IPHONE') == '1' and label == 'com.apple.mobile.lockdown':
-        # Launch the original daemon only for usb=3, retaining launchd's socket check-in.
+        # lockdownd through usbmux (src/usbmux.c): our USB identity goes into it only with usb=3.
         job.pop('Program', None)
         job['ProgramArguments'] = ['/redwood/bin/usbmux', '--lockdownd']
         sockets = job['Sockets']
