@@ -115,14 +115,19 @@ caenv	u
 cam	kl
 cam_af_sample	u
 cam_after	k
+cam_bigout	u
 cam_fake	k
 cam_fake_fps	k
 cam_frames	k
 cam_gain	k
 cam_gather	u
+cam_graphlog	u
 cam_imx582	k
 cam_keep_mb	k
+cam_layerlog	u
 cam_mode	k
+cam_nofence	u
+cam_noprimary	u
 cam_pattern	k
 cam_phy_base	k
 cam_pieces	u
@@ -133,6 +138,7 @@ cam_sat	u
 cam_sensor	k
 cam_settle	k
 cam_shutter	k
+cam_sinklog	u
 cam_stats	u
 cam_tone	u
 cam_vblank	k

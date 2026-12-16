@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **888 arguments**: 666 read by the kernel, 43 by the loader, 248 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **894 arguments**: 666 read by the kernel, 43 by the loader, 254 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -16,6 +16,12 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `bb_state` | 1 publishes IOKit bootstage and BasebandState for the alternate X55 CommCenter bridge. Default 0. |
 | `blk_wfe` | 1 enables an event-stream wait in the loader's block mailbox loop. Default 0. |
 | `ca_metal` | 1 enables the experimental CoreAnimation Metal compositor in backboardd. Default 0. |
+| `cam_bigout` | 1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 0. |
+| `cam_graphlog` | 1 logs the first two pictures and every hundredth picture at each capture graph output, including destination, size, pixel format and latency. Default 0. |
+| `cam_layerlog` | 1 traces preview notifications, image queue slot and size, capture connection, session and covering layers in the app. Default 0. |
+| `cam_nofence` | 1 disables fence support in the mediaserverd preview image queue sink for spatial preview layers. Default 0. |
+| `cam_noprimary` | 1 disables primary capture rect modification in mediaserverd, giving Magnifier a sized preview without the stitcher. Default 0. |
+| `cam_sinklog` | 1 traces the preview sink, image queue payload, enqueue attempts, primary rect and first displayed frame in mediaserverd. Default 0. |
 | `cc_d22` | 0 leaves CommCenter's hardware configuration getter alone instead of answering D22/D53g (thyme). Default 1. |
 | `corenfc` | Core NFC service is enabled when nfc=2. Set 0 to disable the service. |
 | `corenfc_ndef` | 1 enables Core NFC NDEF reader sessions. Requires nfc=2. Default 0. |
@@ -741,7 +747,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_probe` | LU | `init.c`, `loader.c` | `CONFIG_UFS_PROBE` |  |
 | `var_hfs_new` | LU | `init.c`, `loader.c` | `CONFIG_VAR_HFS_NEW` |  |
 
-## User space (292)
+## User space (298)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -773,13 +779,19 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ca_vbl` | U | `inject.c` | `CONFIG_CA_VBL` |  |
 | `caenv` | U | `inject.c`, `inject_sb.c` | `CONFIG_CAENV` |  |
 | `cam_af_sample` | U | `camera_device.c` | `CONFIG_CAM_AF_SAMPLE` |  |
+| `cam_bigout` | U | `camera_device.c` | `CONFIG_CAM_BIGOUT` |  |
 | `cam_gather` | U | `camera_device.c` | `CONFIG_CAM_GATHER` |  |
+| `cam_graphlog` | U | `inject_media.c` | `CONFIG_CAM_GRAPHLOG` |  |
+| `cam_layerlog` | U | `inject_ui.c` | `CONFIG_CAM_LAYERLOG` |  |
+| `cam_nofence` | U | `inject_media.c` | `CONFIG_CAM_NOFENCE` |  |
+| `cam_noprimary` | U | `inject_media.c` | `CONFIG_CAM_NOPRIMARY` |  |
 | `cam_phy_base` | K | `hakios.munch_camera.c` | `CONFIG_CAM_PHY_BASE` |  |
 | `cam_pieces` | U | `camera_device.c` | `CONFIG_CAM_PIECES` |  |
 | `cam_profile` | U | `camera_device.c` | `CONFIG_CAM_PROFILE` |  |
 | `cam_rails` | K | `hakios.munch_camera.c` | `CONFIG_CAM_RAILS` |  |
 | `cam_rgb` | U | `camera_device.c` | `CONFIG_CAM_RGB` |  |
 | `cam_sat` | U | `camera_device.c` | `CONFIG_CAM_SAT` |  |
+| `cam_sinklog` | U | `inject_media.c` | `CONFIG_CAM_SINKLOG` |  |
 | `cam_stats` | U | `camera_device.c` | `CONFIG_CAM_STATS` |  |
 | `cam_tone` | U | `camera_device.c` | `CONFIG_CAM_TONE` |  |
 | `cblog` | U | `inject.c` | `CONFIG_CBLOG` |  |

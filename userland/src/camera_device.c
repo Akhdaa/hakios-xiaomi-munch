@@ -1,4 +1,5 @@
 /*
+ * Based on xiongnemo/hakios-alioth d6b3900f (devices/redmi-k40/overlays/userland/src/camera_device.c).
  * Ported from xiongnemo/hakios-alioth 89ed784 (devices/redmi-k40/overlays/userland/src/camera_device.c), MIT.
  * Autofocus and look options from xiongnemo/hakios-alioth (35bd9fa, 96460ef).
  * Copyright (c) 2025-2026 the HakiOS authors
@@ -408,7 +409,7 @@ format(int sensor_width, int sensor_height, int max_fps, bool binned, double fov
 
 /* ---- the stream ------------------------------------------------------------------------------------- */
 
-#define HELD    3               /* the moving pictures kept from the pool after they are given (see deliver) */
+#define HELD    3               /* the moving pictures kept from the pool after they are given (see give) */
 
 struct output {
 	const char *    name;
@@ -417,9 +418,14 @@ struct output {
 	void *          handler;                /* a block: ^(CVPixelBufferRef, CMTime) */
 	bool            said_shape;
 	uint64_t        delivered, refused;
-	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see deliver) */
+	CVPixelBufferRef held[HELD];            /* the pictures given last, kept from the pool (see give) */
 	unsigned        held_next;
 	bool            said_pool;
+	uint64_t        session;                /* pictures given since the graph last started the stream */
+	/* (the "time a frame, by output" line's, over the same frames: see give_frame) */
+	uint32_t        width, height, format;  /* the last picture's */
+	uint32_t        win_given, win_scaled, win_skipped;
+	uint64_t        win_time;               /* making and giving them, in mach time */
 };
 
 static void let_go(struct output *out);
@@ -853,7 +859,11 @@ static bool preview_rgb_runs;
 static bool af_sample;
 /* cam_profile=1  Report per-stage timing for camera frames. */
 static bool camera_profile;
+/* Photo-format video data output cadence. Zero retains sensor rendering. */
+static uint32_t bigout_every;
+static bool camera_args_valid;
 static char camera_args[4096];
+static pthread_once_t camera_args_once = PTHREAD_ONCE_INIT;
 static pthread_once_t render_options_once = PTHREAD_ONCE_INIT;
 
 static unsigned long
@@ -885,11 +895,22 @@ static void probe_init(void);
 static void af_notify_init(void);
 
 static void
-render_options(void)
+read_camera_args(void)
 {
 	size_t len = sizeof(camera_args) - 1;
 
 	if (sysctlbyname("kern.bootargs", camera_args, &len, NULL, 0) != 0) {
+		return;
+	}
+	camera_args_valid = true;
+	unsigned long every = boot_arg("cam_bigout");
+	bigout_every = every > 30 ? 30 : (uint32_t)every;
+}
+
+static void
+render_options(void)
+{
+	if (!camera_args_valid) {
 		return;
 	}
 	unsigned long pieces = boot_arg("cam_pieces"), step = boot_arg("cam_stats");
@@ -1336,16 +1357,157 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	return m;
 }
 
+/*
+ * (2026-12-15) Boot-arg cam_bigout=N (off by default; N 1-30): a moving-picture output as big as the photograph is made
+ * from the preview's picture, scaled up, instead of from the sensor, and given every Nth frame (1: every frame).
+ * Magnifier's session (Photo preset, a high-resolution photo output, a BGRA video data output) has the graph enable
+ * PrimaryScaler at 4032x3024 420f beside the 1504x1128 preview (SecondaryScaler) and StillImage, and this process made
+ * both moving pictures from the sensor every frame: 524 ms a frame, 1.9 frames a second (12-14). That big output is not
+ * the photograph -- StillImage is, and it is made only when the shutter asks (StillImageCaptureNow) -- but the capture
+ * graph's video capture output: in CMCapture (16.5 20F66) _csp_videoCaptureDimensionsFromConnectionConfigurations
+ * (0x1a1f7b1cc) sizes it as the biggest of the session's video data and movie connections (no smaller than the
+ * preview), still image connections not counted, and the 12MP format has no CaptureStillsFromVideoStream (D22's
+ * AVCaptureSession.plist), so its 4032x3024 is the video data output's -- Magnifier's frames for its own analysis
+ * (luminance, detection), every frame. Those pictures had little more in them than the preview's: a moving picture is
+ * made of the sensor's 2x2 cells, a pixel each (2000x1500 here), so 4032x3024 was already scaled up 2x from them, and
+ * the preview's 1504x1128 is three quarters of them each way. Made from the preview's picture (bilinear) instead: a
+ * few ms. Only in the Photo format, for an output of the photograph's size given
+ * beside a preview of at most half its area, the same proportions and the same pixel format (420f/420v); otherwise,
+ * or when the preview's pool has no buffer to spare, it is made from the sensor as before. Movies (the video formats)
+ * never take it; the photograph (StillImage, isp_render_still_nv12) is untouched.
+ */
+
+/* a picture made for an output this frame, not given yet (make(), give()) */
+struct made {
+	CVPixelBufferRef pb;
+	uint32_t format, width, height;
+	bool from_preview;
+};
+
+/* the scaling of the preview's picture onto the big one: bilinear, Y and CbCr planes alike, in pieces of rows */
+struct scale_job {
+	const uint8_t *from_y, *from_c;
+	size_t from_y_stride, from_c_stride;
+	uint32_t from_width, from_height;
+	uint8_t *y, *c;
+	size_t y_stride, c_stride;
+	uint32_t width, height, pieces;
+	uint32_t *xy, *xc;              /* each column's source: scale_at() */
+};
+
+/*
+ * Where picture element I of TO falls in a line of FROM (centres matched): the element left of it (bits 0-15), how far
+ * past it in 256ths (16-23), and 1 in bit 24 if there is one to its right.
+ */
+static uint32_t
+scale_at(uint32_t i, uint32_t to, uint32_t from)
+{
+	int64_t p = (int64_t)(2 * i + 1) * from * 256 / (2 * (int64_t)to) - 128;
+	uint32_t at;
+
+	p = p < 0 ? 0 : p > (int64_t)(from - 1) * 256 ? (int64_t)(from - 1) * 256 : p;
+	at = (uint32_t)(p >> 8);
+	return at | (uint32_t)(p & 255) << 16 | (at + 1 < from ? 1u << 24 : 0);
+}
+
+static inline uint8_t
+blend(const uint8_t *r0, const uint8_t *r1, uint32_t x0, uint32_t x1, uint32_t fx, uint32_t fy)
+{
+	uint32_t top = r0[x0] * (256 - fx) + r0[x1] * fx, bottom = r1[x0] * (256 - fx) + r1[x1] * fx;
+
+	return (uint8_t)((top * (256 - fy) + bottom * fy + 32768) >> 16);
+}
+
 static void
-deliver(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata, qos_class_t render_qos)
+scale_piece(void *context, size_t i)
+{
+	const struct scale_job *j = context;
+	uint32_t rows = (j->height + j->pieces - 1) / j->pieces, first = (uint32_t)i * rows & ~1u, end = (uint32_t)(i + 1) * rows & ~1u;
+	uint32_t cw = (j->width + 1) / 2, ch = (j->height + 1) / 2, from_ch = (j->from_height + 1) / 2;
+
+	end = i + 1 == j->pieces || end > j->height ? j->height : end;
+	for (uint32_t y = first; y < end; y++) {
+		uint32_t m = scale_at(y, j->height, j->from_height), fy = m >> 16 & 255;
+		const uint8_t *r0 = j->from_y + (size_t)(m & 0xffff) * j->from_y_stride, *r1 = r0 + (m >> 24 ? j->from_y_stride : 0);
+		uint8_t *o = j->y + (size_t)y * j->y_stride;
+
+		for (uint32_t x = 0; x < j->width; x++) {
+			uint32_t t = j->xy[x], x0 = t & 0xffff;
+
+			o[x] = blend(r0, r1, x0, x0 + (t >> 24), t >> 16 & 255, fy);
+		}
+		if ((y & 1) != 0 || y / 2 >= ch) {
+			continue;
+		}
+		/* (the CbCr row of this pair of rows: pieces begin on an even row, so each piece has its own) */
+		m = scale_at(y / 2, ch, from_ch);
+		fy = m >> 16 & 255;
+		r0 = j->from_c + (size_t)(m & 0xffff) * j->from_c_stride;
+		r1 = r0 + (m >> 24 ? j->from_c_stride : 0);
+		o = j->c + (size_t)(y / 2) * j->c_stride;
+		for (uint32_t x = 0; x < cw; x++) {
+			uint32_t t = j->xc[x], x0 = 2 * (t & 0xffff), x1 = x0 + 2 * (t >> 24), fx = t >> 16 & 255;
+
+			o[2 * x] = blend(r0, r1, x0, x1, fx, fy);
+			o[2 * x + 1] = blend(r0, r1, x0 + 1, x1 + 1, fx, fy);
+		}
+	}
+}
+
+/* PB (locked) filled from the preview's picture FROM, scaled; false if FROM cannot be read */
+static bool
+scale_from(CVPixelBufferRef from, CVPixelBufferRef pb, uint32_t width, uint32_t height, qos_class_t render_qos)
+{
+	struct scale_job j = { 0 };
+	bool done = false;
+
+	if (CVPixelBufferLockBaseAddress(from, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return false;
+	}
+	j.from_y = CVPixelBufferGetBaseAddressOfPlane(from, 0);
+	j.from_c = CVPixelBufferGetBaseAddressOfPlane(from, 1);
+	j.from_y_stride = CVPixelBufferGetBytesPerRowOfPlane(from, 0);
+	j.from_c_stride = CVPixelBufferGetBytesPerRowOfPlane(from, 1);
+	j.from_width = (uint32_t)CVPixelBufferGetWidth(from);
+	j.from_height = (uint32_t)CVPixelBufferGetHeight(from);
+	j.y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+	j.c = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+	j.y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+	j.c_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+	j.width = width;
+	j.height = height;
+	j.pieces = render_pieces;
+	j.xy = malloc(sizeof(uint32_t) * (width + (width + 1) / 2));
+	if (j.from_y != NULL && j.from_c != NULL && j.y != NULL && j.c != NULL && j.xy != NULL && j.from_width >= 2 &&
+	    j.from_height >= 2 && j.from_width <= 0xffff && j.from_height <= 0xffff) {
+		j.xc = j.xy + width;
+		for (uint32_t x = 0; x < width; x++) {
+			j.xy[x] = scale_at(x, width, j.from_width);
+		}
+		for (uint32_t x = 0; x < (width + 1) / 2; x++) {
+			j.xc[x] = scale_at(x, (width + 1) / 2, (j.from_width + 1) / 2);
+		}
+		dispatch_apply_f(j.pieces, dispatch_get_global_queue(render_qos, 0), &j, scale_piece);
+		done = true;
+	}
+	free(j.xy);
+	CVPixelBufferUnlockBaseAddress(from, kCVPixelBufferLock_ReadOnly);
+	return done;
+}
+
+/*
+ * The output's picture of this frame, into M: made from the sensor, or (cam_bigout, PREVIEW given) scaled from the
+ * preview's picture. False: no buffer to be had, or none this ISP makes.
+ */
+static bool
+make(struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, CFDictionaryRef metadata,
+    const struct made *preview, struct made *m, qos_class_t render_qos)
 {
 	CVPixelBufferRef pb = output_buffer(out);
 	uint32_t pf, width, height;
 
-	(void)s;
 	if (pb == NULL) {
-		return;
+		return false;
 	}
 	pf = CVPixelBufferGetPixelFormatType(pb);
 	width = (uint32_t)CVPixelBufferGetWidth(pb);
@@ -1357,7 +1519,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			    pf >> 8 & 255, pf & 255);
 		}
 		CVPixelBufferRelease(pb);
-		return;
+		return false;
 	}
 	CVPixelBufferLockBaseAddress(pb, 0);
 
@@ -1365,7 +1527,10 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		strcmp(out->name, "StillImage") == 0 && pf != PF_BGRA };
 	uint64_t began = mach_absolute_time();
 
-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(render_qos, 0), &job, render_piece);
+	m->from_preview = preview != NULL && preview->format == pf && pf != PF_BGRA && scale_from(preview->pb, pb, width, height, render_qos);
+	if (!m->from_preview) {
+		dispatch_apply_f(job.pieces, dispatch_get_global_queue(render_qos, 0), &job, render_piece);
+	}
 	if (job.still) {
 		static mach_timebase_info_data_t tb;
 
@@ -1382,12 +1547,24 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	    kCVAttachmentMode_ShouldPropagate);
 
 	if (metadata != NULL) {
-		CFMutableDictionaryRef m = af_probe ? probe_dict(metadata) : CFDictionaryCreateMutableCopy(NULL, 0, metadata);
+		CFMutableDictionaryRef md = af_probe ? probe_dict(metadata) : CFDictionaryCreateMutableCopy(NULL, 0, metadata);
 
-		CVBufferSetAttachment(pb, md_attachment, m, kCVAttachmentMode_ShouldPropagate);
-		CFRelease(m);
+		CVBufferSetAttachment(pb, md_attachment, md, kCVAttachmentMode_ShouldPropagate);
+		CFRelease(md);
 	}
+	m->pb = pb;
+	m->format = pf;
+	m->width = width;
+	m->height = height;
+	return true;
+}
 
+/* M's picture to the graph, through the output's handler */
+static void
+give(struct output *out, const struct made *m, const struct hakios_camera_frame *f)
+{
+	CVPixelBufferRef pb = m->pb;
+	uint32_t width = m->width, height = m->height, pf = m->format;
 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
 
 	((pixel_buffer_handler)out->handler)(pb, pts);
@@ -1407,10 +1584,206 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	} else {
 		CVPixelBufferRelease(pb);
 	}
-	if (out->delivered++ == 0) {
-		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
-		    pf >> 8 & 255, pf & 255);
+	if (bigout_every == 0) {
+		if (out->delivered++ == 0) {
+			say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
+			    pf >> 8 & 255, pf & 255);
+		}
+		return;
 	}
+	out->delivered++;
+	out->width = width;
+	out->height = height;
+	out->format = pf;
+	/* (12-15: once each time the graph starts the stream, not once a process: Magnifier's after Camera's said too) */
+	if (out->session++ == 0) {
+		say("%s: the first picture given (%ux%u %c%c%c%c)%s", out->name, width, height, pf >> 24, pf >> 16 & 255,
+		    pf >> 8 & 255, pf & 255, m->from_preview ? ", made from the preview's (cam_bigout)" : "");
+	}
+}
+
+/* the size and pixel format of the buffers in the output's pool (from the pool's attributes); false: none known */
+static bool
+pool_shape(const struct output *out, uint32_t *width, uint32_t *height, uint32_t *format)
+{
+	CFTypeRef pool = out->config != NULL ? CFDictionaryGetValue(out->config, CFSTR("BufferPool")) : NULL;
+	CFDictionaryRef a = pool != NULL && CFGetTypeID(pool) == CVPixelBufferPoolGetTypeID() ?
+	    CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool) : NULL;
+	CFTypeRef w = a != NULL ? CFDictionaryGetValue(a, kCVPixelBufferWidthKey) : NULL;
+	CFTypeRef h = a != NULL ? CFDictionaryGetValue(a, kCVPixelBufferHeightKey) : NULL;
+	CFTypeRef pf = a != NULL ? CFDictionaryGetValue(a, kCVPixelBufferPixelFormatTypeKey) : NULL;
+	int32_t n[3] = { 0, 0, 0 };
+
+	if (pf != NULL && CFGetTypeID(pf) == CFArrayGetTypeID()) {
+		pf = CFArrayGetCount(pf) > 0 ? CFArrayGetValueAtIndex(pf, 0) : NULL;
+	}
+	CFTypeRef v[3] = { w, h, pf };
+
+	for (int i = 0; i < 3; i++) {
+		if (v[i] == NULL || CFGetTypeID(v[i]) != CFNumberGetTypeID() || !CFNumberGetValue(v[i], kCFNumberSInt32Type, &n[i])) {
+			return false;
+		}
+	}
+	*width = (uint32_t)n[0];
+	*height = (uint32_t)n[1];
+	*format = (uint32_t)n[2];
+	return n[0] > 0 && n[1] > 0;
+}
+
+/* the output's pictures' size and pixel format: its pool's, else its last picture's; false: not known */
+static bool
+output_shape(const struct output *out, uint32_t *width, uint32_t *height, uint32_t *format)
+{
+	if (pool_shape(out, width, height, format)) {
+		return true;
+	}
+	*width = out->width;
+	*height = out->height;
+	*format = out->format;
+	return out->width != 0 && out->height != 0;
+}
+
+/*
+ * cam_bigout: of the two moving-picture outputs given this frame, the one to make from the other (the preview's)
+ * picture: -1 for none. See bigout_every.
+ */
+static int
+big_output(const struct stream *s, const bool giving[2])
+{
+	uint32_t w[2], h[2], pf[2];
+	const int *photo = s->camera->formats[0];
+
+	if (bigout_every == 0 || s->format_index != 0 || !giving[0] || !giving[1] || !output_shape(&s->out[0], &w[0], &h[0], &pf[0]) ||
+	    !output_shape(&s->out[1], &w[1], &h[1], &pf[1]) || pf[0] != pf[1] || (pf[0] != PF_420F && pf[0] != PF_420V)) {
+		return -1;
+	}
+	for (int big = 0; big < 2; big++) {
+		int small = 1 - big;
+		uint64_t a = (uint64_t)w[big] * h[small], b = (uint64_t)h[big] * w[small];
+
+		if (((w[big] == (uint32_t)photo[0] && h[big] == (uint32_t)photo[1]) || (w[big] == (uint32_t)photo[1] &&
+		    h[big] == (uint32_t)photo[0])) && (uint64_t)w[big] * h[big] >= 2 * (uint64_t)w[small] * h[small] &&
+		    (a > b ? a - b : b - a) * 100 <= a) {
+			return big;
+		}
+	}
+	return -1;
+}
+
+/*
+ * The frame's pictures to the graph (s->lock held, the graph running). The scalers' outputs are the moving picture and
+ * are given every frame -- PrimaryScaler even when it is not switched on, as always. The still image output is the
+ * whole sensor (4032x3024) and is the photograph: a frame goes to it only when the graph has asked for one, which is
+ * not something to make thirty times a second. With cam_bigout (bigout_every), a moving output as big as the photograph
+ * is made from the preview's picture (made first) and given every Nth frame; the outputs are still given in their order.
+ */
+static void
+give_frame(struct stream *s, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, CFDictionaryRef metadata,
+    qos_class_t render_qos)
+{
+	bool ready[OUTPUTS] = { false };
+	struct made m[OUTPUTS];
+	int big = -1;
+
+	if (bigout_every != 0) {
+		bool giving[2];
+		for (int i = 0; i < 2; i++) {
+			struct output *out = &s->out[i];
+			giving[i] = out->handler != NULL && out->config != NULL && (out->enabled || i == 0);
+		}
+		big = big_output(s, giving);
+	}
+	if (big >= 0) {
+		int small = 1 - big;
+		uint64_t t0 = mach_absolute_time(), t1, t2;
+
+		ready[small] = make(&s->out[small], isp, f, raw, metadata, NULL, &m[small], render_qos);
+		t1 = mach_absolute_time();
+		if (s->frames % bigout_every != 0) {
+			s->out[big].win_skipped++;
+		} else {
+			ready[big] = make(&s->out[big], isp, f, raw, metadata, ready[small] ? &m[small] : NULL, &m[big], render_qos);
+		}
+		t2 = mach_absolute_time();
+		s->out[small].win_time += t1 - t0;
+		s->out[big].win_time += t2 - t1;
+		for (int i = 0; i < 2; i++) {
+			uint64_t t = mach_absolute_time();
+
+			if (ready[i]) {
+				give(&s->out[i], &m[i], f);
+				s->out[i].win_given++;
+				s->out[i].win_scaled += m[i].from_preview ? 1 : 0;
+			}
+			s->out[i].win_time += mach_absolute_time() - t;
+		}
+	}
+	for (int i = 0; i < OUTPUTS; i++) {
+		struct output *out = &s->out[i];
+		bool still = strcmp(out->name, "StillImage") == 0;
+		uint64_t t;
+
+		if ((big >= 0 && i < 2) || out->handler == NULL || out->config == NULL ||
+		    !(out->enabled || i == 0) || (still && s->stills_wanted == 0)) {
+			continue;
+		}
+		t = bigout_every ? mach_absolute_time() : 0;
+		if (make(out, isp, f, raw, metadata, NULL, &m[i], render_qos)) {
+			give(out, &m[i], f);
+			if (bigout_every) {
+				out->win_given++;
+			}
+		}
+		if (bigout_every) {
+			out->win_time += mach_absolute_time() - t;
+		}
+		if (still) {
+			s->stills_wanted--;
+			say("the photograph is given (%llu so far)", (unsigned long long)++s->stills_given);
+		}
+	}
+}
+
+static void
+outputs_count_afresh(struct stream *s)
+{
+	for (int i = 0; i < OUTPUTS; i++) {
+		s->out[i].win_given = s->out[i].win_scaled = s->out[i].win_skipped = 0;
+		s->out[i].win_time = 0;
+	}
+}
+
+/*
+ * The "time a frame" line's second (12-15): each output's pictures over the same FRAMES -- its size, how many were
+ * given (and with cam_bigout how many of them made from the preview's picture, how many not made), and its share of
+ * "pictures" in ms a frame -- then counted afresh. (MS: milliseconds a mach time unit.)
+ */
+static void
+say_outputs(struct stream *s, uint32_t frames, double ms)
+{
+	char line[340];
+	size_t n = 0;
+
+	for (int i = 0; i < OUTPUTS && n < sizeof(line) - 1; i++) {
+		struct output *out = &s->out[i];
+		uint32_t pf = out->format;
+
+		if (out->win_given == 0 && out->win_skipped == 0) {
+			n += (size_t)snprintf(line + n, sizeof(line) - n, "%s%s none", i ? "; " : "", out->name);
+			continue;
+		}
+		n += (size_t)snprintf(line + n, sizeof(line) - n, "%s%s %ux%u %c%c%c%c %u given", i ? "; " : "", out->name, out->width,
+		    out->height, pf >> 24 & 255, pf >> 16 & 255, pf >> 8 & 255, pf & 255, out->win_given);
+		if (n < sizeof(line) - 1 && (out->win_scaled != 0 || out->win_skipped != 0)) {
+			n += (size_t)snprintf(line + n, sizeof(line) - n, " (%u from the preview, %u skipped)", out->win_scaled,
+			    out->win_skipped);
+		}
+		if (n < sizeof(line) - 1) {
+			n += (size_t)snprintf(line + n, sizeof(line) - n, " %.2f ms", frames ? out->win_time * ms / frames : 0);
+		}
+	}
+	outputs_count_afresh(s);
+	say("time a frame, by output (last %u): %s", frames, line);
 }
 
 /*
@@ -1865,7 +2238,7 @@ worker(void *context)
 	double tick_ms = 0;
 	int tmp = -1, timing_log = -1;
 	qos_class_t render_qos = QOS_CLASS_USER_INITIATED;
-	unsigned check_controls = 0;
+	unsigned check_controls = 0, output_frames = 0;
 
 	pthread_setname_np("hakios-camera");
 	if (device < 0) {
@@ -1876,6 +2249,16 @@ worker(void *context)
 	struct hakios_camera_command select = { .command = HAKIOS_CAMERA_SENSOR, .a = s->camera->sensor, .b = ~0u };
 
 	pthread_once(&render_options_once, render_options);
+	if (bigout_every == 1) {
+		say("cam_bigout=1: a moving-picture output of the photograph's size beside a smaller preview is made from the "
+		    "preview's picture, scaled up, every frame");
+	} else if (bigout_every != 0) {
+		say("cam_bigout=%u: a moving-picture output of the photograph's size beside a smaller preview is made from the "
+		    "preview's picture, scaled up, and given one frame in %u", bigout_every, bigout_every);
+	}
+	if (bigout_every) {
+		outputs_count_afresh(s);
+	}
 	/* Request the lens before the first read can start the previously selected sensor. */
 	(void)write(device, &select, sizeof(select));
 	isp_init(&isp);
@@ -1903,12 +2286,12 @@ worker(void *context)
 			tmp = -1;
 		}
 	}
-	if (camera_profile) {
+	if (camera_profile || bigout_every) {
 		mach_timebase_info_data_t tb;
 
 		mach_timebase_info(&tb);
 		tick_ms = (double)tb.numer / tb.denom / 1e6;
-		if (tmp >= 0) {
+		if (camera_profile && tmp >= 0) {
 			struct stat st;
 
 			timing_log = openat(tmp, "hakios-camera.log",
@@ -2067,27 +2450,12 @@ worker(void *context)
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
 		pthread_mutex_lock(&s->lock);
-		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
-			struct output *out = &s->out[i];
-
-			/*
-			 * The scalers' outputs are the moving picture and are given every frame. The still image
-			 * output is the whole sensor (4032x3024) and is the photograph: a frame goes to it only
-			 * when the graph has asked for one, which is not something to make thirty times a second.
-			 */
-			bool still = strcmp(out->name, "StillImage") == 0;
-
-			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0)) {
-				continue;
-			}
-			if (still && s->stills_wanted == 0) {
-				continue;
-			}
-			deliver(s, out, &isp, f, raw, metadata, render_qos);
-			if (still) {
-				s->stills_wanted--;
-				say("the photograph is given (%llu so far)", (unsigned long long)++s->stills_given);
-			}
+		if (s->graph_running) {
+			give_frame(s, &isp, f, raw, metadata, render_qos);
+		}
+		if (bigout_every && ++output_frames == 300) {
+			say_outputs(s, output_frames, tick_ms);
+			output_frames = 0;
 		}
 		if (camera_profile && s->graph_running) {
 			took.graph_frames++;
@@ -2113,6 +2481,9 @@ worker(void *context)
 	}
 	if (camera_profile) {
 		report_timing(&took, tick_ms, timing_log, s->camera->name, &isp, render_qos);
+	}
+	if (output_frames) {
+		say_outputs(s, output_frames, tick_ms);
 	}
 	if (timing_log >= 0) {
 		close(timing_log);
@@ -2140,7 +2511,30 @@ stream_begin(CMBaseObjectRef o, bool graph)
 {
 	struct stream *s = stream_of(o);
 
-	if (graph) {
+	pthread_once(&camera_args_once, read_camera_args);
+	if (graph && bigout_every) {
+		/* Report the pools requested for this session. */
+		char outputs[200];
+		size_t n = 0;
+
+		outputs[0] = '\0';
+		pthread_mutex_lock(&s->lock);
+		s->graph_running = true;
+		for (int i = 0; i < OUTPUTS && n < sizeof(outputs) - 1; i++) {
+			uint32_t w, h, pf;
+
+			s->out[i].session = 0;
+			if (pool_shape(&s->out[i], &w, &h, &pf)) {
+				n += (size_t)snprintf(outputs + n, sizeof(outputs) - n, "%s %s %s %ux%u %c%c%c%c", i ? "," : ";", s->out[i].name,
+				    s->out[i].enabled ? "on" : "off", w, h, pf >> 24 & 255, pf >> 16 & 255, pf >> 8 & 255, pf & 255);
+			} else {
+				n += (size_t)snprintf(outputs + n, sizeof(outputs) - n, "%s %s %s, no pool", i ? "," : ";", s->out[i].name,
+				    s->out[i].enabled ? "on" : "off");
+			}
+		}
+		pthread_mutex_unlock(&s->lock);
+		say("stream: the graph starts the stream (format %d)%s", s->format_index, outputs);
+	} else if (graph) {
 		pthread_mutex_lock(&s->lock);
 		s->graph_running = true;
 		pthread_mutex_unlock(&s->lock);

@@ -109,14 +109,19 @@ CA_VBL	arg	ca_vbl	User space	u	inject.c	CoreAnimation's frame clock from the dis
 CAENV	arg	caenv	User space	u	inject.c,inject_sb.c	CoreAnimation's switches here as in the window server (inject.c), set before QuartzCore reads them
 CAM_AF_SAMPLE	arg	cam_af_sample	User space	u	camera_device.c	Measure settled focus every third frame and skip locked focus
 CAM_AFTER	arg	cam_after	Cameras	k	hakios.camera.c	
+CAM_BIGOUT	arg	cam_bigout	User space	u	camera_device.c	1–30 scales a matching Photo-format video data output from the smaller NV12 preview every Nth frame. Still photos and movie formats keep their sensor rendering. Default 0.
 CAM_FAKE	arg	cam_fake	Cameras	k	hakios.camera.c	
 CAM_FAKE_FPS	arg	cam_fake_fps	Cameras	k	hakios.camera.c	
 CAM_FRAMES	arg	cam_frames	Cameras	k	hakios.camera.c	
 CAM_GAIN	arg	cam_gain	Cameras	k	hakios.camera.c	
 CAM_GATHER	arg	cam_gather	User space	u	camera_device.c	
+CAM_GRAPHLOG	arg	cam_graphlog	User space	u	inject_media.c	1 logs the first two pictures and every hundredth picture at each capture graph output, including destination, size, pixel format and latency. Default 0.
 CAM_IMX582	arg	cam_imx582	Cameras	k	hakios.camera.c	Select the Munch IMX582 rear sensor at 4000x3000 with cam=5
 CAM_KEEP_MB	arg	cam_keep_mb	Cameras	k	hakios.camera.c	
+CAM_LAYERLOG	arg	cam_layerlog	User space	u	inject_ui.c	1 traces preview notifications, image queue slot and size, capture connection, session and covering layers in the app. Default 0.
 CAM_MODE	arg	cam_mode	Cameras	k	hakios.camera.c	
+CAM_NOFENCE	arg	cam_nofence	User space	u	inject_media.c	1 disables fence support in the mediaserverd preview image queue sink for spatial preview layers. Default 0.
+CAM_NOPRIMARY	arg	cam_noprimary	User space	u	inject_media.c	1 disables primary capture rect modification in mediaserverd, giving Magnifier a sized preview without the stitcher. Default 0.
 CAM_PATTERN	arg	cam_pattern	Cameras	k	hakios.camera.c	
 CAM_PHY_BASE	hex	cam_phy_base	User space	k	hakios.munch_camera.c	
 CAM_PIECES	arg	cam_pieces	User space	u	camera_device.c	
@@ -127,6 +132,7 @@ CAM_SAT	arg	cam_sat	User space	u	camera_device.c	Adjust linear sRGB saturation (
 CAM_SENSOR	arg	cam_sensor	Cameras	k	hakios.camera.c	
 CAM_SETTLE	arg	cam_settle	Cameras	k	hakios.camera.c	
 CAM_SHUTTER	arg	cam_shutter	Cameras	k	hakios.camera.c	
+CAM_SINKLOG	arg	cam_sinklog	User space	u	inject_media.c	1 traces the preview sink, image queue payload, enqueue attempts, primary rect and first displayed frame in mediaserverd. Default 0.
 CAM_STATS	arg	cam_stats	User space	u	camera_device.c	
 CAM_TONE	arg	cam_tone	User space	u	camera_device.c	Blend a contrast curve into sRGB gamma (0–100, default 0)
 CAM_VBLANK	arg	cam_vblank	Cameras	k	hakios.camera.c	
